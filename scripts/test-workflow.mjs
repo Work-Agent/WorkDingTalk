@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
+import { setImmediate } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 
 const directory = await mkdtemp(join(tmpdir(), 'dingtalk-oa-workflow-'));
@@ -30,6 +32,103 @@ const scope = {
   processCode: 'PROC-local', organizationId: 'test-org', accountId: 'reviewer',
   people: [{ id: 'backup', name: '测试接收人' }], instances: ['allowed-test-instance'],
 };
+
+test('open pending page and badge refresh after single and batch decisions, while submitted history stays visible', async (t) => {
+  const domain = 'dingtalk-oa';
+  const pending = domain + '://pending';
+  const engine = join(directory, 'refresh-engine.mjs');
+  const [, page] = await Promise.all([
+    build({ stdin: { contents: `export { workstudio } from './src/live-approval-engine.ts';
+      export { DingTalkReader } from './src/dws.ts';`, resolveDir: process.cwd() },
+    outfile: engine, bundle: true, format: 'esm', platform: 'node' }),
+    build({ entryPoints: ['src/live-approval-page.ts'], write: false, bundle: true,
+      format: 'iife', platform: 'browser', external: ['./attachment-preview.js'] }),
+  ]);
+  const { workstudio, DingTalkReader } = await import(pathToFileURL(engine).href);
+  const approvals = ['single-approve', 'single-reject', 'batch-first', 'batch-second', 'keep-pending'].map((id, index) => ({
+    processInstanceId: id, title: id, taskId: index + 1, taskResult: 'NONE',
+    processCode: id.startsWith('batch') ? 'PROC-batch' : 'PROC-other',
+  }));
+  DingTalkReader.prototype.json = async (args) => {
+    const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+    if (args[0] === 'auth') return { authenticated: true, corp_id: 'corp', user_id: 'reviewer' };
+    if (args[1] === '+list-forms') return { data: { complete: true, forms: [{ name: '补卡申请', processCode: 'PROC-batch' }] } };
+    const action = args[2];
+    if (action === 'list-pending' || action === 'list-submitted') {
+      const values = approvals.filter((item) => (action === 'list-submitted' || item.taskResult === 'NONE')
+        && (!flag('--process-code') || item.processCode === flag('--process-code')));
+      return { result: { values, hasMore: false } };
+    }
+    const item = approvals.find(({ processInstanceId }) => processInstanceId === flag('--instance-id'));
+    assert(item, 'unrecognized fixture or command: ' + action);
+    if (action === 'detail') return { result: { ...item, status: 'RUNNING', tasks: [{ ...item,
+      userId: 'reviewer', taskStatus: item.taskResult === 'NONE' ? 'RUNNING' : 'COMPLETED' }] } };
+    if (action === 'tasks') return { result: { taskIdList: [{ taskId: item.taskId }] } };
+    assert(['approve', 'reject'].includes(action), 'unexpected write: ' + action);
+    item.taskResult = action === 'approve' ? 'AGREE' : 'REFUSE';
+    return { success: true };
+  };
+
+  const listeners = new Set();
+  const runtime = { dataDir: join(directory, 'refresh-data'), events: { emit(event, data) {
+    for (const listener of listeners) listener({ type: 'event', domain, resource: 'events', event, data });
+  } } };
+  await workstudio.lifecycle.activate(runtime);
+  t.after(() => workstudio.lifecycle.deactivate(runtime));
+  const command = (action, input) => workstudio.commands[domain + '.' + action].run(input, runtime);
+  class Element extends EventTarget {
+    children = [];
+    value = '';
+    append(...children) { this.children.push(...children); }
+    replaceChildren(...children) { this.children = children; }
+    setAttribute() {}
+  }
+  function openList(listRef) {
+    const target = new Element();
+    const status = new Element();
+    const window = new EventTarget();
+    window.clearTimeout = clearTimeout;
+    window.workStudio = {
+      async command(_, __, action, input) { return { ok: true, data: await command(action, input) }; },
+      async subscribe() {}, unsubscribe() {},
+      onUpdate(listener) { listeners.add(listener); return () => listeners.delete(listener); },
+    };
+    runInNewContext(page.outputFiles[0].text, { window, location: { search: '?ref=' + encodeURIComponent(listRef) },
+      URLSearchParams, document: { querySelector: (selector) => selector === '#approval' ? target : status,
+        createElement: () => new Element() } });
+    t.after(() => window.dispatchEvent(new Event('pagehide')));
+    return () => target.children.find((child) => child.className === 'folder-list')?.children.map((row) => row.textContent);
+  }
+  const pendingRows = openList(pending);
+  const submittedRows = openList(submitted);
+  const titles = approvals.map(({ title }) => title);
+  const badges = workstudio.resourceGroups[0].source.provider;
+  async function expectLists(expected) {
+    for (let attempt = 0; attempt < 30; attempt++) {
+      if (JSON.stringify(pendingRows()) === JSON.stringify(expected)
+        && JSON.stringify(submittedRows()) === JSON.stringify(titles)
+        && (await badges())[0].badge === String(expected.length)) break;
+      await setImmediate();
+    }
+    assert.deepEqual(pendingRows(), expected);
+    assert.deepEqual(submittedRows(), titles);
+    assert.equal((await badges())[0].badge, String(expected.length));
+  }
+  await expectLists(titles);
+  for (const action of ['approve', 'reject']) {
+    const input = { ref: ref('single-' + action), action, remark: '联调测试' };
+    const { confirmationSecret } = await command('prepareSingleReview', input);
+    assert.equal((await command('confirmSingleReview', { ref: input.ref, confirmationSecret })).confirmed, true);
+    await expectLists(titles.slice(action === 'approve' ? 1 : 2));
+  }
+  const batch = await command('prepareBatchApproval', { ref: pending, template: '补卡申请' });
+  await expectLists(titles.slice(2));
+  const result = await command('confirmBatchApproval', { ref: batch.ref, selected: JSON.stringify(titles.slice(2, 4).map(ref)) });
+  assert.deepEqual(result.items.map(({ status }) => status), ['approved', 'approved']);
+  await expectLists(['keep-pending']);
+  const history = await command('refreshList', { ref: submitted });
+  assert.deepEqual(history.items.map(({ title }) => title), titles);
+});
 
 test('sidebar totals count complete, unfiltered pages and reject overlapping pages', async () => {
   const responses = [Array.from({ length: 20 }, (_, index) => 'oa-' + index), ['oa-20', 'oa-21']];

@@ -77,11 +77,15 @@ export const workstudio = definePlugin({
   lifecycle: {
     async activate(scope) {
       await base.lifecycle?.activate?.(scope);
+      function refreshPending() {
+        refreshFolderTotals(true);
+        scope.events.emit('pendingChanged');
+      }
       applications = activateApplications(scope.dataDir, (item) => {
         registerOpenedApproval(item.ref, item.title);
         refreshFolderTotals(true);
       });
-      singleReview = activateSingleReview(scope.dataDir, () => refreshFolderTotals(true));
+      singleReview = activateSingleReview(scope.dataDir, refreshPending);
       const backend = activateLiveBatch(scope.dataDir);
       batch = makeApprovalBatch({
         async collect(template) {
@@ -92,7 +96,7 @@ export const workstudio = definePlugin({
         approve: backend.approve,
       }, '真实钉钉', (ref) => {
         scope.events.emit('batchChanged', { ref });
-        if (batch?.view(ref).phase === 'finished') refreshFolderTotals(true);
+        if (batch?.view(ref).phase === 'finished') refreshPending();
       });
     },
     async deactivate(scope) {

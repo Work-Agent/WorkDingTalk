@@ -22,7 +22,7 @@ const target = document.querySelector<HTMLElement>('#approval')!;
 const status = document.querySelector<HTMLElement>('#page-status')!;
 let authorizationTimer: number | undefined;
 let filterTimer: number | undefined;
-let stopReviewUpdates: (() => void) | undefined;
+let stopApprovalUpdates: (() => void) | undefined;
 type View = 'pending' | 'submitted' | 'copied' | 'document';
 let afterRender: ((view: View, mount: HTMLElement) => Promise<void>) | undefined;
 let batchEnabled = false;
@@ -68,7 +68,7 @@ function renderActions(view: View, container = target): void {
 async function showConnection(state: LoginState): Promise<void> {
   window.clearTimeout(authorizationTimer);
   if (state.type === 'ready') {
-    showList();
+    await showList();
     return;
   }
 
@@ -109,7 +109,7 @@ function appendRows(list: HTMLElement, entries: PendingItem[]): void {
   list.append(...entries.map((entry) => openRow(entry.title, entry.ref)));
 }
 
-function showList(): void {
+async function showList(): Promise<void> {
   const filter = node('input');
   filter.type = 'search';
   filter.placeholder = '搜索审批标题或粘贴钉钉审批链接';
@@ -118,8 +118,10 @@ function showList(): void {
   const list = node('div', undefined, 'folder-list');
   const pageLabel = node('span', undefined, 'muted');
   let current: ApprovalList | undefined;
+  let requested = { keyword: '', page: 1 };
   let request = 0;
   const query = async (keyword: string, page: number) => {
+    requested = { keyword, page };
     const id = ++request;
     status.textContent = '正在加载…';
     list.setAttribute('aria-busy', 'true');
@@ -128,6 +130,10 @@ function showList(): void {
     try {
       const result = await call<ApprovalList>('refreshList', { query: keyword, page });
       if (id !== request) return;
+      if (ref === pendingRef && result.page > 1 && !result.items.length && !result.hasMore) {
+        await query(keyword, 1);
+        return;
+      }
       current = result;
       appendRows(list, result.items);
       if (!result.items.length) list.append(node('p', '没有符合条件的记录。', 'muted'));
@@ -172,7 +178,12 @@ function showList(): void {
   header.append(node('h1', submitted ? '我发起的' : copied ? '抄送给我' : '待我审批'));
   target.replaceChildren(header, filter, openLink, list, footer);
   renderActions(submitted ? 'submitted' : copied ? 'copied' : 'pending');
-  void query('', 1);
+  const updates = ref === pendingRef ? watchApprovalEvent('pendingChanged', () => {
+    window.clearTimeout(filterTimer);
+    const keyword = openLink.hidden ? filter.value.trim() : requested.keyword;
+    void query(keyword, keyword === requested.keyword ? requested.page : 1);
+  }) : undefined;
+  await Promise.all([query('', 1), updates]);
 }
 
 function appendFields(container: HTMLElement, fields: Field[]): void {
@@ -300,6 +311,26 @@ async function showReview(): Promise<void> {
   target.replaceChildren(header, count, rules, ...notes.map((line) => node('p', line, 'receipt')), attention, groups);
 }
 
+function stopWatchingApprovals(): void {
+  if (!stopApprovalUpdates) return;
+  stopApprovalUpdates();
+  stopApprovalUpdates = undefined;
+  bridge.unsubscribe(domain, 'events');
+}
+
+async function watchApprovalEvent(event: string, refresh: () => void): Promise<void> {
+  stopWatchingApprovals();
+  const stop = bridge.onUpdate((update) => {
+    if (update.type === 'event' && update.domain === domain && update.resource === 'events' && update.event === event) refresh();
+  });
+  stopApprovalUpdates = stop;
+  try { await bridge.subscribe(domain, 'events'); }
+  catch (error) {
+    if (stopApprovalUpdates === stop) stopWatchingApprovals();
+    throw error;
+  }
+}
+
 async function start(): Promise<void> {
   if (await renderSpecial?.(ref, target)) {
     status.textContent = '';
@@ -312,12 +343,7 @@ async function start(): Promise<void> {
     return;
   }
   if (ref === reviewRef) {
-    await bridge.subscribe(domain, 'events');
-    stopReviewUpdates = bridge.onUpdate((update) => {
-      if (update.type === 'event' && update.domain === domain && update.resource === 'events' && update.event === 'listChanged') {
-        void showReview().catch(fail);
-      }
-    });
+    await watchApprovalEvent('listChanged', () => { void showReview().catch(fail); });
     await showReview();
     return;
   }
@@ -334,7 +360,7 @@ async function start(): Promise<void> {
 window.addEventListener('pagehide', () => {
   window.clearTimeout(authorizationTimer);
   window.clearTimeout(filterTimer);
-  if (stopReviewUpdates) { stopReviewUpdates(); bridge.unsubscribe(domain, 'events'); }
+  stopWatchingApprovals();
 }, { once: true });
 export function reloadApprovalPage(): void { void start().catch(fail); }
 
