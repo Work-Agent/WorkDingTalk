@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>钉钉审批</title>
+    <link rel="stylesheet" href="./page.css">
+    <script type="module" src="./page.js"></script>
+  </head>
+  <body>
+    <main>
+      <div class="page-context">
+        <span>钉钉审批</span>
+        <span class="muted">演示数据</span>
+      </div>
+      <p id="page-status" role="status">正在加载审批数据…</p>
+      <article id="approval"></article>
+    </main>
+    <dialog id="confirmation" aria-labelledby="dialog-title">
+      <form>
+        <h2 id="dialog-title"></h2>
+        <div id="dialog-body"></div>
+        <p id="dialog-error" role="alert"></p>
+        <div class="actions">
+          <button id="cancel" type="button">取消</button>
+          <button type="submit" class="primary">确认</button>
+        </div>
+      </form>
+    </dialog>
+  </body>
+</html>

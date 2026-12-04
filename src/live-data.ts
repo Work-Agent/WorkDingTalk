@@ -1,0 +1,203 @@
+import { object } from './dws.js';
+
+export type Pending = { id: string; title: string; createdAt?: number };
+export type Field = { label: string; value: string };
+export type FileRecord = { id: string; name: string; size?: number };
+export type Detail = { title: string; status: string; fields: Field[]; attachments: FileRecord[] };
+
+function valueAt(item: Record<string, unknown>, keys: readonly string[]): string | undefined {
+  for (const key of keys) {
+    const value = item[key];
+    if (typeof value === 'string' && value.trim()) return value;
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value);
+  }
+  return undefined;
+}
+
+export function records(value: unknown, depth = 0): Record<string, unknown>[] {
+  if (depth > 8 || value == null) return [];
+  if (typeof value === 'string' && /^[\s]*[{\[]/.test(value)) {
+    try { return records(JSON.parse(value), depth + 1); } catch { return []; }
+  }
+  if (Array.isArray(value)) return value.flatMap((row) => records(row, depth + 1));
+  const row = object(value);
+  return row ? [row, ...Object.values(row).flatMap((cell) => records(cell, depth + 1))] : [];
+}
+
+const instanceKeys = ['processInstanceId', 'process_instance_id', 'instanceId', 'processInstanceIdStr'];
+
+export function pendingRows(payload: unknown): Pending[] {
+  const found = new Map<string, Pending>();
+  const list = records(payload);
+  for (const row of list) {
+    const id = valueAt(row, instanceKeys);
+    if (!id) continue;
+    const title = valueAt(row, ['title', 'processInstanceTitle', 'instanceTitle', 'processTitle', 'subject', 'processName']);
+    const timestamp = valueAt(row, ['processCreateTime', 'createTime']);
+    const createdAt = timestamp && /^\d{13}$/.test(timestamp) ? Number(timestamp) : undefined;
+    if (!found.has(id) || title) found.set(id, { id, title: title ?? '审批单 · ' + id, createdAt });
+  }
+  if (found.size || Array.isArray(payload) || list.some((row) =>
+    ['result', 'data', 'values', 'items', 'list', 'tasks', 'records', 'processInstances', 'listData']
+      .some((key) => Array.isArray(row[key]) && (row[key] as unknown[]).length === 0))) {
+    return [...found.values()];
+  }
+  throw new Error('暂不识别钉钉返回的待办格式。');
+}
+
+type ReadApprovalPage = (page: number, until?: string) => Promise<Record<string, unknown>>;
+
+export async function* approvalRecords(fetchPage: ReadApprovalPage): AsyncGenerator<Pending> {
+  const ids = new Set<string>();
+  const windowIds = new Set<string>();
+  let until: string | undefined;
+  let oldest = Infinity;
+  let dateOrderKnown = true;
+  for (let page = 1; ; page++) {
+    let payload: Record<string, unknown>;
+    try { payload = await fetchPage(page, until); }
+    catch (error) {
+      if (page !== 11 || windowIds.size !== 200 || !dateOrderKnown || !Number.isFinite(oldest)) throw error;
+      // DingTalk's date filter includes the whole day. Deduplicate the overlap across windows.
+      const boundary = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' }).format(oldest);
+      if (until && boundary >= until) throw error;
+      until = boundary;
+      windowIds.clear();
+      oldest = Infinity;
+      page = 0;
+      continue;
+    }
+    const result = object(payload.result);
+    if (!Array.isArray(result?.values) || typeof result.hasMore !== 'boolean') throw new Error('审批分页结果无法确认。');
+    const entries = pendingRows(payload);
+    if (entries.length !== result.values.length || entries.some(({ id }) => windowIds.has(id))) {
+      throw new Error('审批列表在分页期间变化，请重新读取。');
+    }
+    for (const entry of entries) {
+      const { id, createdAt } = entry;
+      windowIds.add(id);
+      if (createdAt === undefined || createdAt > oldest) dateOrderKnown = false;
+      else oldest = createdAt;
+      if (!ids.has(id)) {
+        ids.add(id);
+        yield entry;
+      }
+    }
+    if (!result.hasMore) return;
+    if (!entries.length) throw new Error('审批列表没有返回后续页面。');
+  }
+}
+
+export async function countApprovalPages(fetchPage: ReadApprovalPage): Promise<number> {
+  let count = 0;
+  for await (const _ of approvalRecords(fetchPage)) count++;
+  return count;
+}
+
+export async function approvalPageAfterLimit(fetchPage: ReadApprovalPage, page: number) {
+  const offset = (page - 1) * 20;
+  let index = 0;
+  const entries: Pending[] = [];
+  for await (const entry of approvalRecords(fetchPage)) {
+    if (index++ < offset) continue;
+    if (entries.length === 20) return { entries, hasMore: true };
+    entries.push(entry);
+  }
+  return { entries, hasMore: false };
+}
+
+const instanceIdPattern = /^[A-Za-z0-9_-]{1,160}$/;
+
+export function approvalIdFromLink(raw: string): string {
+  let url: URL;
+  try { url = new URL(raw.trim()); } catch { throw new Error('请粘贴钉钉审批原单链接。'); }
+  if (url.origin !== 'https://aflow.dingtalk.com' || url.username || url.password
+    || url.pathname !== '/dingtalk/mobile/homepage.htm') throw new Error('请粘贴钉钉审批原单链接。');
+  const ids = url.searchParams.getAll('procInstId');
+  if (ids.length !== 1 || !instanceIdPattern.test(ids[0]!)) throw new Error('钉钉链接缺少有效的审批实例。');
+  return ids[0]!;
+}
+
+function parseArray(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw;
+  if (typeof raw === 'string') {
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (Array.isArray(value)) return value;
+    } catch { /* ordinary label or value */ }
+  }
+  return [];
+}
+
+const leaveUnits: Record<string, string> = { day: '天', halfDay: '天', hour: '小时', halfHour: '小时', limitHour: '小时' };
+
+function leaveFields(row: Record<string, unknown>): Field[] {
+  const [start, end, duration, unit, type] = parseArray(row.value);
+  const [startLabel, endLabel] = parseArray(row.name ?? row.label);
+  const fields: Field[] = [];
+  if (typeof start === 'string' && start) fields.push({ label: typeof startLabel === 'string' ? startLabel : '开始时间', value: start });
+  if (typeof end === 'string' && end) fields.push({ label: typeof endLabel === 'string' ? endLabel : '结束时间', value: end });
+  if (typeof type === 'string' && type) fields.push({ label: '请假类型', value: type });
+  if ((typeof duration === 'number' || typeof duration === 'string') && String(duration).trim()) {
+    fields.push({ label: '请假时长', value: String(duration) + (typeof unit === 'string' ? ' ' + (leaveUnits[unit] ?? unit) : '') });
+  }
+  return fields;
+}
+
+export function approvalDetail(payload: unknown, pending: Pending): Detail {
+  const list = records(payload);
+  const own = list.find((row) => Array.isArray(row.formValueVOS) || Array.isArray(row.formComponentValues) || Array.isArray(row.formValues))
+    ?? list.find((row) => valueAt(row, instanceKeys) === pending.id && valueAt(row, ['title', 'status']));
+  if (!own) throw new Error('暂不识别钉钉返回的审批详情格式。');
+  const returnedId = valueAt(own, instanceKeys);
+  if (returnedId && returnedId !== pending.id) throw new Error('钉钉返回的详情与所选单据不一致。');
+
+  const fields: Field[] = [];
+  const components = own.formValueVOS ?? own.formComponentValues ?? own.formValues;
+  if (Array.isArray(components)) {
+    for (const component of components) {
+      const row = object(component);
+      if (!row) continue;
+      const type = row.componentType ?? row.componentName;
+      if (type === 'TextNote') continue;
+      if (type === 'DDHolidayField') {
+        fields.push(...leaveFields(row));
+        continue;
+      }
+      const label = valueAt(row, ['name', 'label', 'title']);
+      const value = valueAt(row, ['value', 'displayValue']);
+      if (label && value && !/^[\s]*[{\[]/.test(value)) fields.push({ label, value });
+    }
+  }
+  const attachments = new Map<string, FileRecord>();
+  for (const row of records(own)) {
+    const id = valueAt(row, ['fileId', 'file_id', 'fileIdStr']);
+    const name = valueAt(row, ['fileName', 'file_name', 'name']);
+    if (!id || !name || attachments.has(id)) continue;
+    const size = Number(valueAt(row, ['fileSize', 'size']));
+    attachments.set(id, { id, name, ...(Number.isFinite(size) && size >= 0 ? { size } : {}) });
+  }
+  const detailTitle = valueAt(own, ['title', 'processInstanceTitle']);
+  return {
+    title: detailTitle && detailTitle !== pending.id ? detailTitle : pending.title,
+    status: valueAt(own, ['status', 'processInstanceStatus']) ?? '待我审批',
+    fields,
+    attachments: [...attachments.values()],
+  };
+}
+
+export function attachmentUrl(payload: unknown): string {
+  for (const row of records(payload)) {
+    const raw = valueAt(row, ['downloadUri', 'downloadUrl', 'downloadURL', 'download_url', 'url']);
+    if (!raw) continue;
+    try {
+      const url = new URL(raw);
+      const host = url.hostname;
+      if (url.username || url.password || url.port) continue;
+      const oss = /^[a-z0-9-]+\.oss-[a-z0-9-]+\.aliyuncs\.com$/.test(host);
+      if (url.protocol === 'http:' && oss) url.protocol = 'https:';
+      if (url.protocol === 'https:' && (oss || host === 'dingtalk.com' || host.endsWith('.dingtalk.com'))) return url.href;
+    } catch { /* 继续查找受支持的附件地址 */ }
+  }
+  throw new Error('钉钉没有返回可读取的官方 HTTPS 附件地址。');
+}
