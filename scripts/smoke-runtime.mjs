@@ -66,11 +66,11 @@ try {
     DWS_NO_SKILLS: '1',
   };
   const { stdout } = await promisify(execFile)(binary, ['oa', 'approval', '--help'], {
-    cwd: temporary, env, windowsHide: true, timeout: 45_000,
+    cwd: root, env, windowsHide: true, timeout: 45_000,
   });
   assert.match(stdout, /list-pending/);
   assert.match(stdout, /create-instance/);
-  console.log(runtimePlatform, 'verified DWS', manifest.version, 'from', zipPath);
 } finally {
-  await rm(temporary, { recursive: true, force: true });
+  await rm(temporary, { recursive: true, force: true, maxRetries: 8, retryDelay: 125 });
 }
+console.log(runtimePlatform, 'verified DWS', manifest.version, 'from', zipPath);
