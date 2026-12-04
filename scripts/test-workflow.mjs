@@ -1,0 +1,446 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { after, test } from 'node:test';
+import { build } from 'esbuild';
+
+const directory = await mkdtemp(join(tmpdir(), 'dingtalk-oa-workflow-'));
+after(() => rm(directory, { recursive: true, force: true }));
+const outfile = join(directory, 'workflow.mjs');
+await build({ entryPoints: ['src/test-workflow.ts'], outfile, bundle: true, format: 'esm', platform: 'node' });
+const { makeTestWorkflow } = await import(pathToFileURL(outfile).href);
+const reviewBundle = join(directory, 'review.mjs');
+await build({ entryPoints: ['src/review.ts'], outfile: reviewBundle, bundle: true, format: 'esm', platform: 'node' });
+const { reviewRow, reviewReport } = await import(pathToFileURL(reviewBundle).href);
+const liveDataBundle = join(directory, 'live-data.mjs');
+await build({ entryPoints: ['src/live-data.ts'], outfile: liveDataBundle, bundle: true, format: 'esm', platform: 'node' });
+const { countApprovalPages, approvalPageAfterLimit, approvalDetail, approvalIdFromLink } = await import(pathToFileURL(liveDataBundle).href);
+const batchBundle = join(directory, 'batch.mjs');
+await build({ entryPoints: ['src/batch.ts'], outfile: batchBundle, bundle: true, format: 'esm', platform: 'node' });
+const { makeApprovalBatch } = await import(pathToFileURL(batchBundle).href);
+const liveBatchBundle = join(directory, 'live-batch.mjs');
+await build({ entryPoints: ['src/live-batch.ts'], outfile: liveBatchBundle, bundle: true, format: 'esm', platform: 'node' });
+const { makeLiveBatchBackend, makeSingleReview } = await import(pathToFileURL(liveBatchBundle).href);
+
+const submitted = 'dingtalk-oa://submitted';
+const ref = (id) => 'dingtalk-oa://instances/' + id;
+const scope = {
+  processCode: 'PROC-local', organizationId: 'test-org', accountId: 'reviewer',
+  people: [{ id: 'backup', name: '测试接收人' }], instances: ['allowed-test-instance'],
+};
+
+test('sidebar totals count complete, unfiltered pages and reject overlapping pages', async () => {
+  const responses = [Array.from({ length: 20 }, (_, index) => 'oa-' + index), ['oa-20', 'oa-21']];
+  const get = (ids, hasMore) => ({ result: { values: ids.map((processInstanceId) => ({ processInstanceId })), hasMore } });
+  assert.equal(await countApprovalPages(async (page) => get(responses[page - 1], page < responses.length)), 22);
+  assert.equal(await countApprovalPages(async () => get([], false)), 0);
+  await assert.rejects(countApprovalPages(async (page) => get(['oa-0'], page === 1)), /分页期间变化/);
+});
+
+test('initiated total continues at the inclusive date boundary beyond the OA page limit', async () => {
+  const start = Date.parse('2026-12-04T00:00:00Z');
+  const records = Array.from({ length: 201 }, (_, index) => ({ processInstanceId: 'oa-' + index,
+    processCreateTime: String(start - index * 60_000) }));
+  const fetch = async (page, until) => {
+    if (until) {
+      assert.equal(page, 1);
+      assert.equal(until, '2026-12-04');
+      return { result: { values: records.slice(199), hasMore: false } };
+    }
+    if (page === 11) throw new Error('server page limit');
+    return { result: { values: records.slice((page - 1) * 20, page * 20), hasMore: true } };
+  };
+  assert.equal(await countApprovalPages(fetch), 201);
+  const page = await approvalPageAfterLimit(fetch, 11);
+  assert.deepEqual(page.entries.map((row) => row.id), ['oa-200']);
+  assert.equal(page.hasMore, false);
+});
+
+test('batch locks the reviewed selection and retains each result without retrying an uncertain task', async () => {
+  const issued = [];
+  const targets = ['approved', 'changed', 'unknown', 'excluded'].map((id) => ({ ref: ref(id), identity: id, title: id }));
+  const draft = makeApprovalBatch({
+    async collect() { return targets; },
+    async approve(target) {
+      issued.push(target.identity);
+      if (target.identity === 'unknown') throw new Error('connection closed');
+      return { status: target.identity === 'changed' ? 'skipped' : 'approved' };
+    },
+  }, '演示数据', () => {});
+  const view = await draft.prepare('请假');
+  assert.equal(issued.length, 0);
+  await assert.rejects(draft.confirm(view.ref, [ref('other')]), /确认单以外/);
+  const selected = targets.slice(0, 3).map((target) => target.ref);
+  const finished = await draft.confirm(view.ref, selected);
+  assert.deepEqual(finished.items.map((item) => item.status), ['approved', 'skipped', 'uncertain', 'excluded']);
+  await assert.rejects(draft.confirm(view.ref, selected), /已执行/);
+  assert.deepEqual(issued, ['approved', 'changed', 'unknown']);
+  const next = await draft.prepare('请假');
+  assert(!draft.view(next.ref).items.some((row) => row.ref === ref('unknown')));
+});
+
+test('real batch uses the exact template and owner, then writes only after explicit confirmation', async () => {
+  const calls = [];
+  let owner = 'user-a';
+  let completed = false;
+  let code = 'PROC-repair';
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'company', user_id: owner }; },
+    async forms() { return { data: { forms: [{ name: '补卡申请', processCode: 'PROC-repair' }], complete: true } }; },
+    async pending(profile, process) {
+      assert.equal(profile, 'company:user-a');
+      assert.equal(process, 'PROC-repair');
+      return { result: { values: [{ processInstanceId: 'repair-1', title: '测试补卡' }], hasMore: false } };
+    },
+    async instance(profile, instance) {
+      assert.equal(profile, 'company:user-a');
+      return { result: { processInstanceId: instance, processCode: code, status: completed ? 'COMPLETED' : 'RUNNING',
+        tasks: [{ userId: 'user-a', taskId: 100, taskStatus: completed ? 'COMPLETED' : 'RUNNING', taskResult: completed ? 'AGREE' : 'NONE' }] } };
+    },
+    async tasks() { return { result: { taskIdList: [{ taskId: '100' }] } }; },
+    async approve(...args) { calls.push(args); completed = true; return { success: true }; },
+  };
+  const backend = makeLiveBatchBackend(client, async () => true);
+  await assert.rejects(backend.collect('补卡其他'), /找不到同名/);
+  code = 'PROC-unrelated';
+  await assert.rejects(backend.collect('补卡'), /无法核验/);
+  code = 'PROC-repair';
+  const batch = makeApprovalBatch(backend, '真实钉钉', () => {});
+  const before = await batch.prepare('补卡');
+  assert.equal(calls.length, 0);
+  owner = 'user-b';
+  assert.equal((await batch.confirm(before.ref, [ref('repair-1')])).items[0].status, 'skipped');
+  assert.equal(calls.length, 0);
+  owner = 'user-a';
+  const current = await batch.prepare('补卡');
+  assert.equal((await batch.confirm(current.ref, [ref('repair-1')])).items[0].status, 'approved');
+  assert.deepEqual(calls, [['company:user-a', 'repair-1', '100']]);
+});
+
+test('reads the approval title from the pending list when detail uses the instance id as its title', () => {
+  const now = Date.parse('2026-12-04T00:00:00Z');
+  const rules = { olderThanDays: 10 };
+  const entries = ['补卡申请', '加班', '请假申请', '出差申请'].map((label, index) => {
+    const id = 'test-' + index;
+    return reviewRow({ id, ref: ref(id), title: '测试员工提交的' + label,
+      createdAt: now - (index === 0 ? 10 : 1) * 86_400_000 },
+    { title: id, status: 'RUNNING', attachments: [], fields: [] }, rules, now);
+  });
+  const result = reviewReport(entries, true, rules, now);
+  assert.deepEqual(result.groups.map(({ category }) => category), ['补卡', '加班', '请假', '出差']);
+  assert.equal(result.attention, 1);
+  assert.equal(result.groups[0].entries[0].title, '测试员工提交的补卡申请');
+});
+
+function setup() {
+  const state = {
+    user: scope.accountId, route: scope.accountId, process: scope.processCode,
+    task: 43, status: 'RUNNING', receiverName: scope.people[0].name,
+  };
+  const calls = [];
+  const client = {
+    async account() { return { authenticated: true, corp_id: scope.organizationId, corp_name: '联调组织', user_id: state.user }; },
+    async departments() { return { result: [{ orgEmployeeModel: { userId: state.user, corpId: scope.organizationId,
+      depts: [{ deptId: 9, deptName: '测试部' }] } }] }; },
+    async person(id, profile) {
+      assert.equal(profile, scope.organizationId + ':' + scope.accountId);
+      return { result: [{ orgEmployeeModel: { orgId: null, orgName: '联调组织', orgUserId: id, orgUserName: state.receiverName } }] };
+    },
+    async schema() {
+      return { result: { processCode: scope.processCode, processName: '测试流程', content: JSON.stringify({ items: [
+        { componentName: 'TextField', props: { label: '事由', required: true } },
+      ] }) } };
+    },
+    async forecast() {
+      if (state.rules) return { result: { forecastSuccess: true, workflowActivityRuleVOs: state.rules } };
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [
+        { activityId: 'node-1', activityName: '审批', activityType: 'approval', activityActioners: [{ emplId: state.route, name: '测试审批人' }] },
+      ] } };
+    },
+    async reviewDetail(id) {
+      return { result: { processInstanceId: id, processCode: state.process, status: 'RUNNING', processInstanceTitle: '联调单', tasks: [
+        { taskId: 40, userId: 'colleague', taskStatus: 'COMPLETED', taskResult: 'AGREE' },
+        { taskId: state.task, userId: state.user, taskStatus: state.status, taskResult: 'NONE' },
+      ] } };
+    },
+    async tasks() { return { result: { taskIdList: [{ taskId: '40' }, { taskId: String(state.task) }] } }; },
+    async create(process, body, profile) { calls.push({ process, body, profile }); return { result: 'new-test-instance' }; },
+    async review(input, taskId, profile) { calls.push({ input, taskId, profile }); return { success: true }; },
+  };
+  return { client, workflow: makeTestWorkflow(client, scope), calls, state };
+}
+
+test('requires scope, verifies recipients, and creates only after the bound confirmation', async () => {
+  const { client, workflow, calls, state } = setup();
+  const values = JSON.stringify({ 事由: '联调' });
+  await assert.rejects(makeTestWorkflow(client, null).prepareCreate(submitted, '9', values, '{}'), /尚未配置/);
+  await assert.rejects(workflow.prepareCreate(submitted, '90', values, '{}'), /部门/);
+  await assert.rejects(workflow.prepareCreate(submitted, '9', '{}', '{}'), /事由/);
+  state.route = 'other-employee';
+  await assert.rejects(workflow.prepareCreate(submitted, '9', values, '{}'), /未指定/);
+  state.route = scope.accountId;
+  const previous = await workflow.prepareCreate(submitted, '9', values, '{}');
+  assert.equal(calls.length, 0);
+  state.route = 'backup';
+  await assert.rejects(workflow.confirm(submitted, previous.confirmationSecret), /已变化/);
+  const next = await workflow.prepareCreate(submitted, '9', values, '{}');
+  await assert.rejects(workflow.confirm(ref('new-test-instance'), next.confirmationSecret), /确认无效/);
+  assert.deepEqual(await workflow.confirm(submitted, next.confirmationSecret), { title: '测试申请已提交', instance: 'new-test-instance' });
+  await assert.rejects(workflow.confirm(submitted, next.confirmationSecret), /确认无效/);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].profile, 'test-org:reviewer');
+  assert.equal(calls[0].process, scope.processCode);
+  assert.equal((await workflow.options(ref('new-test-instance'))).enabled, true);
+});
+
+test('generic approval requires an approver and preserves a blank optional CC', async () => {
+  const { workflow, calls, state } = setup();
+  state.rules = [
+    { activityId: 'approver', activityName: '审批人', activityType: 'target_select', targetSelect: true,
+      workflowActor: { actorKey: 'approver-key', required: true } },
+    { activityId: 'cc', activityName: '抄送人', activityType: 'target_select', targetSelect: true,
+      workflowActor: { actorKey: 'cc-key', required: false } },
+  ];
+  const values = JSON.stringify({ 事由: '联调' });
+  const next = await workflow.prepareCreate(submitted, '9', values, '{}');
+  assert.deepEqual(next.selections, [{ key: 'approver-key', name: '审批人', required: true },
+    { key: 'cc-key', name: '抄送人', required: false }]);
+  assert.equal(next.confirmationSecret, undefined);
+  assert.equal(calls.length, 0);
+  const plan = await workflow.prepareCreate(submitted, '9', values, JSON.stringify({ 'approver-key': 'backup', 'cc-key': '' }));
+  assert(plan.lines.includes('审批人 · 测试接收人'));
+  assert(plan.lines.includes('抄送人 · 不设置'));
+  await workflow.confirm(submitted, plan.confirmationSecret);
+  assert.deepEqual(Object.entries(calls[0].body.selections), [['approver-key', 'backup']]);
+});
+
+for (const action of ['approve', 'reject', 'transfer']) {
+  test(action + ' requires a scoped, current task and consumes the confirmation on use', async () => {
+    const { workflow, calls, state } = setup();
+    const target = ref('allowed-test-instance');
+    const to = action === 'transfer' ? 'backup' : '';
+    await assert.rejects(workflow.prepareReview(ref('another-instance'), action, '联调', to), /联调范围/);
+    state.process = 'PROC-other';
+    await assert.rejects(workflow.prepareReview(target, action, '联调', to), /不属于/);
+    state.process = scope.processCode;
+    if (action === 'transfer') await assert.rejects(workflow.prepareReview(target, action, '联调', 'other'), /指定的测试人员/);
+    state.status = 'COMPLETED';
+    await assert.rejects(workflow.prepareReview(target, action, '联调', to), /无法确认/);
+    state.status = 'RUNNING';
+    const previous = await workflow.prepareReview(target, action, '联调', to);
+    state.task = 45;
+    await assert.rejects(workflow.confirm(target, previous.confirmationSecret), /任务已变化/);
+    const next = await workflow.prepareReview(target, action, '联调', to);
+    assert.equal(calls.length, 0);
+    const wrongAccount = await workflow.prepareReview(target, action, '联调', to);
+    state.user = 'different-user';
+    await assert.rejects(workflow.confirm(target, wrongAccount.confirmationSecret), /指定账号/);
+    state.user = scope.accountId;
+    const latest = await workflow.prepareReview(target, action, '联调', to);
+    await assert.rejects(workflow.confirm(target, next.confirmationSecret), /确认无效/);
+    await workflow.confirm(target, latest.confirmationSecret);
+    await assert.rejects(workflow.confirm(target, latest.confirmationSecret), /确认无效/);
+    assert.deepEqual(calls, [{ input: { action, instance: 'allowed-test-instance', remark: '联调', ...(to ? { recipient: to } : {}) },
+      taskId: '45', profile: 'test-org:reviewer' }]);
+  });
+}
+
+test('live batch checks template, allowlisted instances, and the same task before approving', async () => {
+  const { workflow, client, calls, state } = setup();
+  await assert.rejects(workflow.batchTargets('另一个流程'), /仅允许/);
+  const targets = await workflow.batchTargets('测试流程');
+  assert.deepEqual(targets.map((target) => target.ref), [ref('allowed-test-instance')]);
+  assert.equal(calls.length, 0);
+  const attempted = makeTestWorkflow(client, scope, async () => false);
+  assert.match((await attempted.approveBatchTarget(targets[0])).message, /已有批量写入尝试/);
+  assert.equal(calls.length, 0);
+  state.task++;
+  assert.equal((await workflow.approveBatchTarget(targets[0])).status, 'skipped');
+  assert.equal((await workflow.approveBatchTarget({ ...targets[0], ref: ref('outside') })).status, 'skipped');
+  assert.equal(calls.length, 0);
+  const latest = (await workflow.batchTargets('测试流程'))[0];
+  const originalReview = client.review;
+  client.review = async (...args) => {
+    const reply = await originalReview(...args);
+    const originalDetail = client.reviewDetail;
+    client.reviewDetail = async (instance) => {
+      const detail = await originalDetail(instance);
+      const task = detail.result.tasks.find((entry) => entry.userId === scope.accountId);
+      task.taskStatus = 'COMPLETED';
+      task.taskResult = 'AGREE';
+      return detail;
+    };
+    return reply;
+  };
+  assert.equal((await workflow.approveBatchTarget(latest)).status, 'approved');
+  assert.equal(calls.length, 1);
+});
+
+const appBundle = join(directory, 'application.mjs');
+await build({ entryPoints: ['src/application.ts'], outfile: appBundle, bundle: true, format: 'esm', platform: 'node' });
+const { makeApplications } = await import(pathToFileURL(appBundle).href);
+
+test('application form follows a new template from the second page and refetches changed field definitions', async () => {
+  let required = false;
+  let customerFieldsChanged = false;
+  let created = 0;
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'test-org', user_id: 'test-user' }; },
+    async forms(_, cursor) {
+      return { result: cursor === '0' ? { processCodeList: [
+        { processCode: 'PROC-expense', processName: '日常报销' },
+      ], hasMore: true, nextCursor: 100 } : {
+        processCodeList: [{ processCode: 'PROC-new', processName: '新客户培训申请', dirName: '客户服务' }], hasMore: false,
+      } };
+    },
+    async self() {
+      return [{ corpId: 'test-org', userId: 'test-user', orgUserName: '申请人甲', depts: [{ deptId: 10, deptName: '开发' }] }];
+    },
+    async schema() {
+      return { result: { processCode: 'PROC-new', content: JSON.stringify({ items: [
+        { componentName: 'TextField', props: { label: '申请人', required: true } },
+        { componentName: 'DepartmentField', props: { label: '所属部门', required: true } },
+        { componentName: 'MoneyField', props: { label: '费用', required } },
+        { componentName: 'TextField', props: { label: customerFieldsChanged ? '客户编号' : '客户名称' } },
+        { componentName: 'DDMultiSelectField', props: { label: '方式', options: [{ value: '线上' }, { value: '线下' }] } },
+        { componentName: 'TableField', props: { label: '培训明细' }, children: [
+          { componentName: 'TextField', props: { label: '课程', required: true } },
+        ] },
+      ] }) } };
+    },
+    async forecast(_, request) {
+      assert.deepEqual(request.formComponentValues.find(({ name }) => name === '费用'), { name: '费用', value: '182.51' });
+      assert.deepEqual(request.formComponentValues.find(({ name }) => name === '所属部门'), { name: '所属部门', value: '10' });
+      assert.deepEqual(request.formComponentValues.find(({ name }) => name === '方式'), { name: '方式', value: '["线上"]' });
+      assert.equal(request.formComponentValues.find(({ name }) => name === '培训明细').value, '[[{"name":"课程","value":"演示"}]]');
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [
+        { activityName: '选择复核同事', targetSelect: true, workflowActor: { actorKey: 'review', actorType: 'approver', required: true } },
+      ] } };
+    },
+    async create(_, request) {
+      assert.deepEqual(request.targetSelectActioners, [{ actionerKey: 'review', actionerStaffIds: ['test-user'] }]);
+      created++;
+      return { success: true, result: 'test-application' };
+    },
+    async instance() { return { result: { processInstanceId: 'test-application', processCode: 'PROC-new' } }; },
+  };
+  const applications = makeApplications(client, () => {});
+  assert.equal((await applications.list('客户培训')).templates[0].code, 'PROC-new');
+  assert.equal((await applications.list('报销')).templates.length, 0);
+  const values = { 费用: 182.51, 客户名称: '测试', 方式: ['线上'], 培训明细: [{ 课程: '演示' }] };
+  const old = await applications.prepare('PROC-new', values, '', { 审批人: ['本人'] });
+  assert.equal(old.departmentNeeded, false);
+  assert.equal((await applications.view(old.ref)).values.申请人, '申请人甲');
+  const first = await applications.view(old.ref);
+  const preview = await applications.preview(old.ref, first.revision, first.values, first.department, {});
+  assert.equal(preview.phase, 'ready');
+  assert.equal(created, 0);
+  required = true;
+  customerFieldsChanged = true;
+  const stale = await applications.confirm(old.ref, preview.revision);
+  assert.equal(stale.phase, 'editing');
+  assert.equal(created, 0);
+  await applications.cancel(old.ref, stale.revision);
+  await assert.rejects(applications.view(old.ref), /已取消/);
+  const { 客户名称, ...rest } = values;
+  const current = await applications.prepare('PROC-new', { ...rest, 客户编号: 'NEW-01' }, '', { 审批人: ['本人'] });
+  const draft = await applications.view(current.ref);
+  assert.equal(draft.values.客户编号, 'NEW-01');
+  const ready = await applications.preview(current.ref, draft.revision, draft.values, draft.department, {});
+  const outcomes = await Promise.allSettled([
+    applications.confirm(current.ref, ready.revision),
+    applications.confirm(current.ref, ready.revision),
+  ]);
+  assert.equal(created, 1);
+  assert.equal(outcomes.filter(({ status }) => status === 'fulfilled').length, 1);
+  assert.equal((await applications.view(current.ref)).instance.id, 'test-application');
+});
+
+test('a template with an unavailable required control keeps its other prefilled fields, but cannot submit', async () => {
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'test-org', user_id: 'test-user' }; },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode: 'PROC-travel', processName: '出行申请' }] } }; },
+    async self() {
+      return [{ corpId: 'test-org', userId: 'test-user', orgUserName: '测试人', depts: [
+        { deptId: 10, deptName: '开发' }, { deptId: 11, deptName: '测试' },
+      ] }];
+    },
+    async schema() { return { result: { processCode: 'PROC-travel', content: { items: [
+      { componentName: 'TextField', props: { label: '事由', required: true } },
+      { componentName: 'DDBizSuite', props: { label: '考勤' } },
+    ] } } }; },
+    async forecast() { assert.fail('不支持的必填字段不能进入预测'); },
+    async create() { assert.fail('不能提交缺少必填字段的申请'); },
+  };
+  const applications = makeApplications(client, () => {});
+  const draft = await applications.prepare('PROC-travel', { 事由: '客户现场' }, '');
+  const view = await applications.view(draft.ref);
+  assert.deepEqual(draft.blocked, ['考勤']);
+  assert.equal(draft.departmentNeeded, true);
+  assert.equal(view.values.事由, '客户现场');
+  await assert.rejects(applications.preview(draft.ref, view.revision, view.values, '10', {}), /必填字段/);
+  await applications.cancel(draft.ref, view.revision);
+});
+
+test('a native DingTalk approval link is parsed without visiting its URL', () => {
+  assert.equal(approvalIdFromLink('https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?procInstId=demo_1#approval'), 'demo_1');
+  assert.throws(() => approvalIdFromLink('https://aflow.dingtalk.com.example.org/dingtalk/mobile/homepage.htm?procInstId=demo_1'), /原单链接/);
+  assert.throws(() => approvalIdFromLink('https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?procInstId=demo_1&procInstId=demo_2'), /有效/);
+});
+
+test('existing leave details show each verified time, unit and leave category', () => {
+  const entry = { id: 'leave-case', title: '请假申请' };
+  const details = { result: { processInstanceId: entry.id, status: 'RUNNING', formComponentValues: [
+    { componentType: 'DDHolidayField', name: '["开始时间","结束时间"]', value: '["2026-12-07","2026-12-08",2,"day","事假","考勤类型"]' },
+    { name: '请假事由', value: '测试' },
+  ] } };
+  assert.deepEqual(approvalDetail(details, entry).fields, [
+    { label: '开始时间', value: '2026-12-07' }, { label: '结束时间', value: '2026-12-08' },
+    { label: '请假类型', value: '事假' }, { label: '请假时长', value: '2 天' }, { label: '请假事由', value: '测试' },
+  ]);
+  assert.throws(() => approvalDetail(details, { ...entry, id: 'other' }), /不一致/);
+});
+
+test('single approval actions remain bound to the current owner, task and confirmation', async () => {
+  const calls = [];
+  const reservations = new Set();
+  let status = 'RUNNING';
+  let taskOwner = 'user-a';
+  let taskResult = 'NONE';
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'corp-a', corp_name: '测试组织', user_id: 'user-a' }; },
+    async instance(_, id) {
+      return { result: { processInstanceId: id, title: '通用审批', status,
+        tasks: [{ userId: taskOwner, taskId: 123, taskStatus: status, taskResult }] } };
+    },
+    async tasks() { return { result: { taskIdList: [{ taskId: 123 }] } }; },
+    async searchPerson() { return { result: [{ title: '测试同事', userId: 'user-b' }] }; },
+    async person() { return { result: { orgUserId: 'user-b', orgId: 10, orgName: '测试组织', orgUserName: '测试同事' } }; },
+    async review(...args) { calls.push(args); status = 'COMPLETED'; taskResult = 'AGREE'; return { success: true }; },
+  };
+  const review = makeSingleReview(client, async (profile, task) => {
+    const key = profile + ':' + task;
+    if (reservations.has(key)) return false;
+    reservations.add(key);
+    return true;
+  }, () => {});
+  const original = ref('original');
+  assert.deepEqual(await review.options(original), { available: true });
+  await assert.rejects(review.prepare(original, 'reject', '', ''), /需要填写理由/);
+  const transfer = await review.prepare(original, 'transfer', '', '测试同事');
+  assert.equal(transfer.recipient, '测试同事');
+  review.cancel(original, transfer.confirmationSecret);
+  await assert.rejects(review.confirm(original, transfer.confirmationSecret), /已失效/);
+  const stale = await review.prepare(original, 'reject', '测试', '');
+  taskOwner = 'user-b';
+  await assert.rejects(review.confirm(original, stale.confirmationSecret), /状态已变化/);
+  assert.equal(calls.length, 0);
+  taskOwner = 'user-a';
+  const ready = await review.prepare(original, 'approve', '同意', '');
+  assert.equal((await review.confirm(original, ready.confirmationSecret)).confirmed, true);
+  assert.equal(calls.length, 1);
+  await assert.rejects(review.confirm(original, ready.confirmationSecret), /已失效/);
+  assert.deepEqual(await review.options(original), { available: false });
+});
