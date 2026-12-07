@@ -46,7 +46,7 @@ export async function readAttachmentText(name: string, mime: string, bytes: Buff
     const rows = sheet.data.slice(first - 1, last);
     const columns = Math.min(24, rows.reduce((max, row) => Math.max(max, row.length), 0));
     const lines = rows.map((row, index) => [index + first, ...row.slice(0, columns).map((value) =>
-      (value instanceof Date ? value.toISOString() : String(value ?? '')).slice(0, 200))].join('\t'));
+      (value instanceof Date ? value.toISOString() : String(value ?? '')).replace(/[\t\r\n]+/g, ' ').slice(0, 200))].join('\t'));
     return { text: lines.join('\n').slice(0, outputLimit), sheet: sheet.sheet, sheets: sheets.map((entry) => entry.sheet),
       firstRow: first, lastRow: last, more: last < sheet.data.length, columns, limitedColumns: rows.some((row) => row.length > 24) };
   }

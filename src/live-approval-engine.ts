@@ -51,7 +51,7 @@ export const workstudio = definePlugin({
         const roots = declared ? ('root' in declared ? [declared] : declared) : [];
         return roots.map((root) => root.root === pendingRef ? {
           ...root, label: '钉钉 · 待我审批',
-          summary: '用户要求整类待办通过时，用 prepareBatchApproval 按真实钉钉模板生成确认单，接着用 open 打开返回的 ref。实际提交由用户在中间确认。问结果时用 batchApprovalStatus。查具体申请人用 find 钉钉待办，查询结果独立于界面筛选。单笔通过、拒绝或转交时使用 open 打开原单，由用户在中间选择并确认。有钉钉审批链接时用 resolveApprovalLink。查看材料时先 read 原单取得附件 locator，再用 readAttachmentText 读取正文，依据具体文件和页码给建议。分类和注意事项可用 reviewPending。',
+          summary: '用户要求整类待办通过时，用 prepareBatchApproval 按真实钉钉模板生成确认单，接着用 open 打开返回的 ref。实际提交由用户在中间确认。问结果时用 batchApprovalStatus。查具体申请人用 find 钉钉待办，查询结果独立于界面筛选。单笔通过、拒绝或转交时使用 open 打开原单，由用户在中间选择并确认。有钉钉审批链接时用 resolveApprovalLink。查看附件先 read 原单取得附件 locator，再用 readAttachmentText 读取正文。要给出并定位依据时，把已经读到的一段逐字原文作为 quote、用相同页或工作表段再次调用 readAttachmentText，再用 open 工具把返回的 openTarget.ref 和 openTarget.locator 原样传入。回复时标明文件名和页码或工作表行号。分类和注意事项可用 reviewPending。',
           examples: ['ws dingtalk-oa/dingtalk-oa prepareBatchApproval dingtalk-oa://pending --template 补卡申请',
             'ws dingtalk-oa/dingtalk-oa batchApprovalStatus <确认单ref>'],
         } : root.root === submittedRef ? {

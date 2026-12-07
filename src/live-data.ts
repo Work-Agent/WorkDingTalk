@@ -1,7 +1,10 @@
 import { object } from './dws.js';
 
-export type Pending = { id: string; title: string; createdAt?: number };
 export type Field = { label: string; value: string };
+export type Pending = {
+  id: string; title: string; createdAt?: number; applicant?: string; status?: string;
+  template?: string; summaryFields?: Field[];
+};
 export type FileRecord = { id: string; name: string; size?: number };
 export type Detail = { title: string; status: string; fields: Field[]; attachments: FileRecord[] };
 
@@ -26,6 +29,37 @@ export function records(value: unknown, depth = 0): Record<string, unknown>[] {
 
 const instanceKeys = ['processInstanceId', 'process_instance_id', 'instanceId', 'processInstanceIdStr'];
 
+const summaryEntities: Record<string, string> = {
+  '&amp;': '&', '&nbsp;': ' ', '&quot;': '"', '&#39;': "'", '&apos;': "'", '&lt;': '<', '&gt;': '>',
+};
+
+function summaryFields(value: string | undefined): Field[] {
+  if (!value) return [];
+  const fields = new Map<string, string>();
+  for (const line of value.slice(0, 8_000).replace(/<br\s*\/?>|<\/(?:p|div|li)>/gi, '\n').split(/\r?\n/)) {
+    const text = line.replace(/<[^>]*>/g, '').replace(/&(amp|nbsp|quot|#39|apos|lt|gt);/gi,
+      (entity) => summaryEntities[entity.toLowerCase()] ?? entity).trim();
+    const match = /^([^:：]{1,32})[:：]\s*(.+)$/.exec(text);
+    const label = match?.[1]?.trim();
+    const content = match?.[2]?.trim();
+    if (label && content && !fields.has(label)) fields.set(label, content);
+  }
+  return [...fields].map(([label, value]) => ({ label, value }));
+}
+
+function templateName(row: Record<string, unknown>, title: string | undefined, applicant: string | undefined) {
+  const named = valueAt(row, ['processName', 'templateName', 'processDefinitionName']);
+  if (named) return named.trim();
+  if (!title) return undefined;
+  const prefix = applicant ? applicant + '提交的' : '';
+  const fromTitle = prefix && title.startsWith(prefix) ? title.slice(prefix.length).trim()
+    : title.match(/^.+?提交的(.+)$/)?.[1]?.trim();
+  const displayName = fromTitle ?? title.trim();
+  // DingTalk titles for the same bot configuration workflow contain the name of the bot.
+  if (displayName.endsWith('的配置变更审批')) return '配置变更审批';
+  return fromTitle ?? (/(审批|申请|报销单|加班|补卡)$/.test(displayName) ? displayName : undefined);
+}
+
 export function pendingRows(payload: unknown): Pending[] {
   const found = new Map<string, Pending>();
   const list = records(payload);
@@ -35,7 +69,10 @@ export function pendingRows(payload: unknown): Pending[] {
     const title = valueAt(row, ['title', 'processInstanceTitle', 'instanceTitle', 'processTitle', 'subject', 'processName']);
     const timestamp = valueAt(row, ['processCreateTime', 'createTime']);
     const createdAt = timestamp && /^\d{13}$/.test(timestamp) ? Number(timestamp) : undefined;
-    if (!found.has(id) || title) found.set(id, { id, title: title ?? '审批单 · ' + id, createdAt });
+    const applicant = valueAt(row, ['originatorName']);
+    if (!found.has(id) || title) found.set(id, { id, title: title ?? '审批单 · ' + id, createdAt,
+      applicant, status: valueAt(row, ['status', 'processInstanceStatus']), template: templateName(row, title, applicant),
+      summaryFields: summaryFields(valueAt(row, ['formMassage', 'formMessage'])) });
   }
   if (found.size || Array.isArray(payload) || list.some((row) =>
     ['result', 'data', 'values', 'items', 'list', 'tasks', 'records', 'processInstances', 'listData']

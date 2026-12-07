@@ -5,6 +5,7 @@ import type { Field, Pending } from './live-data.js';
 import type { ReviewReport, ReviewRow } from './review.js';
 import { batchPrefix, type BatchView } from './batch-contract.js';
 import { renderBatch } from './batch-page.js';
+import { parseAttachmentPosition, splitAttachmentView, type AttachmentPosition } from './attachment-position.js';
 
 type PendingItem = Pending & { ref: string };
 type Document = { type: 'document'; title: string; status: string; fields: Field[] };
@@ -14,10 +15,12 @@ type FilePayload = { name: string; length: number; mime: string; attachmentSecre
 
 const bridge = window.workStudio;
 const params = new URLSearchParams(location.search);
-const ref = params.get('ref') || pendingRef;
-const locator = params.get('locator');
+const viewResource = splitAttachmentView(params.get('ref') || pendingRef);
+const ref = viewResource.ref;
+const locator = params.get('locator') ?? viewResource.locator ?? null;
 const submitted = ref === submittedRef;
 const copied = ref === copiedRef;
+const grouped = ref === pendingRef || submitted;
 const target = document.querySelector<HTMLElement>('#approval')!;
 const status = document.querySelector<HTMLElement>('#page-status')!;
 let authorizationTimer: number | undefined;
@@ -104,9 +107,93 @@ export async function openResource(item: { ref: string; title: string }): Promis
   if (!result.ok) throw new Error(result.error.message);
 }
 
-function appendRows(list: HTMLElement, entries: PendingItem[]): void {
-  list.replaceChildren();
-  list.append(...entries.map((entry) => openRow(entry.title, entry.ref)));
+const listDate = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+});
+
+function renderListRow(entry: PendingItem): HTMLButtonElement {
+  const row = openRow(entry.title, entry.ref);
+  const label = node('span', undefined, 'inbox-label');
+  const fields = entry.summaryFields ?? [];
+  const useful = (pattern: RegExp) => fields.find(({ label }) => pattern.test(label));
+  const start = useful(/^(开始时间|开始日期|出发时间)$/);
+  const end = useful(/^(结束时间|结束日期|返回时间)$/);
+  const period = start && end ? `${start.value} 至 ${end.value}` : start?.value ?? end?.value;
+  const name = useful(/^(项目名称|申请内容|申请事项|出差地点|目的地)$/);
+  const title = name?.value ?? period ??
+    (entry.applicant && entry.title.startsWith(entry.applicant + '提交的')
+      ? entry.title.slice(entry.applicant.length + 3) : entry.title);
+  const heading = node('strong', title.trim().slice(0, 110), 'inbox-title-text');
+  label.append(heading);
+  const candidates = [
+    useful(/^(发起部门|申请部门|所属部门)$/), useful(/^(时长|加班时长|请假时长|天数)$/),
+    useful(/^(报销金额|申请金额|金额|总金额)$/), useful(/^(请假类型|加班类型)$/),
+    useful(/^(加班原因|请假事由|出差事由|事由|申请原因|项目概述|审批详情)$/),
+    ...fields,
+  ];
+  const seenFields = new Set(name ? [name.label] : [start?.label, end?.label]);
+  const keyFields: string[] = [];
+  for (const field of candidates) {
+    if (!field || seenFields.has(field.label) || field.value === title || /附件|链接|网址/.test(field.label)) continue;
+    seenFields.add(field.label);
+    const text = /^(发起部门|申请部门|所属部门)$/.test(field.label) ? field.value : `${field.label} ${field.value}`;
+    keyFields.push(text.replace(/\s+/g, ' ').slice(0, 74));
+    if (keyFields.length === 2) break;
+  }
+  const metadata = submitted || !entry.applicant ? keyFields : [entry.applicant, ...keyFields];
+  if (metadata.length) label.append(node('span', metadata.join(' · '), 'muted inbox-subtitle'));
+  const aside = node('span', undefined, 'inbox-meta');
+  if (entry.createdAt) {
+    const time = node('time', listDate.format(entry.createdAt));
+    time.dateTime = new Date(entry.createdAt).toISOString();
+    aside.append(time);
+  }
+  const age = entry.createdAt ? Math.floor((Date.now() - entry.createdAt) / 86_400_000) : 0;
+  if (ref === pendingRef && age >= 10) aside.append(node('span', '已待 ' + age + ' 天', 'evidence-chip is-attention'));
+  if (ref !== pendingRef && entry.status) aside.append(node('span', approvalStatus(entry.status), 'evidence-chip'));
+  const arrow = node('span', '›', 'inbox-arrow');
+  arrow.setAttribute('aria-hidden', 'true');
+  row.replaceChildren(label, aside, arrow);
+  row.setAttribute('aria-label', entry.title);
+  return row;
+}
+
+function renderGroupedRows(list: HTMLElement, entries: PendingItem[], expanded: Set<string>, collapsed: Set<string>): void {
+  const groups = new Map<string, PendingItem[]>();
+  const sorted = [...entries].sort((left, right) => (right.createdAt ?? 0) - (left.createdAt ?? 0));
+  for (const entry of sorted) {
+    const name = entry.template || '其他审批';
+    let rows = groups.get(name);
+    if (!rows) groups.set(name, rows = []);
+    rows.push(entry);
+  }
+  list.replaceChildren(...[...groups].map(([name, rows]) => {
+    const section = node('details', undefined, 'inbox-group');
+    section.open = !collapsed.has(name);
+    section.addEventListener('toggle', () => { if (section.open) collapsed.delete(name); else collapsed.add(name); });
+    const heading = node('summary');
+    heading.append(node('span', name, 'inbox-group-title'), node('span', `${rows.length} 张`, 'inbox-group-count'));
+    const content = node('div', undefined, 'inbox-group-rows');
+    section.append(heading, content);
+    const limit = 3;
+    const more = node('button', undefined, 'inbox-more');
+    more.type = 'button';
+    function render() {
+      const all = expanded.has(name);
+      content.replaceChildren(...rows.slice(0, all ? rows.length : limit).map(renderListRow));
+      more.textContent = all ? '收起其余记录' : `查看剩余 ${rows.length - limit} 张`;
+      more.setAttribute('aria-expanded', String(all));
+    }
+    if (rows.length > limit) {
+      more.addEventListener('click', () => {
+        if (expanded.has(name)) expanded.delete(name); else expanded.add(name);
+        render();
+      });
+      section.append(more);
+    }
+    render();
+    return section;
+  }));
 }
 
 async function showList(): Promise<void> {
@@ -115,11 +202,14 @@ async function showList(): Promise<void> {
   filter.placeholder = '搜索审批标题或粘贴钉钉审批链接';
   filter.setAttribute('aria-label', '审批关键词');
   filter.className = 'approval-search';
-  const list = node('div', undefined, 'folder-list');
+  const list = node('div', undefined, grouped ? 'folder-list approval-inbox is-grouped' : 'folder-list approval-inbox');
+  const expanded = new Set<string>();
+  const collapsed = new Set<string>();
   const pageLabel = node('span', undefined, 'muted');
   let current: ApprovalList | undefined;
   let requested = { keyword: '', page: 1 };
   let request = 0;
+  const count = node('span', undefined, 'muted inbox-subtitle');
   const query = async (keyword: string, page: number) => {
     requested = { keyword, page };
     const id = ++request;
@@ -128,16 +218,19 @@ async function showList(): Promise<void> {
     previous.disabled = next.disabled = true;
     retry.hidden = true;
     try {
-      const result = await call<ApprovalList>('refreshList', { query: keyword, page });
+      const result = await call<ApprovalList>(grouped ? 'groupedList' : 'refreshList', { query: keyword, page });
       if (id !== request) return;
       if (ref === pendingRef && result.page > 1 && !result.items.length && !result.hasMore) {
         await query(keyword, 1);
         return;
       }
       current = result;
-      appendRows(list, result.items);
+      if (grouped) renderGroupedRows(list, result.items, expanded, collapsed);
+      else list.replaceChildren(...result.items.map(renderListRow));
+      count.textContent = result.hasMore || result.page > 1
+        ? '本页 ' + result.items.length + ' 张' : result.items.length + ' 张';
       if (!result.items.length) list.append(node('p', '没有符合条件的记录。', 'muted'));
-      pageLabel.textContent = result.items.length || result.page > 1 ? '第 ' + result.page + ' 页' : '';
+      pageLabel.textContent = !grouped && (result.hasMore || result.page > 1) ? '第 ' + result.page + ' 页' : '';
       previous.hidden = result.page <= 1;
       next.hidden = !result.hasMore;
       status.textContent = '';
@@ -174,10 +267,20 @@ async function showList(): Promise<void> {
     await openResource(await call('resolveApprovalLink', { url: filter.value }));
   });
   openLink.hidden = true;
-  const header = node('header', undefined, 'list-heading');
-  header.append(node('h1', submitted ? '我发起的' : copied ? '抄送给我' : '待我审批'));
-  target.replaceChildren(header, filter, openLink, list, footer);
-  renderActions(submitted ? 'submitted' : copied ? 'copied' : 'pending');
+  const header = node('header', undefined, grouped ? 'inbox-toolbar' : 'list-heading');
+  const heading = node('div', undefined, 'inbox-heading');
+  heading.append(node('h1', submitted ? '我发起的' : copied ? '抄送给我' : '待我审批'), count);
+  header.append(heading);
+  if (grouped) {
+    const search = node('div', undefined, 'inbox-search-tools');
+    search.append(filter, openLink);
+    header.append(search);
+    renderActions(submitted ? 'submitted' : 'pending', header);
+    target.replaceChildren(header, list, footer);
+  } else {
+    target.replaceChildren(header, filter, openLink, list, footer);
+    renderActions('copied');
+  }
   const updates = ref === pendingRef ? watchApprovalEvent('pendingChanged', () => {
     window.clearTimeout(filterTimer);
     const keyword = openLink.hidden ? filter.value.trim() : requested.keyword;
@@ -196,12 +299,21 @@ function appendFields(container: HTMLElement, fields: Field[]): void {
   container.append(list);
 }
 
-function renderFile(file: FileItem): HTMLDetailsElement {
+function renderFile(file: FileItem, position?: AttachmentPosition): HTMLDetailsElement {
   const details = node('details');
   details.dataset.locator = file.locator;
-  details.append(node('summary', file.name));
+  const heading = node('summary');
+  heading.append(node('span', file.name));
+  if (position) {
+    const location = position.page ? '第 ' + position.page + ' 页'
+      : position.row ? '第 ' + position.row + ' 行' : '已定位';
+    heading.append(node('span', location, 'evidence-chip attachment-location'));
+  }
+  details.append(heading);
   const output = node('div', undefined, 'live-file');
   const preview = node('div', undefined, 'attachment-preview');
+  const excerpt = node('div', undefined, 'attachment-excerpt');
+  excerpt.hidden = true;
   const notice = node('p', undefined, 'muted');
   notice.setAttribute('role', 'status');
   const controls = node('div', undefined, 'actions attachment-pager');
@@ -216,7 +328,7 @@ function renderFile(file: FileItem): HTMLDetailsElement {
     } catch (error) { notice.textContent = error instanceof Error ? error.message : '下载失败，请重试。'; }
   });
   controls.append(save);
-  output.append(notice, preview, controls);
+  output.append(notice, excerpt, preview, controls);
   details.append(output);
 
   let loaded = false;
@@ -239,7 +351,7 @@ function renderFile(file: FileItem): HTMLDetailsElement {
       notice.textContent = '正在预览…';
       const payload = await call<FilePayload>('readAttachment', { attachment: file.locator });
       const bytes = Uint8Array.from(atob(payload.attachmentSecret), (character) => character.charCodeAt(0));
-      await renderer.showAttachmentPreview(preview, payload.name, payload.mime, bytes);
+      await renderer.showAttachmentPreview(preview, payload.name, payload.mime, bytes, position);
       loaded = true;
       notice.textContent = '';
     } catch (error) {
@@ -248,25 +360,64 @@ function renderFile(file: FileItem): HTMLDetailsElement {
     } finally { loading = false; }
   };
   details.addEventListener('toggle', () => { void load(); });
-  if (locator === file.locator) {
+  if (position) {
     details.open = true;
     details.dataset.located = 'true';
     requestAnimationFrame(() => details.scrollIntoView({ block: 'nearest' }));
+    if (position.evidence) {
+      void call<{ before: string; quote: string; after: string } | null>('attachmentEvidence', {
+        attachment: file.locator, evidence: position.evidence,
+      }).then((passage) => {
+        const title = node('strong', '引用原文');
+        const paragraph = node('p');
+        if (passage) paragraph.append(passage.before, node('mark', passage.quote), passage.after);
+        else paragraph.textContent = '引用片段已失效，仍可查看定位的文件。';
+        excerpt.replaceChildren(title, paragraph);
+        excerpt.hidden = false;
+      }).catch(() => {});
+    }
   }
   return details;
 }
 
-function showDocument(document: Document, files: FileItem[]): void {
-  const fields = node('section');
-  fields.append(node('h2', '审批字段'));
-  appendFields(fields, document.fields);
-  const attachments = node('section');
-  attachments.append(node('h2', '审批附件'));
+function approvalStatus(status: string): string {
+  return ({ RUNNING: '审批中', COMPLETED: '已结束', TERMINATED: '已终止', CANCELED: '已撤回', CANCELLED: '已撤回',
+    AGREE: '已同意', REFUSE: '已拒绝', REJECT: '已拒绝' } as Record<string, string>)[status] ?? status;
+}
+
+function showDocument(approval: Document, files: FileItem[]): void {
+  const position = parseAttachmentPosition(locator);
+  const selected = files.find((file) => file.locator === position?.attachment);
+  const header = node('header', undefined, 'approval-heading');
+  header.append(node('h1', approval.title), node('span', approvalStatus(approval.status), 'evidence-chip'));
+  const overview = node('div', undefined, 'approval-panel approval-overview');
+  const keyFields = approval.fields.filter(({ label }) => /时间|日期|时长|天数|金额|合计|事由|原因|申请内容|审批详情|部门|地点/.test(label));
+  const important = (keyFields.length ? keyFields : approval.fields).slice(0, 6);
+  if (important.length) appendFields(overview, important);
+  else overview.append(node('p', '钉钉没有返回可展示的摘要字段。', 'muted'));
+  const fields = node('div', undefined, 'approval-panel');
+  appendFields(fields, approval.fields);
+  const attachments = node('div', undefined, 'approval-panel approval-attachments');
   if (!files.length) attachments.append(node('p', '未发现可读取的附件。', 'muted'));
-  else attachments.append(...files.map(renderFile));
-  const actions = node('div');
-  target.replaceChildren(node('h1', document.title), node('p', document.status, 'order-status'), actions, fields, attachments);
+  else attachments.append(...files.map((file) => renderFile(file, file === selected ? position : undefined)));
+  const tabs = node('div', undefined, 'approval-tabs');
+  tabs.setAttribute('role', 'group');
+  tabs.setAttribute('aria-label', '查看审批内容');
+  const panels = [{ label: '摘要', panel: overview }, { label: '原单', panel: fields },
+    { label: '附件 ' + files.length, panel: attachments }];
+  const controls = panels.map(({ label, panel }) => button(label, async () => activate(panel)));
+  function activate(current: HTMLElement) {
+    for (const [index, { panel }] of panels.entries()) {
+      panel.hidden = panel !== current;
+      controls[index]!.setAttribute('aria-pressed', String(panel === current));
+    }
+  }
+  tabs.append(...controls);
+  const actions = node('div', undefined, 'approval-footer');
+  target.replaceChildren(header, tabs, overview, fields, attachments, actions);
+  activate(position ? attachments : overview);
   status.textContent = '';
+  if (position && !selected) status.textContent = '当前审批详情里找不到被引用的附件。';
   renderActions('document', actions);
 }
 

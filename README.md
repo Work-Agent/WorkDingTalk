@@ -11,21 +11,21 @@ npm ci
 npm run build
 ```
 
-在 WorkStudio 的插件面板选择手动安装，填入构建输出的 `build/dingtalk-oa` 绝对路径。分发演示版时执行 `npm run package`，将生成可直接安装的 `build/dingtalk-oa-0.2.0-demo.zip`。演示包包含引擎、页面和 SDK 生成的命令契约。
+在 WorkStudio 的插件面板选择手动安装，填入构建输出的 `build/dingtalk-oa` 绝对路径。分发演示版时执行 `npm run package`，将生成可直接安装的 `build/dingtalk-oa-0.2.1-demo.zip`。演示包包含引擎、页面和 SDK 生成的命令契约。
 
 ## 真实钉钉审批安装包
 
-执行 `npm run package:live` 生成 `build/dingtalk-oa-0.2.0.zip`。同一个 ZIP 支持 Apple 芯片 Mac、Intel Mac、Windows x64 和 Linux x64（glibc）。通过 WorkStudio「插件 → 手动安装」直接选择 ZIP。首次打开时，插件在自己的数据目录解出当前平台的钉钉程序并校验 SHA-256，其余平台的程序保留在包内的压缩文件。后续启动复用已校验的本地程序。请使用带 Zstandard 解压能力的 WorkStudio 版本。
+执行 `npm run package:live` 生成 `build/dingtalk-oa-0.2.1.zip`。同一个 ZIP 支持 Apple 芯片 Mac、Intel Mac、Windows x64 和 Linux x64（glibc）。通过 WorkStudio「插件 → 手动安装」直接选择 ZIP。首次打开时，插件在自己的数据目录解出当前平台的钉钉程序并校验 SHA-256，其余平台的程序保留在包内的压缩文件。后续启动复用已校验的本地程序。请使用带 Zstandard 解压能力的 WorkStudio 版本。
 
 发布打包机需要 `tar`、`zip`、`unzip` 和 `zstd`。打包从固定版本的钉钉官方 GitHub Release 获取四个压缩包并分别校验 SHA-256。已有官方原包时，可用 `DINGTALK_OA_DWS_ASSETS_DIR` 指定存放这些原名文件的目录。使用 `npm run smoke:runtime` 检查 ZIP、当前平台的解包和缓存，再启动随包提供的钉钉程序。
 
-钉钉分组下显示「待我审批」「我发起的」「抄送给我」，前两项显示各自的未筛选总数，打开入口时中间页面自动加载第一页。更新插件后在右侧开一个新会话加载命令和资源。
+钉钉分组下显示「待我审批」「我发起的」「抄送给我」，前两项显示各自的未筛选总数。待办和发起记录按审批类型分组，每组先显示最新的三张，剩余记录可就地展开。列表从钉钉摘要提取项目名称、部门、时间等关键信息。更新插件后在右侧开一个新会话加载命令和资源。
 
 在右侧输入「帮我把补卡申请全部通过」。插件用钉钉表单编码查找当前登录人在该组织的待处理任务，生成确认单。可以取消勾选或查看原单，点「确认通过」才提交真实钉钉。插件在提交前再核对当前任务和审批人，逐单显示回查结果。遇到回执不明确的任务时先查原单，同一任务不会由批量命令自动重发。
 
 打开本人待办后，可在原单上通过、拒绝或转交。插件向钉钉重新核实当前任务，用户在确认页提交后回查结果。也可以在审批列表搜索标题、粘贴钉钉审批原单链接，或让 Agent 查询同一来源的真实记录。抄送单提供查看权限。
 
-点文件名在原单页预览 PDF、Word、Excel、图片和文本。大文件可通过保存对话框下载原件。Agent 可按页引用 PDF 正文、按工作表引用 Excel 内容或读取 Word 和文本。扫描页没有文字层时，打开附件查看原图。
+从原单的「摘要」「原单」「附件」切换核对信息。点文件名可以预览 PDF、Word、Excel、图片和文本。大文件可通过保存对话框下载原件。Agent 可引用附件正文并用 `open` 在中间打开来源，定位 PDF 页码或 Excel 工作表和行。扫描页没有文字层时，打开附件查看原图。
 
 在右侧输入「发起通用审批，申请内容是……，详情是……」；也可以从「我发起的」点「发起申请」选择模板。插件在当前组织账号下查询最新可见模板，并依据钉钉当时返回的字段、选项和必填项生成表单。Agent 根据对话或用户提供的材料填写可确定的内容，发起人取当前钉钉账号。有明确主部门、唯一所属部门或本次运行中已确认使用过的部门时自动带入，其余情况从本人所属部门中选择。
 
@@ -35,13 +35,13 @@ npm run build
 
 源码 PR 运行「Verify plugin」。同一个 ZIP 会交给四个平台的 runner，分别验证解包、缓存复用和钉钉程序启动。扫码、读取真实待办和打开审批确认页在 WorkStudio 内用测试账号验收。
 
-源码合并到 `main` 后，推送对应 `package.json` 版本的稳定标签，例如 `v0.2.0`。发布 Action 通过四平台检查后创建 GitHub Release，上传 ZIP 和 SHA-256 校验文件。首次上架在 [PluginRegistry](https://github.com/Work-Agent/PluginRegistry) 新增 `plugins/dingtalk-oa.json`，登记正式 Release 的下载地址和哈希，由项目组人工审核。登记后可由项目组接入 Registry GitHub App，为后续版本自动提交更新 PR。
+源码合并到 `main` 后，推送对应 `package.json` 版本的稳定标签，例如 `v0.2.1`。发布 Action 通过四平台检查后创建 GitHub Release，上传 ZIP 和 SHA-256 校验文件。首次上架在 [PluginRegistry](https://github.com/Work-Agent/PluginRegistry) 新增 `plugins/dingtalk-oa.json`，登记正式 Release 的下载地址和哈希，由项目组人工审核。登记后可由项目组接入 Registry GitHub App，为后续版本自动提交更新 PR。
 
 ## 真实钉钉只读安装包
 
-在 Apple 芯片的 macOS 上执行 `npm run package:readonly`，安装 `build/dingtalk-oa-0.2.0-readonly-mac-arm64.zip`。ZIP 包含钉钉官方 DWS 及许可证，构建时验证固定版本发布包的 SHA-256。已有官方归档时，可用 `DINGTALK_OA_DWS_ARCHIVE` 指定本地文件。
+在 Apple 芯片的 macOS 上执行 `npm run package:readonly`，安装 `build/dingtalk-oa-0.2.1-readonly-mac-arm64.zip`。ZIP 包含钉钉官方 DWS 及许可证，构建时验证固定版本发布包的 SHA-256。已有官方归档时，可用 `DINGTALK_OA_DWS_ARCHIVE` 指定本地文件。
 
-从插件主页或左侧「钉钉审批 · 只读」打开页面，按提示完成本插件的钉钉授权。使用「待我审批」或「我发起的」分页查看本人记录，也可以按标题筛选。打开原单并点附件名预览。暂无法预览的文件可保存原件。
+从插件主页或左侧「钉钉审批 · 只读」打开页面，按提示完成本插件的钉钉授权。使用「待我审批」或「我发起的」按类型查看本人记录，也可以搜索筛选。打开原单并点附件名预览。暂无法预览的文件可保存原件。
 
 只读包仅调用个人待办和发起记录、单据详情及已有权限的附件下载地址。钉钉授权文件保存在插件的本地数据目录。模型登录继续使用现有的 OneAPI 配置。
 
@@ -49,7 +49,7 @@ npm run build
 
 ## 真实钉钉联调安装包
 
-在 Apple 芯片的 macOS 上执行 `npm run package:test`。默认包 `build/dingtalk-oa-0.2.0-test-unconfigured-mac-arm64.zip` 可安装，写操作关闭。指定联调范围后，用 `DINGTALK_OA_TEST_SCOPE=/绝对路径/测试范围.json npm run package:test` 生成 `build/dingtalk-oa-0.2.0-test-mac-arm64.zip`。配置文件包含 `processCode`、`organizationId`、`accountId`、`people`（`id` 和 `name` 数组成员）和 `instances`（指定测试单据实例 ID 数组）。这些值写入包的范围配置，授权文件由钉钉登录单独产生。
+在 Apple 芯片的 macOS 上执行 `npm run package:test`。默认包 `build/dingtalk-oa-0.2.1-test-unconfigured-mac-arm64.zip` 可安装，写操作关闭。指定联调范围后，用 `DINGTALK_OA_TEST_SCOPE=/绝对路径/测试范围.json npm run package:test` 生成 `build/dingtalk-oa-0.2.1-test-mac-arm64.zip`。配置文件包含 `processCode`、`organizationId`、`accountId`、`people`（`id` 和 `name` 数组成员）和 `instances`（指定测试单据实例 ID 数组）。这些值写入包的范围配置，授权文件由钉钉登录单独产生。
 
 从「我发起的」进入发起测试申请，选择发起部门并填写表单。插件预测流向并核对审批人和抄送人，只允许进入指定测试名单。中间页面列出拟提交内容和流程节点，用户确认后向钉钉发起。发起表单支持文本、多行文本、数字、金额、日期和静态单选。
 
