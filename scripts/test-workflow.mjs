@@ -591,3 +591,115 @@ test('single approval actions remain bound to the current owner, task and confir
   await assert.rejects(review.confirm(original, ready.confirmationSecret), /已失效/);
   assert.deepEqual(await review.options(original), { available: false });
 });
+
+test('chat originals are separated, confirmed once and encoded for the DingTalk image and attachment controls', async () => {
+  const bundle = join(directory, 'application-uploads.mjs');
+  await build({ stdin: { contents: "export { activateApplications } from './src/application.ts'; export { applicationCommands } from './src/application-commands.ts'; export { DingTalkReader } from './src/dws.ts';",
+    resolveDir: process.cwd() }, outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { activateApplications, applicationCommands, DingTalkReader } = await import(pathToFileURL(bundle).href);
+  const { readFile } = await import('node:fs/promises');
+  const report = Buffer.from('%PDF-1.4\nTest report\n');
+  const image = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jf2kAAAAASUVORK5CYII=', 'base64');
+  const originals = new Map([['file:///workspace/立项报告.pdf', report], ['file:///workspace/.workstudio/attachments/截图.png', image]]);
+  const operations = [];
+  let failImage = true;
+  let created = 0;
+  let ambiguous = false;
+  let updatePath = false;
+  const fileInfo = { spaceId: '100', fileName: '立项报告.pdf', fileSize: String(report.length), fileType: 'pdf', fileId: '200' };
+  DingTalkReader.prototype.json = async (args, write) => {
+    const flag = (name) => args[args.indexOf(name) + 1];
+    if (args[0] === 'auth') return { authenticated: true, corp_id: 'test-org', user_id: 'test-user' };
+    if (args[0] === 'contact') return [{ corpId: 'test-org', userId: 'test-user',
+      orgUserName: '测试人', depts: [{ deptId: 10, deptName: '开发' }] }];
+    if (args[2] === 'list-forms') return { result: { hasMore: false, processCodeList: [{ processCode: 'PROC-project', processName: '立项申请' }] } };
+    if (args[2] === 'form-schema') return { result: { processCode: 'PROC-project', content: { items: [
+      { componentName: 'TextareaField', props: { label: '项目概述', required: true } },
+      { componentName: 'DDPhotoField', props: { label: '图片' } },
+      { componentName: 'DDAttachment', props: { label: '附件', required: true } },
+      ...(ambiguous ? [{ componentName: 'DDAttachment', props: { label: '其他材料' } }] : []),
+    ] } } };
+    if (args[2] === 'forecast-process') {
+      const fileFields = JSON.parse(flag('--request')).formComponentValues[0].map(({ name }) => name);
+      const hasFiles = fileFields.includes('附件') && fileFields.includes('图片');
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [{
+        activityId: 'approve', activityName: updatePath && hasFiles ? '新负责人' : '项目负责人',
+        activityType: 'approval', activityActioners: [{ userId: 'owner', name: '负责人' }],
+      }] } };
+    }
+    if (args[3] === 'upload') {
+      assert.equal(write, true);
+      assert(args.includes('--yes'));
+      const data = await readFile(flag('--file'));
+      operations.push(args[2]);
+      if (args[2] === 'attachment') {
+        assert.deepEqual(data, report);
+        assert.equal(flag('--file-name'), '立项报告.pdf');
+        return { ok: true, data: fileInfo };
+      }
+      assert.equal(args[2], 'image');
+      assert.deepEqual(data, image);
+      if (failImage) throw new Error('test upload failure');
+      return { ok: true, data: { mediaIdV2: 'demo-media-id' } };
+    }
+    if (args[2] === 'create-instance') {
+      const values = JSON.parse(flag('--request')).formComponentValues;
+      assert.deepEqual(values.map(({ name }) => name), ['项目概述', '图片', '附件']);
+      assert.equal(values[0].value, '从报告提取的摘要');
+      assert.deepEqual(JSON.parse(values[1].value), ['demo-media-id']);
+      assert.deepEqual(JSON.parse(values[2].value), [fileInfo]);
+      created++;
+      return { success: true, result: 'project-001' };
+    }
+    if (args[2] === 'detail') return { result: { processInstanceId: 'project-001', processCode: 'PROC-project' } };
+    assert.fail('unexpected DingTalk command: ' + args.join(' '));
+  };
+
+  const applications = activateApplications(directory, () => {});
+  const commands = applicationCommands(() => applications, () => { assert.fail('chat files use the SDK reference reader'); });
+  const context = { fs: { async read(ref) {
+    const bytes = originals.get(ref);
+    assert(bytes, 'only the chat attachment references are readable');
+    return bytes;
+  } } };
+  const prepare = () => commands['dingtalk-oa.prepareApplication'].run({
+    processCode: 'PROC-project', values: JSON.stringify({ 项目概述: '从报告提取的摘要' }),
+    attachments: JSON.stringify([...originals.keys()]),
+  }, context);
+  const preview = (view, files = view.files) => applications.preview(
+    view.ref, view.revision, view.values, view.department, {}, files,
+  );
+
+  const draft = await applications.view((await prepare()).ref);
+  assert.deepEqual(draft.files.map(({ name, field }) => [name, field]), [['立项报告.pdf', '附件'], ['截图.png', '图片']]);
+  await assert.rejects(preview(draft, draft.files.slice(1)), /请添加「附件」/);
+  const ready = await preview(draft);
+  assert.equal(ready.phase, 'ready');
+  assert.deepEqual(operations, []);
+  const failed = await applications.confirm(ready.ref, ready.revision);
+  assert.equal(failed.phase, 'editing');
+  assert.match(failed.message, /截图\.png/);
+  assert.deepEqual(failed.files, draft.files);
+  assert.equal(created, 0);
+
+  failImage = false;
+  updatePath = true;
+  const retry = await preview(failed);
+  const changed = await applications.confirm(retry.ref, retry.revision);
+  assert.match(changed.message, /审批路径发生变化/);
+  assert.deepEqual(operations, ['attachment', 'image', 'image']);
+  assert.equal(created, 0);
+  const updated = await preview(changed);
+  assert.match(updated.review.lines[0], /新负责人/);
+  assert.equal((await applications.confirm(updated.ref, updated.revision)).phase, 'submitted');
+  assert.equal(created, 1);
+  assert.deepEqual(operations, ['attachment', 'image', 'image']);
+
+  ambiguous = true;
+  const cancelled = await applications.view((await prepare()).ref);
+  assert.equal(cancelled.files[0].field, '');
+  await assert.rejects(preview(cancelled), /选择表单中的图片或附件栏/);
+  await applications.cancel(cancelled.ref, cancelled.revision);
+  await assert.rejects(applications.view(cancelled.ref), /已取消/);
+  assert.deepEqual(operations, ['attachment', 'image', 'image']);
+});

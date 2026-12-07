@@ -1,5 +1,5 @@
 import { object } from './dws.js';
-import type { ApplicationField, ApplicationValue, ApplicationValues } from './application-contract.js';
+import { isFileField, type ApplicationField, type ApplicationValue, type ApplicationValues } from './application-contract.js';
 
 export function required(value: unknown): boolean {
   return value === true || value === 'true' || value === 1 || value === '1';
@@ -25,7 +25,7 @@ const basicInputs: Partial<Record<string, ApplicationField['input']>> = {
   DepartmentField: 'department', InnerContactField: 'person', RelateField: 'related', AddressField: 'address',
 };
 
-export function formFields(raw: unknown): ApplicationField[] {
+export function formFields(raw: unknown, inTable = false): ApplicationField[] {
   const content: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
   const items = Array.isArray(content) ? content : object(content)?.items;
   if (!Array.isArray(items)) throw new Error('钉钉表单结构无法识别。');
@@ -38,9 +38,10 @@ export function formFields(raw: unknown): ApplicationField[] {
     const labels = strings(props.label);
     const knownLabel = typeof props.label === 'string' ? props.label : labels?.[0];
     const name = knownLabel || (type === 'DDBizSuite' ? String(props.bizType || '钉钉专用表单') : type || '未知控件');
+    const fileInput = type === 'DDPhotoField' ? 'image' : type === 'DDAttachment' ? 'attachment' : undefined;
     const field: ApplicationField = {
       name,
-      input: basicInputs[type] ?? 'unavailable',
+      input: basicInputs[type] ?? (!inTable ? fileInput : undefined) ?? 'unavailable',
       required: required(props.required) || (Array.isArray(props.validate) &&
         props.validate.some((rule) => required(object(rule)?.required) || object(rule)?.type === 'required')),
     };
@@ -70,7 +71,7 @@ export function formFields(raw: unknown): ApplicationField[] {
     if (type === 'TableField') {
       const children = row?.children ?? props.children;
       if (Array.isArray(children) && children.length) {
-        field.children = formFields(children);
+        field.children = formFields(children, true);
         if (field.children.some((child) => child.input !== 'unavailable')) field.input = 'table';
       }
     }
@@ -98,6 +99,10 @@ function date(value: string, withTime: boolean): string | undefined {
 }
 
 function fieldValue(field: ApplicationField, raw: unknown, complete: boolean): ApplicationValue | undefined {
+  if (isFileField(field)) {
+    if (raw !== undefined) fail(field, '请通过文件栏添加原件');
+    return;
+  }
   if (raw === undefined || raw === '' || (Array.isArray(raw) && !raw.length)) {
     if (complete && field.required) fail(field, '为必填项');
     return;
