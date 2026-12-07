@@ -18,7 +18,7 @@ await build({ entryPoints: ['src/review.ts'], outfile: reviewBundle, bundle: tru
 const { reviewRow, reviewReport } = await import(pathToFileURL(reviewBundle).href);
 const liveDataBundle = join(directory, 'live-data.mjs');
 await build({ entryPoints: ['src/live-data.ts'], outfile: liveDataBundle, bundle: true, format: 'esm', platform: 'node' });
-const { countApprovalPages, approvalPageAfterLimit, approvalDetail, approvalIdFromLink } = await import(pathToFileURL(liveDataBundle).href);
+const { countApprovalPages, approvalPageAfterLimit, approvalDetail, approvalIdFromLink, pendingRows } = await import(pathToFileURL(liveDataBundle).href);
 const batchBundle = join(directory, 'batch.mjs');
 await build({ entryPoints: ['src/batch.ts'], outfile: batchBundle, bundle: true, format: 'esm', platform: 'node' });
 const { makeApprovalBatch } = await import(pathToFileURL(batchBundle).href);
@@ -33,7 +33,40 @@ const scope = {
   people: [{ id: 'backup', name: '测试接收人' }], instances: ['allowed-test-instance'],
 };
 
-test('open pending page and badge refresh after single and batch decisions, while submitted history stays visible', async (t) => {
+test('attachment evidence keeps the file locator, exact source text and page or sheet location', async () => {
+  const bundle = join(directory, 'attachment-position.mjs');
+  await build({ entryPoints: ['src/attachment-position.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { attachmentPosition, attachmentViewRef, parseAttachmentPosition, splitAttachmentView, findQuotedPassage } =
+    await import(pathToFileURL(bundle).href);
+  const attachment = 'dingtalk-oa:attachment:file%3Fid';
+  const pdf = { attachment, page: 2, sheet: undefined, row: undefined, evidence: 'test-evidence' };
+  const workbook = { attachment, page: undefined, sheet: '交接 & 报价', row: 42, evidence: undefined };
+  assert.deepEqual(parseAttachmentPosition(attachmentPosition(pdf)), pdf);
+  assert.deepEqual(parseAttachmentPosition(attachmentPosition(workbook)), workbook);
+  const locator = attachmentPosition(workbook);
+  const source = ref('evidence-order');
+  assert.deepEqual(splitAttachmentView(attachmentViewRef(source, locator)), { ref: source, locator });
+  assert.equal(parseAttachmentPosition(attachment).attachment, attachment);
+  assert.equal(parseAttachmentPosition(attachment + '?page=-2&row=1.5').page, undefined);
+  assert.equal(parseAttachmentPosition(attachment + '?page=-2&row=1.5').row, undefined);
+  assert.equal(findQuotedPassage('邀请函：会 议\n定于 周五。', '会议定于周五').quote, '会 议\n定于 周五');
+  assert.throws(() => findQuotedPassage('会议定于周五', '会议定于周四'), /原文不符/);
+});
+
+test('groups by template metadata or DingTalk titles and extracts plain summary fields', () => {
+  const rows = pendingRows({ result: { hasMore: false, values: [
+    { processInstanceId: 'a', title: '第一张', processName: '自定义流程', formMassage: '项目名称：<b>项目 A &amp; B</b><br/>发起部门:研发<br />开始时间：08:30' },
+    { processInstanceId: 'b', title: '王同事提交的调休申请', originatorName: '王同事' },
+    { processInstanceId: 'c', title: '王同事提交的机器人甲的配置变更审批', originatorName: '王同事' },
+    { processInstanceId: 'd', title: '机器人乙的配置变更审批', originatorName: '王同事' },
+  ] } });
+  assert.deepEqual(rows.map(({ template }) => template), ['自定义流程', '调休申请', '配置变更审批', '配置变更审批']);
+  assert.deepEqual(rows[0].summaryFields, [
+    { label: '项目名称', value: '项目 A & B' }, { label: '发起部门', value: '研发' }, { label: '开始时间', value: '08:30' },
+  ]);
+});
+
+test('grouped lists show three, expand across source pages, and remove only processed pending items', async (t) => {
   const domain = 'dingtalk-oa';
   const pending = domain + '://pending';
   const engine = join(directory, 'refresh-engine.mjs');
@@ -57,6 +90,10 @@ test('open pending page and badge refresh after single and batch decisions, whil
     if (action === 'list-pending' || action === 'list-submitted') {
       const values = approvals.filter((item) => (action === 'list-submitted' || item.taskResult === 'NONE')
         && (!flag('--process-code') || item.processCode === flag('--process-code')));
+      if (action === 'list-submitted') {
+        const end = Number(flag('--page')) * 2;
+        return { result: { values: values.slice(end - 2, end), hasMore: end < values.length } };
+      }
       return { result: { values, hasMore: false } };
     }
     const item = approvals.find(({ processInstanceId }) => processInstanceId === flag('--instance-id'));
@@ -97,36 +134,47 @@ test('open pending page and badge refresh after single and batch decisions, whil
       URLSearchParams, document: { querySelector: (selector) => selector === '#approval' ? target : status,
         createElement: () => new Element() } });
     t.after(() => window.dispatchEvent(new Event('pagehide')));
-    return () => target.children.find((child) => child.className === 'folder-list')?.children.map((row) => row.textContent);
+    const groups = () => target.children.find((child) => child.className?.split(' ').includes('folder-list'))?.children;
+    return {
+      rows: () => groups()?.flatMap((group) => group.children.find((child) => child.className === 'inbox-group-rows')
+        ?.children.map((row) => row.children[0]?.children[0]?.textContent) ?? []),
+      more: () => groups()?.[0]?.children.find((child) => child.className === 'inbox-more'),
+    };
   }
   const pendingRows = openList(pending);
   const submittedRows = openList(submitted);
   const titles = approvals.map(({ title }) => title);
   const badges = workstudio.resourceGroups[0].source.provider;
-  async function expectLists(expected) {
+  async function expectLists(expected, expanded = false) {
+    const visiblePending = expanded ? expected : expected.slice(0, 3);
+    const visibleSubmitted = expanded ? titles : titles.slice(0, 3);
     for (let attempt = 0; attempt < 30; attempt++) {
-      if (JSON.stringify(pendingRows()) === JSON.stringify(expected)
-        && JSON.stringify(submittedRows()) === JSON.stringify(titles)
+      if (JSON.stringify(pendingRows.rows()) === JSON.stringify(visiblePending)
+        && JSON.stringify(submittedRows.rows()) === JSON.stringify(visibleSubmitted)
         && (await badges())[0].badge === String(expected.length)) break;
       await setImmediate();
     }
-    assert.deepEqual(pendingRows(), expected);
-    assert.deepEqual(submittedRows(), titles);
+    assert.deepEqual(pendingRows.rows(), visiblePending);
+    assert.deepEqual(submittedRows.rows(), visibleSubmitted);
     assert.equal((await badges())[0].badge, String(expected.length));
   }
   await expectLists(titles);
+  assert.equal(submittedRows.more().textContent, '查看剩余 2 张');
+  pendingRows.more().dispatchEvent(new Event('click'));
+  submittedRows.more().dispatchEvent(new Event('click'));
+  await expectLists(titles, true);
   for (const action of ['approve', 'reject']) {
     const input = { ref: ref('single-' + action), action, remark: '联调测试' };
     const { confirmationSecret } = await command('prepareSingleReview', input);
     assert.equal((await command('confirmSingleReview', { ref: input.ref, confirmationSecret })).confirmed, true);
-    await expectLists(titles.slice(action === 'approve' ? 1 : 2));
+    await expectLists(titles.slice(action === 'approve' ? 1 : 2), true);
   }
   const batch = await command('prepareBatchApproval', { ref: pending, template: '补卡申请' });
-  await expectLists(titles.slice(2));
+  await expectLists(titles.slice(2), true);
   const result = await command('confirmBatchApproval', { ref: batch.ref, selected: JSON.stringify(titles.slice(2, 4).map(ref)) });
   assert.deepEqual(result.items.map(({ status }) => status), ['approved', 'approved']);
-  await expectLists(['keep-pending']);
-  const history = await command('refreshList', { ref: submitted });
+  await expectLists(['keep-pending'], true);
+  const history = await command('groupedList', { ref: submitted });
   assert.deepEqual(history.items.map(({ title }) => title), titles);
 });
 
