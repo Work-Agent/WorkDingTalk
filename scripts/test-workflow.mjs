@@ -80,12 +80,15 @@ test('grouped lists show three, expand across source pages, and remove only proc
   const { workstudio, DingTalkReader } = await import(pathToFileURL(engine).href);
   const approvals = ['single-approve', 'single-reject', 'batch-first', 'batch-second', 'keep-pending'].map((id, index) => ({
     processInstanceId: id, title: id, taskId: index + 1, taskResult: 'NONE',
-    processCode: id.startsWith('batch') ? 'PROC-batch' : 'PROC-other',
+    processCode: id === 'batch-first' ? 'PROC-batch' : id === 'batch-second' ? 'PROC-overtime' : 'PROC-other',
   }));
   DingTalkReader.prototype.json = async (args) => {
     const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
     if (args[0] === 'auth') return { authenticated: true, corp_id: 'corp', user_id: 'reviewer' };
-    if (args[1] === '+list-forms') return { data: { complete: true, forms: [{ name: '补卡申请', processCode: 'PROC-batch' }] } };
+    if (args[1] === '+list-forms') return { data: { complete: true, forms: [
+      { name: '补卡申请', processCode: 'PROC-batch' }, { name: '加班', processCode: 'PROC-overtime' },
+      { name: '外出', processCode: 'PROC-outing' },
+    ] } };
     const action = args[2];
     if (action === 'list-pending' || action === 'list-submitted') {
       const values = approvals.filter((item) => (action === 'list-submitted' || item.taskResult === 'NONE')
@@ -94,6 +97,7 @@ test('grouped lists show three, expand across source pages, and remove only proc
         const end = Number(flag('--page')) * 2;
         return { result: { values: values.slice(end - 2, end), hasMore: end < values.length } };
       }
+      if (flag('--process-code') === 'PROC-outing') return { success: true, errorCode: 0, result: { values: [] } };
       return { result: { values, hasMore: false } };
     }
     const item = approvals.find(({ processInstanceId }) => processInstanceId === flag('--instance-id'));
@@ -120,25 +124,33 @@ test('grouped lists show three, expand across source pages, and remove only proc
     replaceChildren(...children) { this.children = children; }
     setAttribute() {}
   }
+  const batchConfirmations = [];
   function openList(listRef) {
     const target = new Element();
     const status = new Element();
     const window = new EventTarget();
     window.clearTimeout = clearTimeout;
     window.workStudio = {
-      async command(_, __, action, input) { return { ok: true, data: await command(action, input) }; },
+      async command(_, __, action, input) {
+        const result = command(action, input);
+        if (action === 'confirmBatchApproval') batchConfirmations.push(result);
+        return { ok: true, data: await result };
+      },
       async subscribe() {}, unsubscribe() {},
       onUpdate(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     };
     runInNewContext(page.outputFiles[0].text, { window, location: { search: '?ref=' + encodeURIComponent(listRef) },
       URLSearchParams, document: { querySelector: (selector) => selector === '#approval' ? target : status,
-        createElement: () => new Element() } });
+        createElement: (tag) => Object.assign(new Element(), { tag }) } });
     t.after(() => window.dispatchEvent(new Event('pagehide')));
     const groups = () => target.children.find((child) => child.className?.split(' ').includes('folder-list'))?.children;
     return {
       rows: () => groups()?.flatMap((group) => group.children.find((child) => child.className === 'inbox-group-rows')
         ?.children.map((row) => row.children[0]?.children[0]?.textContent) ?? []),
       more: () => groups()?.[0]?.children.find((child) => child.className === 'inbox-more'),
+      batchGroups: () => target.children.filter((child) => child.tag === 'section')
+        .map((section) => section.children[0].textContent),
+      batchConfirm: () => target.children.find((child) => child.className === 'actions')?.children[0],
     };
   }
   const pendingRows = openList(pending);
@@ -169,11 +181,19 @@ test('grouped lists show three, expand across source pages, and remove only proc
     assert.equal((await command('confirmSingleReview', { ref: input.ref, confirmationSecret })).confirmed, true);
     await expectLists(titles.slice(action === 'approve' ? 1 : 2), true);
   }
-  const batch = await command('prepareBatchApproval', { ref: pending, template: '补卡申请' });
+  await assert.rejects(command('prepareBatchApproval', { ref: pending, templates: '{"template":"补卡申请"}' }), /JSON 字符串数组/);
+  const batch = await command('prepareBatchApproval', { ref: pending, templates: JSON.stringify(['补卡申请', '外出', '加班']) });
   await expectLists(titles.slice(2), true);
-  const result = await command('confirmBatchApproval', { ref: batch.ref, selected: JSON.stringify(titles.slice(2, 4).map(ref)) });
-  assert.deepEqual(result.items.map(({ status }) => status), ['approved', 'approved']);
+  const review = openList(batch.ref);
+  for (let attempt = 0; attempt < 30 && !review.batchConfirm(); attempt++) await setImmediate();
+  assert.deepEqual(review.batchGroups(), ['补卡申请 · 1 张', '外出 · 0 张', '加班 · 1 张']);
+  assert.equal(review.batchConfirm()?.textContent, '确认通过 2 张');
+  review.batchConfirm().dispatchEvent(new Event('click'));
+  assert.equal(batchConfirmations.length, 1);
+  await batchConfirmations[0];
   await expectLists(['keep-pending'], true);
+  const result = await command('batchApprovalStatus', { ref: batch.ref });
+  assert.deepEqual(result.items.map(({ status }) => status), ['approved', 'approved']);
   const history = await command('groupedList', { ref: submitted });
   assert.deepEqual(history.items.map(({ title }) => title), titles);
 });
@@ -209,7 +229,7 @@ test('batch locks the reviewed selection and retains each result without retryin
   const issued = [];
   const targets = ['approved', 'changed', 'unknown', 'excluded'].map((id) => ({ ref: ref(id), identity: id, title: id }));
   const draft = makeApprovalBatch({
-    async collect() { return targets; },
+    async collect([template]) { return [{ template, targets }]; },
     async approve(target) {
       issued.push(target.identity);
       if (target.identity === 'unknown') throw new Error('connection closed');
@@ -226,6 +246,34 @@ test('batch locks the reviewed selection and retains each result without retryin
   assert.deepEqual(issued, ['approved', 'changed', 'unknown']);
   const next = await draft.prepare('请假');
   assert(!draft.view(next.ref).items.some((row) => row.ref === ref('unknown')));
+});
+
+test('multiple templates share one confirmation and preserve each selected task and its template', async () => {
+  const requests = [];
+  const writes = [];
+  const templates = ['请假申请', '外出', '出差申请', '加班'];
+  const backend = {
+    async collect(names) {
+      requests.push(names);
+      return names.map((template, index) => ({
+        template,
+        targets: index === 1 ? [] : [{ ref: ref('task-' + index), identity: String(index), title: template + '待办' }],
+      }));
+    },
+    async approve(target) { writes.push(target.identity); return { status: 'approved' }; },
+  };
+  const batch = makeApprovalBatch(backend, '真实钉钉', () => {});
+  await assert.rejects(batch.prepare(['请假', '请假申请']), /模板重复/);
+  assert.deepEqual(requests, []);
+  const prepared = await batch.prepare(templates);
+  assert.deepEqual(requests, [templates]);
+  assert.deepEqual(prepared.groups, templates.map((template, index) => ({ template, count: index === 1 ? 0 : 1 })));
+  assert.deepEqual(batch.view(prepared.ref).items.map(({ template }) => template), ['请假申请', '出差申请', '加班']);
+  await assert.rejects(batch.confirm(prepared.ref, [ref('unlisted')]), /确认单以外/);
+  assert.deepEqual(writes, []);
+  const result = await batch.confirm(prepared.ref, [ref('task-0'), ref('task-3')]);
+  assert.deepEqual(writes, ['0', '3']);
+  assert.deepEqual(result.items.map(({ status }) => status), ['approved', 'excluded', 'approved']);
 });
 
 test('real batch uses the exact template and owner, then writes only after explicit confirmation', async () => {
@@ -250,9 +298,9 @@ test('real batch uses the exact template and owner, then writes only after expli
     async approve(...args) { calls.push(args); completed = true; return { success: true }; },
   };
   const backend = makeLiveBatchBackend(client, async () => true);
-  await assert.rejects(backend.collect('补卡其他'), /找不到同名/);
+  await assert.rejects(backend.collect(['补卡其他']), /找不到同名/);
   code = 'PROC-unrelated';
-  await assert.rejects(backend.collect('补卡'), /无法核验/);
+  await assert.rejects(backend.collect(['补卡']), /无法核验/);
   code = 'PROC-repair';
   const batch = makeApprovalBatch(backend, '真实钉钉', () => {});
   const before = await batch.prepare('补卡');

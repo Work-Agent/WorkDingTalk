@@ -5,11 +5,18 @@ import type { makeApprovalBatch } from './batch.js';
 export function batchCommands(batch: () => ReturnType<typeof makeApprovalBatch>): Record<string, PluginCommand> {
   return {
     'dingtalk-oa.prepareBatchApproval': {
-      summary: '按明确模板生成待确认的批量通过清单，用 open 打开返回的 ref',
-      args: { template: { type: 'string', required: true } }, expose: { agent: true },
-      async run({ ref, template }) {
+      summary: '按明确模板生成一张批量通过确认单。单类传 template，多类一次用 templates 传模板名称的 JSON 字符串数组，用 open 打开返回的 ref',
+      args: { template: { type: 'string' }, templates: { type: 'string' } }, expose: { agent: true },
+      async run({ ref, template, templates }) {
         if (ref !== pendingRef) throw new Error('请选择待我审批入口。');
-        return batch().prepare(String(template ?? ''));
+        if (templates === undefined) return batch().prepare(String(template ?? ''));
+        if (template !== undefined) throw new Error('请只提供 template 或 templates 其中一个参数。');
+        let names: unknown;
+        try { names = JSON.parse(String(templates)); } catch { throw new Error('templates 必须是模板名称的 JSON 字符串数组。'); }
+        if (!Array.isArray(names) || names.some((name) => typeof name !== 'string')) {
+          throw new Error('templates 必须是模板名称的 JSON 字符串数组。');
+        }
+        return batch().prepare(names);
       },
     },
     'dingtalk-oa.batchApprovalStatus': {

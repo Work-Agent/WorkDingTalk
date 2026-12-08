@@ -47,10 +47,12 @@ export const workstudio = definePlugin({
       workflow = activateTestWorkflow(join(scope.dataDir, 'dws'), __DINGTALK_TEST_SCOPE__);
       const current = workflow;
       batch = makeApprovalBatch({
-        async collect(template) {
+        async collect(templates) {
+          if (templates.length !== 1) throw new Error('联调包仅允许配置的测试流程。');
+          const template = templates[0]!;
           const targets = await current.batchTargets(template);
           for (const target of targets) registerOpenedApproval(target.ref, target.title);
-          return targets;
+          return [{ template, targets }];
         },
         approve: (target) => current.approveBatchTarget(target),
       }, '真实钉钉联调', (ref) => scope.events.emit('batchChanged', { ref }));

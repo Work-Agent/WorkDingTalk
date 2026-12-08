@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { DingTalkReader, object } from './dws.js';
 import { resolveOrganizationPerson } from './dingtalk-people.js';
 import { pendingRows } from './live-data.js';
-import { normalizeTemplate, type BatchTarget } from './batch.js';
+import { normalizeTemplate, type BatchTarget, type BatchTargetGroup } from './batch.js';
 import { batchTaskReservation } from './batch-attempts.js';
 import type { BatchItem } from './batch-contract.js';
 import { singleReviewLabels, type SingleReviewAction, type SingleReviewPreview, type SingleReviewResult } from './single-review-contract.js';
@@ -79,8 +79,8 @@ async function verifyTask(client: Pick<ApprovalClient, 'instance' | 'tasks'>, ow
 }
 
 export function makeLiveBatchBackend(client: LiveApprovalClient, reserve: ReturnType<typeof batchTaskReservation>) {
-  async function processCode(template: string, profile: string): Promise<string> {
-    const matches = new Map<string, string>();
+  async function processCodes(templates: string[], profile: string): Promise<string[]> {
+    const matches = new Map(templates.map((template) => [normalizeTemplate(template), new Set<string>()]));
     const seen = new Set<string>();
     let cursor = '0';
     while (seen.size < 50 && !seen.has(cursor)) {
@@ -89,14 +89,18 @@ export function makeLiveBatchBackend(client: LiveApprovalClient, reserve: Return
       const data = object(response.data);
       if (!Array.isArray(data?.forms)) throw new Error('钉钉没有返回模板列表。');
       for (const row of rows(data.forms)) {
-        if (typeof row.name === 'string' && typeof row.processCode === 'string'
-          && /^PROC-[A-Za-z0-9_-]+$/.test(row.processCode) && normalizeTemplate(row.name) === normalizeTemplate(template)) {
-          matches.set(row.processCode, row.name);
+        if (typeof row.name === 'string' && typeof row.processCode === 'string' && /^PROC-[A-Za-z0-9_-]+$/.test(row.processCode)) {
+          matches.get(normalizeTemplate(row.name))?.add(row.processCode);
         }
       }
       if (data.complete === true) {
-        if (matches.size !== 1) throw new Error(matches.size ? '存在同名审批模板，请核对后再选择。' : '找不到同名审批模板，请说出钉钉里的模板名称。');
-        return [...matches.keys()][0]!;
+        return templates.map((template) => {
+          const codes = matches.get(normalizeTemplate(template))!;
+          if (codes.size !== 1) {
+            throw new Error(codes.size ? `「${template}」存在同名审批模板，请核对后再选择。` : `找不到同名审批模板「${template}」，请核对钉钉里的模板名称。`);
+          }
+          return [...codes][0]!;
+        });
       }
       cursor = idOf(object(object(response.meta)?.pagination)?.next_token);
       if (!/^\d+$/.test(cursor)) break;
@@ -104,27 +108,42 @@ export function makeLiveBatchBackend(client: LiveApprovalClient, reserve: Return
     throw new Error('钉钉模板列表未读完，无法确认模板。');
   }
 
-  return {
-    async collect(template: string): Promise<BatchTarget[]> {
-      const owner = await account(client);
-      const code = await processCode(template, owner.profile);
-      const drafts = new Map<string, BatchTarget>();
-      for (let page = 1; page <= 100; page++) {
-        const response = await client.pending(owner.profile, code, page);
-        const result = object(response.result);
-        if (!Array.isArray(result?.values) || typeof result.hasMore !== 'boolean') throw new Error('待办分页格式无法核验。');
-        const entries = pendingRows(response);
-        if (entries.length !== result.values.length) throw new Error('待办批次存在重复或缺少单号，请重新读取。');
-        for (const entry of entries) {
-          if (!/^[A-Za-z0-9_-]{1,160}$/.test(entry.id) || drafts.has(entry.id)) throw new Error('待办在分页中发生变化，请重新生成确认单。');
-          const taskId = (await verifyTask(client, owner, entry.id, code))?.taskId;
-          if (!taskId) throw new Error('有待办无法核验为当前账号、当前模板的唯一任务，请刷新后再确认。');
-          drafts.set(entry.id, { ref: instancePrefix + entry.id, title: entry.title, identity: JSON.stringify([owner.profile, code, taskId]) });
-        }
-        if (result.hasMore === false) return [...drafts.values()];
-        if (!entries.length) break;
+  async function collectTargets(owner: Owner, code: string): Promise<BatchTarget[]> {
+    const drafts = new Map<string, BatchTarget>();
+    for (let page = 1; page <= 100; page++) {
+      const response = await client.pending(owner.profile, code, page);
+      const result = object(response.result);
+      if (!Array.isArray(result?.values)) throw new Error('待办分页格式无法核验。');
+      // DingTalk omits hasMore for a successful empty page.
+      if (result.hasMore === undefined && !result.values.length) return [...drafts.values()];
+      if (typeof result.hasMore !== 'boolean') throw new Error('待办分页格式无法核验。');
+      const entries = pendingRows(response);
+      if (entries.length !== result.values.length) throw new Error('待办批次存在重复或缺少单号，请重新读取。');
+      for (const entry of entries) {
+        if (!validId.test(entry.id) || drafts.has(entry.id)) throw new Error('待办在分页中发生变化，请重新生成确认单。');
+        const taskId = (await verifyTask(client, owner, entry.id, code))?.taskId;
+        if (!taskId) throw new Error('有待办无法核验为当前账号、当前模板的唯一任务，请刷新后再确认。');
+        drafts.set(entry.id, { ref: instancePrefix + entry.id, title: entry.title, identity: JSON.stringify([owner.profile, code, taskId]) });
       }
-      throw new Error('匹配模板的待办未读完，请核对列表后重试。');
+      if (result.hasMore === false) return [...drafts.values()];
+      if (!entries.length) break;
+    }
+    throw new Error('匹配模板的待办未读完，请核对列表后重试。');
+  }
+
+  return {
+    async collect(templates: string[]): Promise<BatchTargetGroup[]> {
+      const owner = await account(client);
+      const codes = await processCodes(templates, owner.profile);
+      const groups: BatchTargetGroup[] = [];
+      for (const [index, template] of templates.entries()) {
+        try {
+          groups.push({ template, targets: await collectTargets(owner, codes[index]!) });
+        } catch (error) {
+          throw new Error(`「${template}」待办读取失败。` + (error instanceof Error ? error.message : ''), { cause: error });
+        }
+      }
+      return groups;
     },
 
     async approve(target: BatchTarget): Promise<Pick<BatchItem, 'status' | 'message'>> {
