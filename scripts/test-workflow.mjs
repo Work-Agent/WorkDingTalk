@@ -87,6 +87,7 @@ test('grouped lists show three, expand across source pages, and remove only proc
     if (args[0] === 'auth') return { authenticated: true, corp_id: 'corp', user_id: 'reviewer' };
     if (args[1] === '+list-forms') return { data: { complete: true, forms: [
       { name: '补卡申请', processCode: 'PROC-batch' }, { name: '加班', processCode: 'PROC-overtime' },
+      { name: '外出', processCode: 'PROC-outing' },
     ] } };
     const action = args[2];
     if (action === 'list-pending' || action === 'list-submitted') {
@@ -96,6 +97,7 @@ test('grouped lists show three, expand across source pages, and remove only proc
         const end = Number(flag('--page')) * 2;
         return { result: { values: values.slice(end - 2, end), hasMore: end < values.length } };
       }
+      if (flag('--process-code') === 'PROC-outing') return { success: true, errorCode: 0, result: { values: [] } };
       return { result: { values, hasMore: false } };
     }
     const item = approvals.find(({ processInstanceId }) => processInstanceId === flag('--instance-id'));
@@ -180,11 +182,11 @@ test('grouped lists show three, expand across source pages, and remove only proc
     await expectLists(titles.slice(action === 'approve' ? 1 : 2), true);
   }
   await assert.rejects(command('prepareBatchApproval', { ref: pending, templates: '{"template":"补卡申请"}' }), /JSON 字符串数组/);
-  const batch = await command('prepareBatchApproval', { ref: pending, templates: JSON.stringify(['补卡申请', '加班']) });
+  const batch = await command('prepareBatchApproval', { ref: pending, templates: JSON.stringify(['补卡申请', '外出', '加班']) });
   await expectLists(titles.slice(2), true);
   const review = openList(batch.ref);
   for (let attempt = 0; attempt < 30 && !review.batchConfirm(); attempt++) await setImmediate();
-  assert.deepEqual(review.batchGroups(), ['补卡申请 · 1 张', '加班 · 1 张']);
+  assert.deepEqual(review.batchGroups(), ['补卡申请 · 1 张', '外出 · 0 张', '加班 · 1 张']);
   assert.equal(review.batchConfirm()?.textContent, '确认通过 2 张');
   review.batchConfirm().dispatchEvent(new Event('click'));
   assert.equal(batchConfirmations.length, 1);

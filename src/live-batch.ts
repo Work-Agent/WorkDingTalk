@@ -113,7 +113,10 @@ export function makeLiveBatchBackend(client: LiveApprovalClient, reserve: Return
     for (let page = 1; page <= 100; page++) {
       const response = await client.pending(owner.profile, code, page);
       const result = object(response.result);
-      if (!Array.isArray(result?.values) || typeof result.hasMore !== 'boolean') throw new Error('待办分页格式无法核验。');
+      if (!Array.isArray(result?.values)) throw new Error('待办分页格式无法核验。');
+      // DingTalk omits hasMore for a successful empty page.
+      if (result.hasMore === undefined && !result.values.length) return [...drafts.values()];
+      if (typeof result.hasMore !== 'boolean') throw new Error('待办分页格式无法核验。');
       const entries = pendingRows(response);
       if (entries.length !== result.values.length) throw new Error('待办批次存在重复或缺少单号，请重新读取。');
       for (const entry of entries) {
