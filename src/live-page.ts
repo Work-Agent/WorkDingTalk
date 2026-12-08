@@ -1,11 +1,12 @@
 import '@work-studio/sdk/global';
-import { copiedRef, domain, pendingRef, reviewRef, submittedRef } from './approval.js';
+import { copiedRef, domain, overviewRef, pendingRef, reviewRef, submittedRef } from './approval.js';
 import type { LoginState } from './dws.js';
 import type { Field, Pending } from './live-data.js';
 import type { ReviewReport, ReviewRow } from './review.js';
 import { batchPrefix, type BatchView } from './batch-contract.js';
 import { renderBatch } from './batch-page.js';
 import { parseAttachmentPosition, splitAttachmentView, type AttachmentPosition } from './attachment-position.js';
+import { overviewRecordsView } from './overview-contract.js';
 
 type PendingItem = Pending & { ref: string };
 type Document = { type: 'document'; title: string; status: string; fields: Field[] };
@@ -16,11 +17,8 @@ type FilePayload = { name: string; length: number; mime: string; attachmentSecre
 const bridge = window.workStudio;
 const params = new URLSearchParams(location.search);
 const viewResource = splitAttachmentView(params.get('ref') || pendingRef);
-const ref = viewResource.ref;
+let ref = viewResource.ref;
 const locator = params.get('locator') ?? viewResource.locator ?? null;
-const submitted = ref === submittedRef;
-const copied = ref === copiedRef;
-const grouped = ref === pendingRef || submitted;
 const target = document.querySelector<HTMLElement>('#approval')!;
 const status = document.querySelector<HTMLElement>('#page-status')!;
 let authorizationTimer: number | undefined;
@@ -30,6 +28,11 @@ type View = 'pending' | 'submitted' | 'copied' | 'document';
 let afterRender: ((view: View, mount: HTMLElement) => Promise<void>) | undefined;
 let batchEnabled = false;
 let renderSpecial: ((ref: string, target: HTMLElement) => Promise<boolean>) | undefined;
+let workspace: {
+  navigate(ref: string): void;
+  render(ref: string, target: HTMLElement): Promise<boolean>;
+  progress(target: HTMLElement): void;
+} | undefined;
 
 export function node<K extends keyof HTMLElementTagNameMap>(tag: K, value?: string, style?: string): HTMLElementTagNameMap[K] {
   const item = document.createElement(tag);
@@ -71,6 +74,10 @@ function renderActions(view: View, container = target): void {
 async function showConnection(state: LoginState): Promise<void> {
   window.clearTimeout(authorizationTimer);
   if (state.type === 'ready') {
+    if (await workspace?.render(ref, target)) {
+      status.textContent = '';
+      return;
+    }
     await showList();
     return;
   }
@@ -140,7 +147,7 @@ function renderListRow(entry: PendingItem): HTMLButtonElement {
     keyFields.push(text.replace(/\s+/g, ' ').slice(0, 74));
     if (keyFields.length === 2) break;
   }
-  const metadata = submitted || !entry.applicant ? keyFields : [entry.applicant, ...keyFields];
+  const metadata = ref === submittedRef || !entry.applicant ? keyFields : [entry.applicant, ...keyFields];
   if (metadata.length) label.append(node('span', metadata.join(' · '), 'muted inbox-subtitle'));
   const aside = node('span', undefined, 'inbox-meta');
   if (entry.createdAt) {
@@ -197,6 +204,9 @@ function renderGroupedRows(list: HTMLElement, entries: PendingItem[], expanded: 
 }
 
 async function showList(): Promise<void> {
+  const submitted = ref === submittedRef;
+  const copied = ref === copiedRef;
+  const grouped = ref === pendingRef || submitted;
   const filter = node('input');
   filter.type = 'search';
   filter.placeholder = '搜索审批标题或粘贴钉钉审批链接';
@@ -391,6 +401,7 @@ function showDocument(approval: Document, files: FileItem[]): void {
   const header = node('header', undefined, 'approval-heading');
   header.append(node('h1', approval.title), node('span', approvalStatus(approval.status), 'evidence-chip'));
   const overview = node('div', undefined, 'approval-panel approval-overview');
+  if (approval.status === 'RUNNING') workspace?.progress(overview);
   const keyFields = approval.fields.filter(({ label }) => /时间|日期|时长|天数|金额|合计|事由|原因|申请内容|审批详情|部门|地点/.test(label));
   const important = (keyFields.length ? keyFields : approval.fields).slice(0, 6);
   if (important.length) appendFields(overview, important);
@@ -498,7 +509,8 @@ async function start(): Promise<void> {
     await showReview();
     return;
   }
-  if (ref === pendingRef || ref === submittedRef || ref === copiedRef) {
+  if (ref === pendingRef || ref === submittedRef || ref === copiedRef || (workspace && (ref === overviewRef || overviewRecordsView(ref)))) {
+    if (ref === overviewRef) await watchApprovalEvent('overviewChanged', reloadApprovalPage);
     await showConnection(await call<LoginState>('connection'));
     return;
   }
@@ -515,9 +527,13 @@ window.addEventListener('pagehide', () => {
 }, { once: true });
 export function reloadApprovalPage(): void { void start().catch(fail); }
 
-export function startLivePage(actions?: typeof afterRender, enableBatch = false, special?: typeof renderSpecial): void {
+export function startLivePage(actions?: typeof afterRender, enableBatch = false, special?: typeof renderSpecial,
+  approvalWorkspace?: typeof workspace): void {
   afterRender = actions;
   batchEnabled = enableBatch;
   renderSpecial = special;
+  workspace = approvalWorkspace;
+  if (workspace && !params.get('ref')) ref = overviewRef;
+  workspace?.navigate(ref);
   void start().catch(fail);
 }

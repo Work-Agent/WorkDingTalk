@@ -7,6 +7,7 @@ import { prepareDwsRuntime } from './dws-runtime.js';
 const execute = promisify(execFile);
 
 export type LoginState = { type: 'idle' | 'waiting' | 'ready' | 'failed'; authorizationUrl?: string; message?: string };
+type ApprovalListOptions = { profile?: string; status?: 'RUNNING' | 'COMPLETED'; finishedFrom?: string; unread?: boolean };
 
 export class DingTalkReader {
   private env?: NodeJS.ProcessEnv;
@@ -104,13 +105,30 @@ export class DingTalkReader {
     return { ...this.state };
   }
 
-  list(source: 'list-pending' | 'list-submitted' | 'list-cc', query: string, page: number, until?: string): Promise<Record<string, unknown>> {
-    return this.json(['oa', 'approval', source, '--limit', '20', '--page', String(page),
-      ...(query ? ['--query', query] : []), ...(until ? ['--create-time-to', until] : [])]);
+  account(): Promise<Record<string, unknown>> {
+    return this.json(['auth', 'status', '--readonly']);
   }
 
-  detail(id: string): Promise<Record<string, unknown>> {
-    return this.json(['oa', 'approval', 'detail', '--instance-id', id]);
+  list(source: 'list-pending' | 'list-submitted' | 'list-cc' | 'list-executed', query: string, page: number,
+    until?: string, options: ApprovalListOptions = {}): Promise<Record<string, unknown>> {
+    return this.json(['oa', 'approval', source, '--limit', '20', '--page', String(page),
+      ...(query ? ['--query', query] : []), ...(until ? ['--create-time-to', until] : []),
+      ...(options.profile ? ['--profile', options.profile] : []),
+      ...(options.status ? ['--process-instance-status', options.status] : []),
+      ...(options.finishedFrom ? ['--finish-time-from', options.finishedFrom] : []),
+      ...(options.unread ? ['--unread-only'] : [])]);
+  }
+
+  detail(id: string, profile?: string): Promise<Record<string, unknown>> {
+    return this.json(['oa', 'approval', 'detail', '--instance-id', id, ...(profile ? ['--profile', profile] : [])]);
+  }
+
+  approvalTemplate(profile: string, code: string): Promise<Record<string, unknown>> {
+    return this.json(['oa', 'approval', 'template', 'detail', '--process-code', code, '--profile', profile]);
+  }
+
+  contacts(profile: string, ids: string[]): Promise<Record<string, unknown>> {
+    return this.json(['contact', 'user', 'get', '--ids', ids.join(','), '--profile', profile]);
   }
 
   downloadLink(id: string, file: string): Promise<Record<string, unknown>> {

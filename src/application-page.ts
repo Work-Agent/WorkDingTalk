@@ -118,11 +118,8 @@ function formatValue(value: ApplicationValue): string {
     : Object.entries(item).map(([name, cell]) => name + ' ' + formatValue(cell)).join('，')).join('；');
 }
 
-export async function showApplicationCatalog(view: 'pending' | 'submitted' | 'copied' | 'document', mount: HTMLElement) {
-  if (view !== 'submitted') return;
-  const actions = node('div', undefined, 'actions');
-  mount.append(actions);
-  actions.append(button('发起申请', async () => {
+export function showApplicationCatalog(mount: HTMLElement) {
+  mount.append(button('发起审批', async () => {
     const { templates } = await call<{ templates: ApplicationTemplate[] }>('listApplicationForms');
     if (!templates.length) throw new Error('钉钉没有返回可用的申请模板。');
     const dialog = node('dialog');

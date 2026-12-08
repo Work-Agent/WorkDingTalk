@@ -4,6 +4,7 @@ export const domain = 'dingtalk-oa';
 export const pendingRef = 'dingtalk-oa://pending';
 export const copiedRef = 'dingtalk-oa://cc';
 export const submittedRef = 'dingtalk-oa://submitted';
+export const overviewRef = 'dingtalk-oa://overview';
 export const reviewRef = 'dingtalk-oa://review';
 export const quoteRef = 'dingtalk-oa://fixtures/purchase-quote';
 export const departments = ['研发部', '客户交付部', '项目管理部'] as const;
