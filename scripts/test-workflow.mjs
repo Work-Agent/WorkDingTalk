@@ -33,6 +33,78 @@ const scope = {
   people: [{ id: 'backup', name: '测试接收人' }], instances: ['allowed-test-instance'],
 };
 
+test('approval overview verifies current tasks and preserves missing node times', async () => {
+  const bundle = join(directory, 'approval-overview.mjs');
+  await build({ entryPoints: ['src/approval-overview.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { makeApprovalOverview } = await import(pathToFileURL(bundle).href);
+  const started = Date.now() - 3 * 86_400_000;
+  const nodeStarted = Date.now() - 25 * 3_600_000;
+  const completed = Date.now() - 86_400_000;
+  const row = (id, fields = {}) => ({
+    processInstanceId: id, title: id, processCreateTime: String(started), status: 'RUNNING', ...fields,
+  });
+  const live = {
+    pending: { status: 'RUNNING', tasks: [{ taskId: 42, taskStatus: 'RUNNING', userId: 'me' }] },
+    running: { status: 'RUNNING', tasks: [
+      { taskId: 5, taskStatus: 'COMPLETED', userId: 'former', activityId: 'initial', createTime: started },
+      { taskId: 6, taskStatus: 'RUNNING', userId: 'finance', activityId: 'finance-node', createTime: nodeStarted },
+      { taskId: 7, taskStatus: 'RUNNING', userId: 'second', activityId: 'legal-node' },
+    ] },
+    handled: { status: 'RUNNING', tasks: [
+      { taskId: 9, userId: 'me', createTime: completed - 900_000, finishTime: completed },
+      { taskId: 10, userId: 'finance', createTime: completed - 3_000_000, finishTime: completed },
+    ] },
+  };
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'org', user_id: 'me' }; },
+    async list(source, _, page, __, options) {
+      assert.equal(options.profile, 'org:me');
+      assert.equal(page, 1);
+      const values = source === 'list-pending' ? [row('pending', { taskId: '42', activityId: 'manager-node' })]
+        : source === 'list-executed' ? [row('handled', { taskId: '9' })]
+        : source === 'list-cc' ? (assert.equal(options.unread, true), [row('cc')])
+        : options.status === 'RUNNING' ? [row('running')]
+        : [row('closed', { status: 'COMPLETED', processEndTime: String(completed) })];
+      if (source === 'list-executed' || options.status === 'COMPLETED') assert.match(options.finishedFrom, /^\d{4}-\d{2}-\d{2}$/);
+      return { result: { values, hasMore: false } };
+    },
+    async detail(id, profile) {
+      assert.equal(profile, 'org:me');
+      return { result: { processCode: 'PROC-test', processInstanceId: id, createTime: started, ...live[id] } };
+    },
+    async approvalTemplate() {
+      return { data: { templates: [{ processCode: 'PROC-test', processConfig: JSON.stringify({
+        childNode: { nodeId: 'manager-node', name: '直属主管', childNode: {
+          nodeId: 'finance-node', name: '财务复核', childNode: { nodeId: 'legal-node', name: '法务复核' },
+        } },
+      }) }] } };
+    },
+    async contacts(_, [id]) {
+      return { result: [{ orgEmployeeModel: { orgId: 'org', orgUserId: id, orgUserName: '示例-' + id } }] };
+    },
+  };
+  const overview = makeApprovalOverview(client);
+  const direct = await overview.progress(ref('pending'));
+  assert.deepEqual(direct.steps, [{ node: '直属主管', approver: '示例-me', beganAt: undefined }]);
+  const result = await overview.overview(7);
+  assert.equal(result.pending.measured, 0);
+  assert.equal(result.pending.long, 0);
+  assert.equal(result.pending.rows[0].progress.submittedAt, started);
+  assert.equal(result.active.long, 1);
+  assert.deepEqual(result.active.rows[0].progress.steps, [
+    { node: '财务复核', approver: '示例-finance', beganAt: nodeStarted },
+    { node: '法务复核', approver: '示例-second', beganAt: undefined },
+  ]);
+  assert.equal(result.handled.median, 900_000);
+  assert.equal(result.finished.median, completed - started);
+  assert.equal(result.unread.total, 1);
+  assert.equal((await overview.list('active', 1)).rows[0].ref, ref('running'));
+
+  const list = client.list;
+  client.list = (...args) => args[4].status === 'RUNNING' ? { success: true, result: { values: [] } } : list(...args);
+  assert.deepEqual(await overview.list('active', 1), { rows: [], hasMore: false, limited: false });
+});
+
 test('attachment evidence keeps the file locator, exact source text and page or sheet location', async () => {
   const bundle = join(directory, 'attachment-position.mjs');
   await build({ entryPoints: ['src/attachment-position.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
@@ -140,7 +212,7 @@ test('grouped lists show three, expand across source pages, and remove only proc
       onUpdate(listener) { listeners.add(listener); return () => listeners.delete(listener); },
     };
     runInNewContext(page.outputFiles[0].text, { window, location: { search: '?ref=' + encodeURIComponent(listRef) },
-      URLSearchParams, document: { querySelector: (selector) => selector === '#approval' ? target : status,
+      URLSearchParams, document: { querySelector: (selector) => selector === '#approval' ? target : selector === '#page-status' ? status : null,
         createElement: (tag) => Object.assign(new Element(), { tag }) } });
     t.after(() => window.dispatchEvent(new Event('pagehide')));
     const groups = () => target.children.find((child) => child.className?.split(' ').includes('folder-list'))?.children;
@@ -157,18 +229,19 @@ test('grouped lists show three, expand across source pages, and remove only proc
   const submittedRows = openList(submitted);
   const titles = approvals.map(({ title }) => title);
   const badges = workstudio.resourceGroups[0].source.provider;
+  const pendingBadge = async () => (await badges()).find((item) => item.key === pending)?.badge;
   async function expectLists(expected, expanded = false) {
     const visiblePending = expanded ? expected : expected.slice(0, 3);
     const visibleSubmitted = expanded ? titles : titles.slice(0, 3);
     for (let attempt = 0; attempt < 30; attempt++) {
       if (JSON.stringify(pendingRows.rows()) === JSON.stringify(visiblePending)
         && JSON.stringify(submittedRows.rows()) === JSON.stringify(visibleSubmitted)
-        && (await badges())[0].badge === String(expected.length)) break;
+        && await pendingBadge() === String(expected.length)) break;
       await setImmediate();
     }
     assert.deepEqual(pendingRows.rows(), visiblePending);
     assert.deepEqual(submittedRows.rows(), visibleSubmitted);
-    assert.equal((await badges())[0].badge, String(expected.length));
+    assert.equal(await pendingBadge(), String(expected.length));
   }
   await expectLists(titles);
   assert.equal(submittedRows.more().textContent, '查看剩余 2 张');

@@ -11,17 +11,19 @@ npm ci
 npm run build
 ```
 
-在 WorkStudio 的插件面板选择手动安装，填入构建输出的 `build/dingtalk-oa` 绝对路径。分发演示版时执行 `npm run package`，将生成可直接安装的 `build/dingtalk-oa-0.2.2-demo.zip`。演示包包含引擎、页面和 SDK 生成的命令契约。
+在 WorkStudio 的插件面板选择手动安装，填入构建输出的 `build/dingtalk-oa` 绝对路径。分发演示版时执行 `npm run package`，将生成可直接安装的 `build/dingtalk-oa-0.2.3-demo.zip`。演示包包含引擎、页面和 SDK 生成的命令契约。
 
 ## 真实钉钉审批安装包
 
-执行 `npm run package:live` 生成 `build/dingtalk-oa-0.2.2.zip`。同一个 ZIP 支持 Apple 芯片 Mac、Intel Mac、Windows x64 和 Linux x64（glibc）。通过 WorkStudio「插件 → 手动安装」直接选择 ZIP。首次打开时，插件在自己的数据目录解出当前平台的钉钉程序并校验 SHA-256，其余平台的程序保留在包内的压缩文件。后续启动复用已校验的本地程序。请使用带 Zstandard 解压能力的 WorkStudio 版本。
+执行 `npm run package:live` 生成 `build/dingtalk-oa-0.2.3.zip`。同一个 ZIP 支持 Apple 芯片 Mac、Intel Mac、Windows x64 和 Linux x64（glibc）。通过 WorkStudio「插件 → 手动安装」直接选择 ZIP。首次打开时，插件在自己的数据目录解出当前平台的钉钉程序并校验 SHA-256，其余平台的程序保留在包内的压缩文件。后续启动复用已校验的本地程序。请使用带 Zstandard 解压能力的 WorkStudio 版本。
 
 发布打包机需要 `tar`、`zip`、`unzip` 和 `zstd`。打包从固定版本的钉钉官方 GitHub Release 获取四个压缩包并分别校验 SHA-256。已有官方原包时，可用 `DINGTALK_OA_DWS_ASSETS_DIR` 指定存放这些原名文件的目录。使用 `npm run smoke:runtime` 检查 ZIP、当前平台的解包和缓存，再启动随包提供的钉钉程序。
 
 ## 使用介绍
 
-在 WorkStudio 左侧打开「钉钉审批」，按提示完成钉钉授权。左侧选审批，中间核对原单和附件，右侧可以让 Agent 查记录、起草申请或整理待办。发起或处理真实审批时，在中间表单确认后提交。
+在 WorkStudio 左侧打开「钉钉审批」，按提示完成钉钉授权。插件默认打开「审批总览」。底部「审批」可查看待办和已处理记录，「我发起的」可看全部、审批中和已办结记录。抄送从总览进入，右上角「发起审批」可选择钉钉表单。中间可核对原单和附件，右侧可以让 Agent 查记录、起草申请或整理待办。发起或处理真实审批时，在中间表单确认后提交。
+
+总览显示待我处理、发起跟进、未读抄送和近 7 天或 30 天的耗时。当前节点、待审批人和节点等待时间按钉钉实际返回的数据展示。缺少任务开始时间时，页面会提示节点等待时间暂不可见。整单从提交算起的耗时单独展示。中位数按有完整时间的记录计算，并显示样本数。
 
 ## 审批操作
 
@@ -42,16 +44,17 @@ npm run build
 - **集中处理多类待办**。对 Agent 说「把请假申请、外出、出差申请和加班合在一起批量通过」，在一张确认单里按类型核对，选中要通过的单据后提交。
 - **核对原单附件**。打开审批单的「附件」，预览 PDF 或 Excel，再请 Agent 给出引用所在的页码或行。
 - **起草通用审批**。把申请事项和原因告诉 Agent，核对带入的表单字段，补齐信息后提交。
+- **跟进自己发起的审批**。从总览打开审批中的单据，核对当前节点、待审批人和可读取的等待时间。
 
 ## GitHub 发布
 
 源码 PR 运行「Verify plugin」。同一个 ZIP 会交给四个平台的 runner，分别验证解包、缓存复用和钉钉程序启动。扫码、读取真实待办和打开审批确认页在 WorkStudio 内用测试账号验收。
 
-源码合并到 `main` 后，推送对应 `package.json` 版本的稳定标签，例如 `v0.2.2`。发布 Action 通过四平台检查后创建 GitHub Release，上传 ZIP 和 SHA-256 校验文件。首次上架在 [PluginRegistry](https://github.com/Work-Agent/PluginRegistry) 新增 `plugins/dingtalk-oa.json`，登记正式 Release 的下载地址和哈希，由项目组人工审核。登记后可由项目组接入 Registry GitHub App，为后续版本自动提交更新 PR。
+源码合并到 `main` 后，推送对应 `package.json` 版本的稳定标签，例如 `v0.2.3`。发布 Action 通过四平台检查后创建 GitHub Release，上传 ZIP 和 SHA-256 校验文件。首次上架在 [PluginRegistry](https://github.com/Work-Agent/PluginRegistry) 新增 `plugins/dingtalk-oa.json`，登记正式 Release 的下载地址和哈希，由项目组人工审核。登记后可由项目组接入 Registry GitHub App，为后续版本自动提交更新 PR。
 
 ## 真实钉钉只读安装包
 
-在 Apple 芯片的 macOS 上执行 `npm run package:readonly`，安装 `build/dingtalk-oa-0.2.2-readonly-mac-arm64.zip`。ZIP 包含钉钉官方 DWS 及许可证，构建时验证固定版本发布包的 SHA-256。已有官方归档时，可用 `DINGTALK_OA_DWS_ARCHIVE` 指定本地文件。
+在 Apple 芯片的 macOS 上执行 `npm run package:readonly`，安装 `build/dingtalk-oa-0.2.3-readonly-mac-arm64.zip`。ZIP 包含钉钉官方 DWS 及许可证，构建时验证固定版本发布包的 SHA-256。已有官方归档时，可用 `DINGTALK_OA_DWS_ARCHIVE` 指定本地文件。
 
 从插件主页或左侧「钉钉审批 · 只读」打开页面，按提示完成本插件的钉钉授权。使用「待我审批」或「我发起的」按类型查看本人记录，也可以搜索筛选。打开原单并点附件名预览。暂无法预览的文件可保存原件。
 
@@ -61,7 +64,7 @@ npm run build
 
 ## 真实钉钉联调安装包
 
-在 Apple 芯片的 macOS 上执行 `npm run package:test`。默认包 `build/dingtalk-oa-0.2.2-test-unconfigured-mac-arm64.zip` 可安装，写操作关闭。指定联调范围后，用 `DINGTALK_OA_TEST_SCOPE=/绝对路径/测试范围.json npm run package:test` 生成 `build/dingtalk-oa-0.2.2-test-mac-arm64.zip`。配置文件包含 `processCode`、`organizationId`、`accountId`、`people`（`id` 和 `name` 数组成员）和 `instances`（指定测试单据实例 ID 数组）。这些值写入包的范围配置，授权文件由钉钉登录单独产生。
+在 Apple 芯片的 macOS 上执行 `npm run package:test`。默认包 `build/dingtalk-oa-0.2.3-test-unconfigured-mac-arm64.zip` 可安装，写操作关闭。指定联调范围后，用 `DINGTALK_OA_TEST_SCOPE=/绝对路径/测试范围.json npm run package:test` 生成 `build/dingtalk-oa-0.2.3-test-mac-arm64.zip`。配置文件包含 `processCode`、`organizationId`、`accountId`、`people`（`id` 和 `name` 数组成员）和 `instances`（指定测试单据实例 ID 数组）。这些值写入包的范围配置，授权文件由钉钉登录单独产生。
 
 从「我发起的」进入发起测试申请，选择发起部门并填写表单。插件预测流向并核对审批人和抄送人，只允许进入指定测试名单。中间页面列出拟提交内容和流程节点，用户确认后向钉钉发起。发起表单支持文本、多行文本、数字、金额、日期和静态单选。
 
