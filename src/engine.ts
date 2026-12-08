@@ -26,10 +26,13 @@ let batch = createBatch();
 
 function createBatch() {
   return makeApprovalBatch({
-    async collect(template) {
-      return [...approvals.values()].map((entry) => entry.approval)
-        .filter((row) => row.status === '待我审批' && normalizeTemplate(row.title) === normalizeTemplate(template))
-        .map((row) => ({ ref: row.ref, identity: row.id, title: titleOf(row) + ' · ' + row.id }));
+    async collect(templates) {
+      const pending = [...approvals.values()].map((entry) => entry.approval).filter((row) => row.status === '待我审批');
+      return templates.map((template) => ({
+        template,
+        targets: pending.filter((row) => normalizeTemplate(row.title) === normalizeTemplate(template))
+          .map((row) => ({ ref: row.ref, identity: row.id, title: titleOf(row) + ' · ' + row.id })),
+      }));
     },
     async approve(target) {
       const row = approvals.get(target.ref)?.approval;
@@ -86,7 +89,7 @@ const resources: ResourceAdapter = {
     {
       root: pendingRef,
       label: '钉钉审批 · 待我审批',
-      summary: '演示待办。用户要求批量通过时，用 bash 生成待确认清单，然后用 open 打开返回的 ref。用户确认后，用 batchApprovalStatus 查询逐条结果。',
+      summary: '演示待办。用户要求批量通过时，用 prepareBatchApproval 生成一张待确认清单。单类传 template，多类用 templates 一次传所有明确指定的模板名（JSON 字符串数组），再用 open 打开返回的 ref。用户确认后，用 batchApprovalStatus 查询逐条结果。',
       examples: ['ws dingtalk-oa/dingtalk-oa prepareBatchApproval dingtalk-oa://pending --template 请假',
         'ws dingtalk-oa/dingtalk-oa batchApprovalStatus <确认单ref>'],
     },

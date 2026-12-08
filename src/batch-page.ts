@@ -1,4 +1,4 @@
-import type { BatchStatus, BatchView } from './batch-contract.js';
+import type { BatchItem, BatchStatus, BatchView } from './batch-contract.js';
 
 const labels: Record<BatchStatus, string> = {
   ready: '待确认', approved: '已通过', skipped: '已跳过', excluded: '未选择', uncertain: '待核对',
@@ -16,7 +16,8 @@ export function renderBatch(
   confirm: (selected: string[]) => Promise<BatchView>,
   open: (item: { ref: string; title: string }) => Promise<void>,
 ): void {
-  const heading = node('h1', '批量通过 · ' + view.template);
+  const grouped = view.groups.length > 1;
+  const heading = node('h1', grouped ? '批量通过' : '批量通过 · ' + view.template);
   const description = node('p', view.scope + ' · ' + view.items.length + ' 张' + (view.phase === 'ready' && view.scope === '真实钉钉'
     ? ' · 确认后提交至钉钉' : ''));
   description.className = 'muted';
@@ -24,9 +25,7 @@ export function renderBatch(
   notice.setAttribute('role', 'status');
   const editable = view.phase === 'ready';
   const choices = new Map<string, HTMLInputElement>();
-  const rows = node('ul');
-  rows.className = 'batch-list';
-  for (const item of view.items) {
+  function renderRow(item: BatchItem) {
     const row = node('li');
     const summary = node('div');
     summary.className = 'batch-row';
@@ -51,9 +50,26 @@ export function renderBatch(
       outcome.className = 'muted';
       row.append(outcome);
     }
-    rows.append(row);
+    return row;
   }
-  target.replaceChildren(heading, description, rows, notice);
+  function renderList(items: BatchItem[]) {
+    const rows = node('ul');
+    rows.className = 'batch-list';
+    rows.append(...items.map(renderRow));
+    return rows;
+  }
+  const lists = grouped ? view.groups.map(({ template, count }) => {
+    const section = node('section');
+    section.append(node('h2', `${template} · ${count} 张`));
+    if (count) section.append(renderList(view.items.filter((item) => item.template === template)));
+    else {
+      const empty = node('p', '没有可审批的待办');
+      empty.className = 'muted';
+      section.append(empty);
+    }
+    return section;
+  }) : [renderList(view.items)];
+  target.replaceChildren(heading, description, ...lists, notice);
   if (!editable) {
     const count = (status: BatchStatus) => view.items.filter((item) => item.status === status).length;
     if (view.phase === 'finished') notice.textContent = `已通过 ${count('approved')} 张，跳过 ${count('skipped')} 张，未选择 ${count('excluded')} 张，待核对 ${count('uncertain')} 张。`;
