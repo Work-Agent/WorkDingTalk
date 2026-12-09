@@ -5,7 +5,6 @@ import { join } from 'node:path';
 import { DingTalkReader, object } from './dws.js';
 import { readEmployeeApproval } from './live-data.js';
 import { approvalReadDenied, needsDingTalkReauthorization } from './dingtalk-read-status.js';
-import type { WorkflowTask } from './approval-overview.js';
 
 const idPattern = /^[A-Za-z0-9_-]{1,160}$/;
 const sessionKey = /^[A-Za-z0-9_-]{43}$/;
@@ -14,6 +13,7 @@ const idleLifetime = 30 * day;
 const scanLifetime = 6 * 60_000;
 const api = 'https://api.dingtalk.com/v1.0/';
 type App = { appKey: string; appSecret: string };
+type WorkflowTask = { taskId: string; userId: string; activityId?: string; beganAt?: number };
 type Session = { profile: string; expiresAt: number };
 type Scan = { client: DingTalkReader; profile: string; expiresAt: number };
 

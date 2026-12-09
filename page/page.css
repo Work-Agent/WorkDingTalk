@@ -266,7 +266,6 @@ body:has(.flow-dashboard, .application-view) { background: light-dark(#f3f5fa, #
 .oa-create .primary:hover:not(:disabled), .application-actions .primary:hover:not(:disabled) { background: light-dark(#1c399f, #405fd0); }
 .flow-heading, .application-heading { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-block: 24px 6px; }
 .flow-heading h1, .application-heading h1 { font-size: clamp(25px, 4vw, 35px); font-weight: 760; letter-spacing: -.045em; margin-block: 0 5px; overflow-wrap: anywhere; }
-.flow-heading > button { flex: none; color: var(--work-blue); background: var(--work-card); border-color: var(--work-border); }
 .flow-dashboard { display: grid; gap: 16px; }
 .flow-dashboard [hidden] { display: none; }
 .flow-rail { list-style: none; display: flex; flex-wrap: wrap; padding: 0; margin: 0; align-items: stretch; row-gap: 10px; }
@@ -316,9 +315,9 @@ body:has(.flow-dashboard, .application-view) { background: light-dark(#f3f5fa, #
 .flow-table :is(th, td):first-child { width: 36%; padding-inline-start: 15px; }
 .flow-table :is(th, td):nth-child(2) { width: 16%; }
 .flow-table :is(th, td):nth-child(3) { width: 29%; }
-.flow-table-overview :is(th, td):first-child { width: 43%; }
-.flow-table-overview :is(th, td):nth-child(2) { width: 34%; }
-.flow-table-overview :is(th, td):nth-child(3) { width: 23%; }
+.flow-table-overview :is(th, td):first-child { width: 37%; }
+.flow-table-overview :is(th, td):nth-child(2) { width: 22%; }
+.flow-table-overview :is(th, td):nth-child(3) { width: 17%; }
 .flow-time-note { font-size: 12px; padding-inline: 2px; }
 .flow-table th { color: var(--muted); background: var(--work-canvas); font-size: 12px; font-weight: 620; }
 .flow-table small { display: block; margin-block-start: 2px; }
@@ -414,9 +413,9 @@ button.application-trip-reminder-link:hover:not(:disabled) { background: transpa
   .flow-table :is(th, td):first-child { width: 33%; padding-inline-start: 9px; }
   .flow-table :is(th, td):nth-child(2) { width: 17%; }
   .flow-table :is(th, td):nth-child(3) { width: 30%; }
-  .flow-table-overview :is(th, td):first-child { width: 40%; }
-  .flow-table-overview :is(th, td):nth-child(2) { width: 33%; }
-  .flow-table-overview :is(th, td):nth-child(3) { width: 27%; }
+  .flow-table-overview :is(th, td):first-child { width: 34%; }
+  .flow-table-overview :is(th, td):nth-child(2) { width: 22%; }
+  .flow-table-overview :is(th, td):nth-child(3) { width: 18%; }
   .flow-table :is(th, td) { padding-inline: 5px; }
   .flow-tools input { max-width: 176px; }
 }

@@ -6,12 +6,10 @@ import { longestFlowWait, overviewPageLimit, timingDay, type ApprovalOverview, t
   type TrackedFlowQueue } from './overview-contract.js';
 
 type ReadClient = Pick<DingTalkReader, 'account' | 'list' | 'detail' | 'approvalTemplate' | 'contacts'>;
-export type WorkflowTask = { taskId: string; userId: string; activityId?: string; beganAt?: number };
-type ReadWorkflowTasks = (profile: string, instanceId: string) => Promise<WorkflowTask[]>;
 type Kind = OverviewKind | 'pending' | 'submitted' | 'handled-active';
 type Entry = ApprovalTimingRow & { id: string; activity?: string; taskId?: string; applicantId?: string };
 type Account = { profile: string; id: string };
-type Task = ApprovalStep & { id?: string; activity?: string; user?: string };
+type Task = ApprovalStep & { activity?: string; user?: string };
 const validId = /^[A-Za-z0-9_-]{1,160}$/;
 const instancePrefix = 'dingtalk-oa://instances/';
 const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
@@ -82,7 +80,7 @@ function unresolvedTasks(detail: Record<string, unknown>, entry?: Entry, owner?:
     const user = text(task.userId);
     if (owner && user !== owner.id) return [];
     const activity = text(task.activityId) ?? (id && id === entry?.taskId ? entry.activity : undefined);
-    return [{ id, user, activity, node: text(task.activityName ?? task.nodeName) ?? stepName(detail, activity), beganAt: startedAt(task) }];
+    return [{ user, activity, node: text(task.activityName ?? task.nodeName) ?? stepName(detail, activity), beganAt: startedAt(task) }];
   });
 }
 
@@ -124,7 +122,7 @@ function publicRow(entry: Entry, progress?: ApprovalProgress): ApprovalTimingRow
   return { ref, title, subject, status, applicant, template, submittedAt, finishedAt, progress };
 }
 
-export function makeApprovalOverview(client: ReadClient, readWorkflowTasks?: ReadWorkflowTasks) {
+export function makeApprovalOverview(client: ReadClient) {
   type CachedOverview = { profile: string; until?: number; request: Promise<ApprovalOverview> };
   let last: CachedOverview | undefined;
 
@@ -162,7 +160,6 @@ export function makeApprovalOverview(client: ReadClient, readWorkflowTasks?: Rea
     const templates = new Map<string, Promise<Map<string, string>>>();
     const contacts = new Map<string, Promise<string | undefined>>();
     const details = new Map<string, Promise<Record<string, unknown>>>();
-    const workflowTasks = new Map<string, Promise<WorkflowTask[]>>();
     function detail(id: string) {
       let request = details.get(id);
       if (!request) {
@@ -203,29 +200,11 @@ export function makeApprovalOverview(client: ReadClient, readWorkflowTasks?: Rea
       }
       return request;
     }
-    function workflow(id: string) {
-      let request = workflowTasks.get(id);
-      if (!request) {
-        request = readWorkflowTasks?.(owner.profile, id).catch(() => []) ?? Promise.resolve([]);
-        workflowTasks.set(id, request);
-      }
-      return request;
-    }
     return {
       detail,
       async progress(entry: Entry, pending = false, checkedDetail?: Record<string, unknown>): Promise<ApprovalProgress> {
         const data = checkedDetail ?? await detail(entry.id);
-        let tasks = unresolvedTasks(data, entry, pending ? owner : undefined);
-        if (readWorkflowTasks && tasks.some((task) => task.id && task.user && (!task.activity || task.beganAt === undefined))) {
-          const reported = await workflow(entry.id);
-          tasks = tasks.map((task) => {
-            const match = reported.find((row) => row.taskId === task.id && row.userId === task.user);
-            if (!match) return task;
-            const activity = match.activityId ?? task.activity;
-            return { ...task, activity, node: task.activity === activity ? task.node : stepName(data, activity),
-              beganAt: match.beganAt ?? task.beganAt };
-          });
-        }
+        const tasks = unresolvedTasks(data, entry, pending ? owner : undefined);
         const completed = completedOperations(data, readAt);
         const code = text(data.processCode);
         const applicantId = text(data.originatorUserid ?? data.originatorUserId) ?? entry.applicantId;

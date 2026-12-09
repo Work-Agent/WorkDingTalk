@@ -95,21 +95,6 @@ test('approval overview verifies current tasks and preserves missing node times'
   const overview = makeApprovalOverview(client);
   const direct = await overview.progress(ref('pending'));
   assert.deepEqual(direct.steps, [{ node: '直属主管', approver: '示例-me', beganAt: undefined }]);
-  const enriched = makeApprovalOverview(client, async (profile, id) => {
-    assert.equal(profile, 'org:me');
-    if (id !== 'pending') return [];
-    return [
-      { taskId: '41', userId: 'me', activityId: 'former-node', beganAt: started },
-      { taskId: '42', userId: 'different-user', activityId: 'other-node', beganAt: started },
-      { taskId: '42', userId: 'me', activityId: 'manager-node', beganAt: nodeStarted },
-    ];
-  });
-  assert.deepEqual((await enriched.progress(ref('pending'))).steps, [
-    { node: '直属主管', approver: '示例-me', beganAt: nodeStarted },
-  ]);
-  const enrichedOverview = await enriched.overview();
-  assert.equal(enrichedOverview.pending.rows[0].progress.steps[0].beganAt, nodeStarted);
-  await assert.rejects(enriched.progress(ref('not-in-employee-lists')), /无权查看/);
   const result = await overview.overview();
   assert.equal(result.pending.unmeasured, 1);
   assert.equal(result.pending.long, 0);
