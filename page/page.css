@@ -307,9 +307,22 @@ button.flow-document-link:hover:not(:disabled) { background: #607fb3aa; }
 .flow-list-header { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px 14px; padding: 14px 15px; }
 .flow-list-header h2 { font-size: 17px; margin-block-end: 3px; }
 .flow-list-header p { font-size: 12px; }
+.flow-attention { display: grid; gap: 12px; }
+.flow-lane-title { display: flex; align-items: baseline; gap: 9px; }
+.flow-lane-title h2 { margin: 0; }
+.flow-lane-count { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--work-blue); }
+.flow-lane:first-child .flow-list-header { border-inline-start: 3px solid var(--work-blue); }
+.flow-related { margin: 0; padding: 0; border: 0; }
+.flow-related > .flow-scopes { padding-inline: 0; margin-block-end: 12px; }
+.flow-copied { background: var(--work-card); border: 1px solid var(--work-border); border-radius: 13px; padding: 14px; }
+.flow-copied-search { display: flex; gap: 8px; align-items: center; max-width: 540px; }
+.flow-copied-search button { flex: none; }
+.oa-reauth { display: grid; justify-items: start; gap: 10px; margin-block: 22px 0; padding: 20px;
+  background: var(--work-canvas); border: 1px solid var(--work-border); border-inline-start: 3px solid var(--work-blue); border-radius: 10px; }
+.oa-reauth button { margin-block-start: 4px; }
 .flow-tools { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
 .flow-tools :is(input, select) { width: auto; max-width: 100%; min-height: 33px; font-size: 12px; padding: 5px 8px; background: var(--work-canvas); border-color: var(--work-border); }
-.flow-scopes { display: flex; gap: 13px; padding: 0 14px; }
+.flow-scopes { display: flex; flex-wrap: wrap; column-gap: 13px; padding: 0 14px; }
 .flow-scopes button { border: 0; border-radius: 0; border-bottom: 2px solid transparent; padding: 5px 0 8px; color: var(--muted); background: transparent; }
 .flow-scopes button[aria-pressed="true"] { border-bottom-color: var(--work-blue); color: var(--work-blue); font-weight: 690; }
 .flow-table { width: 100%; border-collapse: collapse; table-layout: fixed; text-align: start; font-size: 13px; }
