@@ -1,10 +1,10 @@
 import { type DingTalkReader, object } from './dws.js';
 import { pendingRows, records } from './live-data.js';
 import { overviewPageLimit, timingDay, type ApprovalOverview, type ApprovalProgress, type ApprovalStep,
-  type ApprovalTimingRow, type OverviewKind, type OverviewPeriod, type OverviewRecords, type TimingMetric } from './overview-contract.js';
+  type ApprovalTimingRow, type FlowQueue, type OverviewKind, type OverviewPeriod, type OverviewRecords } from './overview-contract.js';
 
 type ReadClient = Pick<DingTalkReader, 'account' | 'list' | 'detail' | 'approvalTemplate' | 'contacts'>;
-type Kind = OverviewKind | 'pending' | 'unread';
+type Kind = OverviewKind | 'pending' | 'submitted';
 type Entry = ApprovalTimingRow & { id: string; activity?: string; taskId?: string };
 type Account = { profile: string; id: string };
 type Task = ApprovalStep & { activity?: string; user?: string };
@@ -42,16 +42,15 @@ function listEntries(payload: unknown, kind: Kind) {
     const [parsed] = pendingRows([row]);
     if (!parsed || !validId.test(parsed.id)) throw new Error('钉钉列表缺少有效的审批单号。');
     if ((kind === 'active' && parsed.status !== 'RUNNING') || (kind === 'finished' && parsed.status !== 'COMPLETED')) continue;
-    entries.push({ id: parsed.id, ref: instancePrefix + parsed.id, title: parsed.title,
+    const fields = parsed.summaryFields ?? [];
+    const subject = fields.find(({ label }) => /^(项目名称|申请内容|申请事项|目的地|出差地点)$/.test(label))?.value
+      ?? fields.find(({ label }) => /^(开始时间|开始日期|出发时间)$/.test(label))?.value;
+    entries.push({ id: parsed.id, ref: instancePrefix + parsed.id, title: parsed.title, template: parsed.template,
+      subject: subject?.replace(/\s+/g, ' ').slice(0, 110),
       status: parsed.status, applicant: parsed.applicant, submittedAt: timestamp(row.processCreateTime ?? row.createTime),
       finishedAt: timestamp(row.processEndTime ?? row.finishTime), activity: text(row.activityId), taskId: text(row.taskId) });
   }
   return { entries, hasMore: envelope.hasMore };
-}
-
-function ownTask(detail: Record<string, unknown>, id: string, taskId?: string) {
-  return (Array.isArray(detail.tasks) ? detail.tasks : []).map(object).find((task) =>
-    task && text(task.userId) === id && text(task.taskId) === taskId);
 }
 
 function startedAt(task?: Record<string, unknown>) {
@@ -80,6 +79,27 @@ function unresolvedTasks(detail: Record<string, unknown>, entry?: Entry, owner?:
   });
 }
 
+function completedOperations(detail: Record<string, unknown>, readAt: number) {
+  if (!Array.isArray(detail.tasks) || !Array.isArray(detail.operationRecords)) return [];
+  const completed = new Set(detail.tasks.map(object).flatMap((task) => {
+    const id = text(task?.taskId);
+    return (task?.taskStatus ?? task?.status) === 'COMPLETED' && id ? [id] : [];
+  }));
+  const events = new Map<string, { activity?: string; node?: string; completedAt: number }>();
+  for (const raw of detail.operationRecords) {
+    const row = object(raw);
+    const id = text(row?.taskId);
+    const completedAt = timestamp(row?.date);
+    if (id && completed.has(id) && row?.type === 'EXECUTE_TASK_NORMAL' && completedAt !== undefined && completedAt <= readAt) {
+      const current = events.get(id);
+      if (!current || current.completedAt < completedAt) {
+        events.set(id, { activity: text(row.activityId), node: text(row.activityName), completedAt });
+      }
+    }
+  }
+  return [...events.values()].sort((a, b) => a.completedAt - b.completedAt).slice(-3);
+}
+
 async function mapBounded<T, R>(list: T[], read: (item: T) => Promise<R>): Promise<R[]> {
   const results: R[] = [];
   let next = 0;
@@ -92,20 +112,13 @@ async function mapBounded<T, R>(list: T[], read: (item: T) => Promise<R>): Promi
   return results;
 }
 
-function metric(durations: Array<number | undefined>, partial: boolean): TimingMetric {
-  const known = durations.filter((item): item is number => item !== undefined).sort((a, b) => a - b);
-  const middle = Math.floor(known.length / 2);
-  const median = !known.length ? undefined : known.length % 2 ? known[middle] : (known[middle - 1]! + known[middle]!) / 2;
-  return { total: durations.length, inspected: durations.length, measured: known.length, median, partial };
-}
-
 function publicRow(entry: Entry, progress?: ApprovalProgress): ApprovalTimingRow {
-  const { ref, title, status, applicant, submittedAt, finishedAt } = entry;
-  return { ref, title, status, applicant, submittedAt, finishedAt, progress };
+  const { ref, title, subject, status, applicant, template, submittedAt, finishedAt } = entry;
+  return { ref, title, subject, status, applicant, template, submittedAt, finishedAt, progress };
 }
 
 export function makeApprovalOverview(client: ReadClient) {
-  let last: { profile: string; period: OverviewPeriod; until: number; request: Promise<ApprovalOverview> } | undefined;
+  let last: { profile: string; until: number; request: Promise<ApprovalOverview> } | undefined;
   const recent = new Map<string, Entry>();
 
   async function account(): Promise<Account> {
@@ -119,11 +132,11 @@ export function makeApprovalOverview(client: ReadClient) {
   }
 
   async function page(owner: Account, kind: Kind, offset: number, from?: string) {
-    const source = kind === 'pending' ? 'list-pending' : kind === 'unread' ? 'list-cc'
+    const source = kind === 'pending' ? 'list-pending'
       : kind === 'handled' ? 'list-executed' : 'list-submitted';
     const status = kind === 'active' ? 'RUNNING' : kind === 'finished' ? 'COMPLETED' : undefined;
     return listEntries(await client.list(source, '', offset, undefined, {
-      profile: owner.profile, status, finishedFrom: from, unread: kind === 'unread',
+      profile: owner.profile, status, finishedFrom: from,
     }), kind);
   }
 
@@ -197,21 +210,19 @@ export function makeApprovalOverview(client: ReadClient) {
       async progress(entry: Entry, pending = false): Promise<ApprovalProgress> {
         const data = await detail(entry.id);
         const tasks = unresolvedTasks(data, entry, pending ? owner : undefined);
+        const completed = completedOperations(data, readAt);
         const code = text(data.processCode);
-        const names = code && validId.test(code) && tasks.some((task) => task.activity && !task.node)
+        const names = code && validId.test(code) && [...tasks, ...completed].some((task) => task.activity && !task.node)
           ? await template(code) : undefined;
         const steps = await mapBounded(tasks, async ({ node, beganAt, activity, user }) => ({
           node: node ?? (activity ? names?.get(activity) : undefined),
           beganAt: elapsed(beganAt, readAt) === undefined ? undefined : beganAt,
           approver: user && validId.test(user) ? await contact(user) : undefined,
         }));
-        return { readAt, submittedAt: timestamp(data.createTime) ?? entry.submittedAt, steps };
-      },
-      async handled(entry: Entry, from: number) {
-        const data = await detail(entry.id);
-        const task = entry.taskId ? ownTask(data, owner.id, entry.taskId) : undefined;
-        const end = timestamp(task?.finishTime ?? task?.taskFinishTime);
-        if (end !== undefined && end >= from && end <= readAt) return elapsed(startedAt(task), end);
+        return { readAt, submittedAt: timestamp(data.createTime) ?? entry.submittedAt, steps,
+          ...(completed.length ? { completed: completed.map(({ activity, node, completedAt }) => ({
+            node: node ?? (activity ? names?.get(activity) : undefined), completedAt,
+          })) } : {}) };
       },
     };
   }
@@ -227,56 +238,50 @@ export function makeApprovalOverview(client: ReadClient) {
     return shanghaiDay.format(now - (period - 1) * timingDay);
   }
 
-  async function readOverview(owner: Account, period: OverviewPeriod, readAt: number): Promise<ApprovalOverview> {
+  async function readOverview(owner: Account, readAt: number): Promise<ApprovalOverview> {
     const reader = dataReader(owner, readAt);
-    const from = windowStart(period, readAt);
-    const periodStart = Date.parse(from + 'T00:00:00+08:00');
-    async function waiting(kind: 'pending' | 'active') {
+    async function waiting(kind: 'pending' | 'active'): Promise<FlowQueue> {
       const { entries, partial } = await collect(owner, kind);
       const sample = entries.slice(0, 20);
       const rows = await mapBounded(sample, async (entry) => {
         remember(owner, entry);
         const progress = await reader.progress(entry, kind === 'pending').catch(() => undefined);
         const waits = progress?.steps.flatMap(({ beganAt }) => beganAt === undefined ? [] : [readAt - beganAt]) ?? [];
-        const wait = waits.length ? Math.max(...waits) : undefined;
-        return { row: publicRow(entry, progress), wait };
+        return { row: publicRow(entry, progress), wait: waits.length ? Math.max(...waits) : undefined };
       });
       const measured = rows.filter(({ wait }) => wait !== undefined).length;
       const long = rows.filter(({ wait }) => wait !== undefined && wait > timingDay).length;
       rows.sort((a, b) => (b.wait ?? -1) - (a.wait ?? -1));
-      return { total: entries.length, inspected: sample.length, measured, long, partial, rows: rows.slice(0, 3).map(({ row }) => row) };
+      return { total: entries.length, unmeasured: entries.length - measured, long, partial,
+        rows: [...rows.map(({ row }) => row), ...entries.slice(sample.length).map((entry) => publicRow(entry))] };
     }
-    async function handled() {
-      const { entries, partial } = await collect(owner, 'handled', from);
-      const sample = entries.slice(0, 20);
-      const durations = await mapBounded(sample, (entry) => reader.handled(entry, periodStart).catch(() => undefined));
-      return { ...metric(durations, partial || sample.length !== entries.length), total: entries.length };
-    }
-    async function finished() {
-      const { entries, partial } = await collect(owner, 'finished', from);
-      return metric(entries.map(({ submittedAt, finishedAt }) => finishedAt !== undefined && finishedAt >= periodStart && finishedAt <= readAt
-        ? elapsed(submittedAt, finishedAt) : undefined), partial);
-    }
-    const [pending, active, handledResult, finishedResult, unread] = await Promise.allSettled([
-      waiting('pending'), waiting('active'), handled(), finished(), collect(owner, 'unread'),
+    const [pending, active, recentSubmitted] = await Promise.allSettled([
+      waiting('pending'), waiting('active'), page(owner, 'submitted', 1),
     ]);
-    return {
-      readAt, pending: pending.status === 'fulfilled' ? pending.value : undefined,
-      active: active.status === 'fulfilled' ? active.value : undefined,
-      handled: handledResult.status === 'fulfilled' ? handledResult.value : undefined,
-      finished: finishedResult.status === 'fulfilled' ? finishedResult.value : undefined,
-      unread: unread.status === 'fulfilled' ? { total: unread.value.entries.length, partial: unread.value.partial } : undefined,
-    };
+    const current = active.status === 'fulfilled' ? active.value : undefined;
+    const recentPage = recentSubmitted.status === 'fulfilled' ? recentSubmitted.value : undefined;
+    const known = new Map((current?.rows ?? []).map((row) => [row.ref, row]));
+    for (const entry of recentPage?.entries ?? []) {
+      if (!known.has(entry.ref)) known.set(entry.ref, publicRow(entry));
+    }
+    const rows = [...known.values()];
+    const total = rows.filter((row) => row.status === 'RUNNING').length;
+    const started = current || recentPage ? {
+      total, unmeasured: (current?.unmeasured ?? 0) + Math.max(0, total - (current?.total ?? 0)),
+      long: current?.long ?? 0, partial: !current || current.partial, rows,
+      hasHistory: recentPage?.hasMore === true || !recentPage,
+    } : undefined;
+    return { readAt, pending: pending.status === 'fulfilled' ? pending.value : undefined, started };
   }
 
   return {
     invalidate() { last = undefined; recent.clear(); },
-    async overview(period: OverviewPeriod, force = false): Promise<ApprovalOverview> {
+    async overview(force = false): Promise<ApprovalOverview> {
       const owner = await account();
       const now = Date.now();
-      if (!force && last?.profile === owner.profile && last.period === period && last.until > now) return last.request;
-      const request = readOverview(owner, period, now);
-      last = { profile: owner.profile, period, until: now + 45_000, request };
+      if (!force && last?.profile === owner.profile && last.until > now) return last.request;
+      const request = readOverview(owner, now);
+      last = { profile: owner.profile, until: now + 45_000, request };
       return request;
     },
     async list(kind: OverviewKind, index: number, period?: OverviewPeriod): Promise<OverviewRecords> {

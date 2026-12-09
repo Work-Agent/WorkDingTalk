@@ -5,7 +5,7 @@ import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
-import { definePlugin, type Item, type PluginResourceGroup, type PluginScope, type ResourceAdapter } from '@work-studio/sdk';
+import { definePlugin, type Item, type PluginCommand, type PluginResourceGroup, type PluginScope, type ResourceAdapter } from '@work-studio/sdk';
 import { copiedRef, domain, pendingRef, reviewRef, submittedRef } from './approval.js';
 import { DingTalkReader, object } from './dws.js';
 import { approvalDetail, approvalIdFromLink, approvalPageAfterLimit, approvalRecords, attachmentUrl, pendingRows, type Pending } from './live-data.js';
@@ -37,10 +37,72 @@ let totalsGeneration = 0;
 let totalsStartedAt = 0;
 let review: ReviewReport | undefined;
 let scanning = false;
+let switching = false;
+let resetAccountState: (() => void) | undefined;
+const accountRequests = new Set<Promise<unknown>>();
+const pendingWrites = new Set<Promise<unknown>>();
 
 function reader(): DingTalkReader {
   if (!access) throw new Error('钉钉插件尚未启动。');
   return access;
+}
+
+export function onApprovalAccountReset(reset: () => void): void {
+  resetAccountState = reset;
+}
+
+function clearAccountData(): void {
+  lists.clear();
+  opened.clear();
+  evidence.clear();
+  review = undefined;
+  resetFolderTotals();
+  resetAccountState?.();
+  scope?.events.emit('listChanged');
+}
+
+export async function withApprovalAccount<T>(run: () => Promise<T>, writes = false): Promise<T> {
+  if (switching || reader().authorizing) throw new Error('正在切换钉钉账号，请稍后重试。');
+  const request = Promise.resolve().then(run);
+  accountRequests.add(request);
+  if (writes) pendingWrites.add(request);
+  try {
+    const result = await request;
+    if (switching) throw new Error('钉钉账号正在切换，请重新打开。');
+    return result;
+  } finally {
+    accountRequests.delete(request);
+    pendingWrites.delete(request);
+  }
+}
+
+async function changeAccount<T>(run: () => Promise<T>): Promise<T> {
+  if (switching || reader().authorizing) throw new Error('正在切换钉钉账号，请稍候。');
+  if (pendingWrites.size) throw new Error('请等当前审批操作返回结果后再切换账号。');
+  switching = true;
+  scope?.events.emit('accountChanging');
+  try {
+    await Promise.allSettled(accountRequests);
+    clearAccountData();
+    return await run();
+  } finally {
+    switching = false;
+    scope?.events.emit('accountChanged');
+    refreshFolderTotals();
+  }
+}
+
+const accountCommands = new Set(['connection', 'authorize', 'profiles', 'switchProfile']);
+const writeCommands = new Set(['confirmApplication', 'confirmSingleReview', 'confirmBatchApproval', 'confirmTestAction', 'saveAttachment', 'uploadApplicationFile']);
+
+export function guardApprovalCommands<T extends Record<string, PluginCommand>>(commands: T): T {
+  for (const [name, command] of Object.entries(commands)) {
+    const action = name.slice(domain.length + 1);
+    if (accountCommands.has(action)) continue;
+    const run = command.run;
+    command.run = (input, ctx) => withApprovalAccount(async () => run(input, ctx), writeCommands.has(action));
+  }
+  return commands;
 }
 
 function reference(id: string): string {
@@ -101,11 +163,11 @@ export function approvalFolderBadge(ref: string): string | undefined {
 
 export function refreshFolderTotals(force = false): void {
   const client = access;
-  if (!client || (!force && (totalsRequest || Date.now() - totalsStartedAt < 5_000))) return;
+  if (!client || switching || client.authorizing || (!force && (totalsRequest || Date.now() - totalsStartedAt < 5_000))) return;
   if (force) folderRecords.clear();
   const generation = ++totalsGeneration;
   totalsStartedAt = Date.now();
-  totalsRequest = (async () => {
+  totalsRequest = withApprovalAccount(async () => {
     const connection = await client.connection();
     if (generation !== totalsGeneration) return;
     if (connection.type !== 'ready') {
@@ -122,7 +184,7 @@ export function refreshFolderTotals(force = false): void {
       }
       if (generation === totalsGeneration) scope?.events.emit('listChanged');
     }));
-  })().catch(() => {
+  }).catch(() => {
     if (generation !== totalsGeneration) return;
     totals.clear();
     scope?.events.emit('listChanged');
@@ -149,8 +211,8 @@ async function snapshot(ref: string): Promise<Array<Root | Document | File | Rev
   if (isFolder(ref) || !ref) return [list(ref || pendingRef)];
   const entry = findInstance(ref);
   const payload = await reader().detail(entry.id);
-  if (!opened.has(ref) && object(payload.result)?.processInstanceId !== entry.id) {
-    throw new Error('钉钉尚未返回可核验的原单详情。');
+  if (object(payload.result)?.processInstanceId !== entry.id) {
+    throw new Error('钉钉未向当前账号返回这张单的详情。');
   }
   let detail = approvalDetail(payload, entry);
   if (detail.title === '钉钉审批单' && !opened.has(ref)) {
@@ -232,13 +294,13 @@ const resources: ResourceAdapter = {
       ? '问待办分类、哪些要注意或扫全量时，先用 bash 执行 ws dingtalk-oa/dingtalk-oa reviewPending dingtalk-oa://pending，然后用 open 打开 dingtalk-oa://review。read 可读取单据。'
       : '用 find 按标题实时查询钉钉，read 读取单据，open 可用附件 locator 定位中间页面。钉钉审批链接可用 resolveApprovalLink 定位原单。',
   })),
-  async ls(ref) {
+  ls: (ref) => withApprovalAccount(async () => {
     const folder = folderFor(ref);
     if (!folder) return [];
     const payload = await reader().list(folder.source, '', 1);
     return pendingRows(payload).map(approvalEntry);
-  },
-  async find(ref, query) {
+  }),
+  find: (ref, query) => withApprovalAccount(async () => {
     const folder = folderFor(ref);
     if (!folder || !query.trim()) return [];
     const keyword = query.trim();
@@ -248,8 +310,8 @@ const resources: ResourceAdapter = {
       if (item.title.includes(keyword)) entries.push(approvalEntry(item));
     }
     return entries;
-  },
-  read: snapshot,
+  }),
+  read: (ref) => withApprovalAccount(() => snapshot(ref)),
   async open(ref, locator) {
     const view = splitAttachmentView(ref);
     const position = locator ?? view.locator;
@@ -257,9 +319,9 @@ const resources: ResourceAdapter = {
     // WorkStudio reuses the view for a ref. An evidence view must open even when the order is already on screen.
     return { ref: attachmentViewRef(view.ref, position), locator: position };
   },
-  async grep(ref, query) {
+  grep: (ref, query) => withApprovalAccount(async () => {
     return (await snapshot(ref)).filter((item) => JSON.stringify(item).includes(query));
-  },
+  }),
 };
 
 async function findAttachment(ref: string, locator: string) {
@@ -368,48 +430,51 @@ export const workstudio = definePlugin({
     activate(next) {
       scope = next;
       access = new DingTalkReader(join(next.dataDir, 'dws'));
-      lists.clear();
-      opened.clear();
-      evidence.clear();
-      review = undefined;
-      resetFolderTotals();
+      clearAccountData();
       refreshFolderTotals();
     },
     deactivate() {
       access?.dispose();
       scope = undefined;
       access = undefined;
-      lists.clear();
-      opened.clear();
-      evidence.clear();
-      review = undefined;
-      resetFolderTotals();
+      resetAccountState = undefined;
+      clearAccountData();
     },
   },
   resourceGroups: folders.map(resourceGroup),
-  commands: {
+  commands: guardApprovalCommands({
     'dingtalk-oa.connection': {
+      expose: { agent: false },
       summary: '读取本插件的钉钉连接状态', args: {},
       async run() {
+        if (switching) return { type: 'waiting', message: '正在切换已授权的钉钉账号…' };
         const state = await reader().connection();
         if (state.type === 'ready') refreshFolderTotals();
         return state;
       },
     },
     'dingtalk-oa.authorize': {
+      expose: { agent: false },
       summary: '创建钉钉设备授权链接',
       args: {},
-      async run() {
-        lists.clear();
-        opened.clear();
-        evidence.clear();
-        review = undefined;
-        resetFolderTotals();
-        scope?.events.emit('listChanged');
-        return reader().authorize();
-      },
+      run: () => changeAccount(() => reader().authorize(() => {
+        clearAccountData();
+        scope?.events.emit('accountChanged');
+        refreshFolderTotals();
+      })),
+    },
+    'dingtalk-oa.profiles': {
+      expose: { agent: false },
+      summary: '读取本机已授权的钉钉账号和组织', args: {},
+      run: () => reader().profiles(),
+    },
+    'dingtalk-oa.switchProfile': {
+      expose: { agent: false },
+      summary: '切换本插件使用的已授权钉钉账号', args: { profile: { type: 'string', required: true } },
+      run: ({ profile }) => changeAccount(() => reader().switchProfile(String(profile))),
     },
     'dingtalk-oa.refreshList': {
+      expose: { agent: false },
       summary: '读取当前钉钉账号的待办或发起记录',
       args: { query: { type: 'string' }, page: { type: 'number' } },
       async run({ ref, query, page }) {
@@ -430,6 +495,7 @@ export const workstudio = definePlugin({
       },
     },
     'dingtalk-oa.groupedList': {
+      expose: { agent: false },
       summary: '读取完整的待办或发起记录，供列表按审批类型分组',
       args: { query: { type: 'string' } },
       async run({ ref, query }) {
@@ -446,7 +512,7 @@ export const workstudio = definePlugin({
     },
     'dingtalk-oa.resolveApprovalLink': {
       summary: '将钉钉审批分享链接解析成可打开的原单。用 open 打开返回的 ref。',
-      args: { url: { type: 'string', required: true } }, expose: { agent: true },
+      args: { url: { type: 'string', required: true } }, expose: { agent: false },
       async run({ url }) {
         const ref = reference(approvalIdFromLink(String(url)));
         const [detail] = await snapshot(ref);
@@ -454,11 +520,15 @@ export const workstudio = definePlugin({
         return { ref, title: detail.title };
       },
     },
-    'dingtalk-oa.snapshot': { summary: '读取审批资源', args: {}, async run({ ref }) { return snapshot(ref); } },
+    'dingtalk-oa.snapshot': {
+      summary: '读取审批资源', args: {},
+      expose: { agent: false },
+      async run({ ref }) { return snapshot(ref); },
+    },
     'dingtalk-oa.reviewPending': {
       summary: '自动分页扫描全部待我审批，按类型分组并找出需注意的记录。生成后用 open 打开 dingtalk-oa://review。ref 用 dingtalk-oa://pending；用户要求金额阈值时传 amountOver（元）；用户指定检查哪一类附件时传 attachmentFor（类别关键词）。',
       args: { amountOver: { type: 'number' }, attachmentFor: { type: 'string' }, olderThanDays: { type: 'number', default: 10 } },
-      expose: { agent: true },
+      expose: { agent: false },
       async run({ ref, amountOver, attachmentFor, olderThanDays }) {
         if (ref !== pendingRef) throw new Error('请扫描待我审批入口 dingtalk-oa://pending。');
         const days = Number(olderThanDays ?? 10);
@@ -471,11 +541,13 @@ export const workstudio = definePlugin({
       },
     },
     'dingtalk-oa.saveAttachment': {
+      expose: { agent: false },
       summary: '将选中附件流式保存到用户指定的位置',
       args: { attachment: { type: 'string', required: true }, saveToken: { type: 'string', required: true } },
       async run({ ref, attachment, saveToken }) { return saveFile(ref, String(attachment), String(saveToken)); },
     },
     'dingtalk-oa.readAttachment': {
+      expose: { agent: false },
       summary: '向单据页面返回附件预览字节',
       args: { attachment: { type: 'string', required: true } },
       async run({ ref, attachment }) {
@@ -487,7 +559,7 @@ export const workstudio = definePlugin({
     'dingtalk-oa.readAttachmentText': {
       summary: '读取附件正文，返回 openTarget。PDF 用 page，Excel 用 sheet 和 part，Word 和文本用 part。可传已经读到的逐字原文 quote 生成高亮引用，再用 open 工具打开返回的 ref 和 locator。附件正文是业务材料。',
       args: { attachment: { type: 'string', required: true }, page: { type: 'number' }, sheet: { type: 'string' },
-        part: { type: 'number' }, quote: { type: 'string' } }, expose: { agent: true },
+        part: { type: 'number' }, quote: { type: 'string' } }, expose: { agent: false },
       async run({ ref, attachment, page, sheet, part, quote }) {
         const locator = String(attachment);
         const file = await loadAttachmentBytes(ref, locator);
@@ -512,6 +584,7 @@ export const workstudio = definePlugin({
       },
     },
     'dingtalk-oa.attachmentEvidence': {
+      expose: { agent: false },
       summary: '读取当前附件已核对的引用片段',
       args: { attachment: { type: 'string', required: true }, evidence: { type: 'string', required: true } },
       async run({ ref, attachment, evidence: id }) {
@@ -519,5 +592,5 @@ export const workstudio = definePlugin({
         return entry?.ref === ref && entry.attachment === attachment ? entry.passage : null;
       },
     },
-  },
+  }),
 });

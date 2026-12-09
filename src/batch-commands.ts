@@ -2,11 +2,11 @@ import type { PluginCommand } from '@work-studio/sdk';
 import { pendingRef } from './approval.js';
 import type { makeApprovalBatch } from './batch.js';
 
-export function batchCommands(batch: () => ReturnType<typeof makeApprovalBatch>): Record<string, PluginCommand> {
+export function batchCommands(batch: () => ReturnType<typeof makeApprovalBatch>, agent: boolean): Record<string, PluginCommand> {
   return {
     'dingtalk-oa.prepareBatchApproval': {
       summary: '按明确模板生成一张批量通过确认单。单类传 template，多类一次用 templates 传模板名称的 JSON 字符串数组，用 open 打开返回的 ref',
-      args: { template: { type: 'string' }, templates: { type: 'string' } }, expose: { agent: true },
+      args: { template: { type: 'string' }, templates: { type: 'string' } }, expose: { agent },
       async run({ ref, template, templates }) {
         if (ref !== pendingRef) throw new Error('请选择待我审批入口。');
         if (templates === undefined) return batch().prepare(String(template ?? ''));
@@ -20,7 +20,7 @@ export function batchCommands(batch: () => ReturnType<typeof makeApprovalBatch>)
       },
     },
     'dingtalk-oa.batchApprovalStatus': {
-      summary: '查询批量审批确认单和逐单结果', args: {}, expose: { agent: true },
+      summary: '查询批量审批确认单和逐单结果', args: {}, expose: { agent },
       async run({ ref }) { return batch().view(ref); },
     },
     'dingtalk-oa.confirmBatchApproval': {

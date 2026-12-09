@@ -1,20 +1,31 @@
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
+import type { PluginScope } from '@work-studio/sdk';
 import { normalizeTemplate } from './batch.js';
 import { DingTalkReader, object } from './dws.js';
 import { resolveOrganizationPerson } from './dingtalk-people.js';
 import { records } from './live-data.js';
 import { applicationPrefix, blockingFields, type ApplicationDraft, type ApplicationField, type ApplicationForm, type ApplicationOption,
-  type ApplicationRouteNode, type ApplicationTemplate, type ApplicationValue, type ApplicationValues } from './application-contract.js';
+  type ApplicationRouteNode, type ApplicationTemplate, type ApplicationValue, type ApplicationValues, type AttendanceReview,
+  type LeavePreview, type LeaveSuite } from './application-contract.js';
+import { overtimeArgs, overtimeConfirmation, overtimeWindow, packOvertime, readOvertimeQuote, readOvertimeRule,
+  type OvertimeQuote, type OvertimeRule } from './application-overtime.js';
+import { leaveTemplateApprovers } from './application-leave-route.js';
+import { leaveChoices, leaveDuration, leaveRange } from './application-leave.js';
 import { checkValues, fieldDefaults, formFields, required } from './application-fields.js';
+import { gooutRequest, gooutReview, repairPlans, repairWire } from './application-attendance.js';
+import { stageApplicationUpload, type ApplicationUpload, type UploadType } from './application-files.js';
+import { tripPreview } from './application-trip.js';
 
 type Account = { profile: string; corpId: string; corpName: string; userId: string };
 type Employee = { name: string; departments: ApplicationOption[]; defaultDepartment: string };
-type WireValue = { name: string; value: string };
+type WireValue = { name: string; value: string | number; id?: string; extValue?: string };
+type OvertimeReview = { key: string; rule: OvertimeRule; quote: OvertimeQuote; wire?: WireValue };
 type Submission = { processCode: string; deptId: number; formComponentValues: WireValue[];
   targetSelectActioners?: Array<{ actionerKey: string; actionerStaffIds: string[] }> };
 type DraftEntry = { owner: string; expires: number; view: ApplicationDraft;
-  intent?: { request: Submission; stamp: string } };
+  intent?: { request: Submission; stamp: string }; overtime?: OvertimeReview;
+  uploads: Map<string, ApplicationUpload & { field: string }> };
 
 const lifetime = 30 * 60_000;
 const validCode = /^PROC-[A-Za-z0-9_-]+$/;
@@ -41,6 +52,49 @@ class ApplicationClient extends DingTalkReader {
   instance(profile: string, id: string) {
     return this.json(['oa', 'approval', 'detail', '--instance-id', id, '--profile', profile]);
   }
+  attendanceForms(profile: string, type: 'overtime' | 'leave' | 'travel' | 'repair-check') {
+    return this.json(['attendance', '+get-approve-template', '--type', type, '--profile', profile]);
+  }
+  leaveProcess(profile: string, code: string) {
+    return this.json(['oa', 'approval', 'template', 'detail', '--process-code', code, '--profile', profile]);
+  }
+  department(profile: string, id: string) {
+    return this.json(['contact', 'dept', 'get-info', '--dept', id, '--profile', profile]);
+  }
+  labelMembers(profile: string, id: string) {
+    return this.json(['contact', 'label', 'list-members', '--id', id, '--profile', profile]);
+  }
+  leaveTypes(profile: string) {
+    return this.json(['attendance', 'approve', 'leave-types', '--profile', profile]);
+  }
+  calculateLeave(profile: string, code: string, start: string, end: string) {
+    return this.json(['attendance', 'approve', 'leave-duration', '--leave-code', code, '--start', start, '--end', end, '--profile', profile]);
+  }
+  checkLeave(profile: string, processCode: string, code: string, start: string, end: string, days: number, hours: number) {
+    return this.json(['attendance', 'approve', 'leave-check', '--leave-code', code, '--process-code', processCode,
+      '--start', start, '--end', end, '--duration-day', String(days), '--duration-hour', String(hours), '--profile', profile]);
+  }
+  overtimeRule(profile: string, userId: string, date: string) {
+    return this.json(['attendance', '+get-complex-overtime-setting', '--users', userId, '--work-date', date, '--profile', profile]);
+  }
+  calculateAttendanceDuration(profile: string, args: string[]) {
+    return this.json(['attendance', '+calculate-approve-duration', ...args, '--profile', profile]);
+  }
+  supplyPlans(profile: string, time: string) {
+    return this.json(['attendance', 'approve', 'supply-plans', '--time', time, '--profile', profile]);
+  }
+  checkSupply(profile: string, time: number) {
+    return this.json(['attendance', 'approve', 'supply-check', '--timestamp', String(time), '--profile', profile], false,
+      (result) => object(result.data ?? result.result ?? result)?.qualify === false);
+  }
+  checkTravelers(profile: string, start: string, end: string, travelers: string[], hourly: boolean) {
+    return this.json(['attendance', '+check-companion-schedules', '--approve-type', '2', '--starts', start, '--ends', end,
+      '--principal-users', travelers.join(','), '--duration-unit', hourly ? 'HOUR' : 'DAY', '--profile', profile]);
+  }
+  upload(profile: string, type: UploadType, path: string, name: string) {
+    return this.json(['oa', 'approval', type, 'upload', '--file', path, '--profile', profile,
+      ...(type === 'attachment' ? ['--file-name', name] : [])], true);
+  }
   forecast(profile: string, { processCode, deptId, formComponentValues }: Submission) {
     return this.json(['oa', 'approval', 'forecast-process', '--profile', profile, '--request',
       JSON.stringify({ processCode, deptId, formComponentValues: [formComponentValues] })]);
@@ -51,7 +105,8 @@ class ApplicationClient extends DingTalkReader {
   }
 }
 
-type Client = Pick<ApplicationClient, 'account' | 'forms' | 'schema' | 'self' | 'searchPerson' | 'person' | 'forecast' | 'create' | 'instance'>;
+type Client = Pick<ApplicationClient, 'account' | 'forms' | 'schema' | 'self' | 'searchPerson' | 'person' | 'forecast' | 'create' | 'instance' | 'attendanceForms' | 'overtimeRule' | 'calculateAttendanceDuration'
+  | 'leaveTypes' | 'calculateLeave' | 'checkLeave' | 'leaveProcess' | 'department' | 'labelMembers' | 'supplyPlans' | 'checkSupply' | 'checkTravelers'>;
 
 function catalogTemplate(value: unknown): ApplicationTemplate {
   const row = object(value);
@@ -103,16 +158,25 @@ function routeFrom(response: unknown) {
       String(person?.name ?? person?.userName ?? person?.emplId ?? person?.userId ?? '')]);
     if (required(row?.targetSelect) || type === 'target_select') {
       const key = String(actor?.actorKey ?? '');
+      const mandatory = actor?.required !== false && actor?.required !== 'false';
+      // Some forecasts mark an existing default CC as optional but supply no rule key to override it.
+      if (!key && !mandatory && actor?.actorType === 'notifier' && name && people.length && people.every(([id, label]) => id && label)) {
+        lines.push(name + ' · ' + people.map(([, label]) => label).join('、'));
+        stamps.push([row?.activityId, name, type, people]);
+        continue;
+      }
       if (!key || nodes.some((node) => node.key === key)) throw new Error('钉钉返回的自选节点无法核验。');
-      const node: ApplicationRouteNode = { key, name: name || '自选节点',
-        required: actor?.required !== false && actor?.required !== 'false' };
+      const node: ApplicationRouteNode = { key, name: name || '自选节点', required: mandatory };
       if (actor?.actorType === 'approver') node.role = '审批人';
-      if (actor?.actorType === 'notifier') node.role = '抄送人';
+      if (actor?.actorType === 'notifier') {
+        node.role = '抄送人';
+        if (!mandatory && people.length && people.every(([id, label]) => id && label)) node.defaults = people.map(([, label]) => label!);
+      }
       nodes.push(node);
       stamps.push([row?.activityId, type, node]);
       continue;
     }
-    if (/approv|notif/i.test(type) && (!people.length || people.some(([id]) => !id))) {
+    if (/approv|notif/i.test(type + ' ' + String(actor?.actorType ?? '')) && (!people.length || people.some(([id]) => !id))) {
       throw new Error('钉钉未能确认审批或抄送节点的处理人。');
     }
     if (name) lines.push(name + (people.length ? ' · ' + people.map(([, label]) => label).join('、') : ''));
@@ -122,7 +186,8 @@ function routeFrom(response: unknown) {
   return { lines, nodes, stamps };
 }
 
-export function makeApplications(client: Client, created: (item: NonNullable<ApplicationDraft['instance']>) => void) {
+export function makeApplications(client: Client, created: (item: NonNullable<ApplicationDraft['instance']>) => void,
+  upload?: (profile: string, type: UploadType, token: string, name: string) => Promise<ApplicationUpload>) {
   const drafts = new Map<string, DraftEntry>();
   let catalog: { owner: string; until: number; templates: Promise<ApplicationTemplate[]> } | undefined;
   const departmentChoices = new Map<string, string>();
@@ -165,7 +230,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     return templates;
   }
 
-  async function formFor(owner: Account, code: string): Promise<ApplicationForm> {
+  async function formFor(owner: Account, code: string, includeLeaveTypes = true): Promise<ApplicationForm> {
     if (!validCode.test(code)) throw new Error('请从钉钉返回的可用模板中选择。');
     const template = (await getCatalog(owner)).find((item) => item.code === code);
     if (!template) throw new Error('该模板不在当前账号的钉钉发起列表。公司报销请走「用友OA协同」。');
@@ -177,9 +242,12 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     if (!schema || (schema.processCode !== undefined && schema.processCode !== code)
       || separateReimbursement.test(String(schema.processName ?? ''))) throw new Error('无法核对钉钉模板。');
     const previous = departmentChoices.get(owner.profile);
+    const fields = formFields(schema.content);
+    const leave = fields.find(({input}) => input === 'leave')?.leave;
+    const types = leave && includeLeaveTypes ? (await availableLeave(owner, leave)).map(({ option }) => option) : undefined;
     return { template, applicant: employee.name, departments: employee.departments,
       department: employee.departments.some((item) => item.id === previous) ? previous! : employee.defaultDepartment,
-      fields: formFields(schema.content) };
+      fields, ...(types ? { leaveTypes: types } : {}) };
   }
 
   function cleanExpired() {
@@ -188,10 +256,10 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     }
   }
 
-  function draftFor(ref: string, owner?: Account): DraftEntry {
+  function draftFor(ref: string, owner: Account): DraftEntry {
     cleanExpired();
     const entry = drafts.get(ref);
-    if (!entry || (owner && entry.owner !== owner.profile)) throw new Error('申请已取消、过期，或钉钉账号已切换。');
+    if (!entry || entry.owner !== owner.profile) throw new Error('申请已取消、过期，或钉钉账号已切换。');
     return entry;
   }
 
@@ -206,7 +274,8 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     return resolveOrganizationPerson(client, owner, name);
   }
 
-  async function wireValues(owner: Account, form: ApplicationForm, fields: ApplicationField[], values: ApplicationValues): Promise<WireValue[]> {
+  async function wireValues(owner: Account, form: ApplicationForm, fields: ApplicationField[], values: ApplicationValues,
+    uploads: DraftEntry['uploads']): Promise<WireValue[]> {
     const wire = async (field: ApplicationField, value: ApplicationValue): Promise<string> => {
       if (field.input === 'person') return JSON.stringify(await Promise.all((value as string[])
         .map((name) => resolvePerson(owner, form.applicant, name))));
@@ -215,31 +284,153 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
         return Array.isArray(value) ? JSON.stringify((value as string[]).map(resolve)) : resolve(value);
       }
       if (field.input === 'table') return JSON.stringify(await Promise.all((value as Array<Record<string, string | string[]>>)
-        .map((row) => wireValues(owner, form, field.children!, row))));
+        .map((row) => wireValues(owner, form, field.children!, row, uploads))));
+      if (field.input === 'image' || field.input === 'attachment') {
+        return JSON.stringify((value as string[]).map((id) => {
+          const receipt = uploads.get(id);
+          if (!receipt || receipt.field !== field.name || receipt.type !== field.input) throw new Error('请从此草稿重新上传「' + field.name + '」。');
+          return receipt.value;
+        }));
+      }
       if (field.input === 'related') {
         const detail = object((await client.instance(owner.profile, value as string)).result);
         if (detail?.processInstanceId !== value) throw new Error('无法核验关联审批单「' + value + '」。');
       }
       return typeof value === 'string' ? value : JSON.stringify(value);
     };
-    return Promise.all(fields.filter(({ name }) => Object.hasOwn(values, name))
-      .map(async (field) => ({ name: field.name, value: await wire(field, values[field.name]!) })));
+    return Promise.all(fields.filter(({ name, input, trip }) => !trip && !['overtime', 'leave', 'goout', 'repair'].includes(input)
+      && Object.hasOwn(values, name)).map(async (field) => ({
+      ...(field.tripControl ? { id: field.tripControl.id } : {}), name: field.name, value: await wire(field, values[field.name]!),
+    })));
   }
 
   function fillIdentity(value: string, applicant: string) {
     return value === '我' || value === '本人' ? applicant : value;
   }
 
-  async function verify(owner: Account, view: ApplicationDraft, selectedPeople: unknown) {
-    const current = await formFor(owner, view.template.code);
+  async function availableLeave(owner: Account, suite: LeaveSuite) {
+    const choices = leaveChoices(await client.leaveTypes(owner.profile), suite);
+    if (!choices.length) throw new Error('当前账号没有可用于此模板的假种。');
+    return choices;
+  }
+
+  async function reviewLeave(owner: Account, processCode: string, suite: LeaveSuite, value: unknown) {
+    const range = leaveRange(value, await availableLeave(owner, suite));
+    const { id, name, unit } = range.choice.option;
+    const result = await client.calculateLeave(owner.profile, id, range.start, range.end);
+    const duration = leaveDuration(result, owner.corpId, range.choice);
+    const checked = await client.checkLeave(owner.profile, processCode, id, range.startCheck, range.endCheck, duration.days, duration.hours);
+    if (checked.success !== true) {
+      throw new Error(typeof checked.errorMsg === 'string' ? checked.errorMsg : '钉钉未通过请假校验。');
+    }
+    const wire: WireValue = { id: suite.id, name: JSON.stringify(suite.labels),
+      value: JSON.stringify([range.start, range.end, duration.amount, unit, name, suite.typeLabel]),
+      extValue: JSON.stringify({ ...result, key: id, leaveParams: [owner.corpId, id, range.start, range.end, null] }) };
+    const leavePreview: LeavePreview = { name, from: range.start, to: range.end, amount: duration.amount, unit: duration.unit };
+    return { wire, leavePreview, durations: [duration.days, duration.hours], leaveCode: id };
+  }
+
+  async function verify(owner: Account, view: ApplicationDraft, selectedPeople: unknown, uploads: DraftEntry['uploads'], overtime?: OvertimeReview) {
+    const current = await formFor(owner, view.template.code, false);
     if (current.applicant !== view.applicant || current.template.title !== view.template.title
       || JSON.stringify(current.fields) !== JSON.stringify(view.fields)) throw new Error('钉钉模板或账号资料已更新，请重新填写。');
     if (blockingFields(current.fields).length) throw new Error('这份申请含需要在钉钉处理的必填字段。');
     const dept = matchingDepartment(current.departments, view.department);
     const values = checkValues(current.fields, view.values, true);
-    const formComponentValues = await wireValues(owner, current, current.fields, values);
+    const formComponentValues = await wireValues(owner, current, current.fields, values, uploads);
+    const tripFields = current.fields.filter((field) => field.trip);
+    if (tripFields.length > 1) throw new Error('当前钉钉模板有多个商旅行程控件，无法核对。');
+    const trip = tripFields[0] && await tripPreview(tripFields[0], values,
+      (args) => client.calculateAttendanceDuration(owner.profile, args));
+    const tripReview = trip?.review;
+    if (trip) formComponentValues.push(...trip.wire);
+    const suite = current.fields.find((field) => field.input === 'overtime');
+    if (suite) {
+      const range = overtimeWindow(values[suite.name]);
+      const rule = await currentOvertimeRule(owner, range.dates[0]);
+      if (current.fields.filter((field) => field.input === 'overtime').length !== 1 ||
+        !overtime?.wire || overtime.key !== windowKey(suite, range) || overtime.rule.stamp !== rule.stamp) {
+        throw new Error('加班时间或考勤规则已更新，请重新计算和确认。');
+      }
+      formComponentValues.unshift(overtime.wire);
+    }
+    const leaveFields = current.fields.filter((field) => field.input === 'leave');
+    if (leaveFields.length > 1) throw new Error('该模板包含多个请假套件，请在钉钉填写。');
+    const leaveField = leaveFields[0];
+    const leave = leaveField && await reviewLeave(owner, current.template.code, leaveField.leave!, values[leaveField.name]);
+    if (leave) formComponentValues.unshift(leave.wire);
+    const leavePreview = leave?.leavePreview;
+    const attendanceFields = current.fields.filter((field) => field.goout || field.repair);
+    if (attendanceFields.length > 1) throw new Error('该模板包含多个外出或补卡套件。');
+    const attendance = attendanceFields[0];
+    let attendanceReview: AttendanceReview | undefined;
+    let goout: ReturnType<typeof gooutReview> | undefined;
+    if (attendance?.goout) {
+      const range = gooutRequest(values[attendance.name] as string[], attendance.goout);
+      const travelers = await Promise.all(range.travelers.map(async (name) => ({ id: await resolvePerson(owner, current.applicant, name), name })));
+      if (travelers.length) {
+        const checked = await client.checkTravelers(owner.profile, range.startArg, range.endArg, travelers.map(({id}) => id), range.unit === 'hour');
+        const result = object(object(checked.data ?? checked.result ?? checked)?.value ?? checked.data ?? checked.result ?? checked);
+        if (result?.valid !== true) throw new Error([result?.title, result?.alertInfo].filter(value => typeof value === 'string').join('。') || '钉钉未确认同行人的排班。');
+      }
+      goout = gooutReview(attendance.goout, range, await client.calculateAttendanceDuration(owner.profile, range.args), travelers);
+      attendanceReview = goout.review;
+      formComponentValues.unshift(...goout.wire);
+    } else if (attendance?.repair) {
+      const [time, selected] = values[attendance.name] as [string, string];
+      const plans = repairPlans(await client.supplyPlans(owner.profile, time));
+      if (!plans.length) return { attendanceReview, leavePreview, message: '钉钉未找到该时间可补卡的班次。' };
+      const plan = plans.find(({view}) => view.key === selected);
+      attendanceReview = { type: 'repair', plans: plans.map(({view}) => view), selected: plan?.view };
+      if (!plan) return { attendanceReview, leavePreview, message: '请选择并核对钉钉返回的班次，再预览审批路径。' };
+      const checked = await client.checkSupply(owner.profile, plan.time);
+      const result = object(checked.data ?? checked.result ?? checked);
+      if (result?.qualify !== true) {
+        return { attendanceReview, leavePreview,
+          message: [result?.title, result?.desc].filter(value => typeof value === 'string').join('。') || '钉钉未确认补卡资格。' };
+      }
+      formComponentValues.unshift(repairWire(attendance.repair, plan));
+    }
     const request: Submission = { processCode: current.template.code, deptId: Number(dept.id), formComponentValues };
-    const route = routeFrom(await client.forecast(owner.profile, request));
+    let route;
+    let forecast: Record<string, unknown> | undefined;
+    try {
+      forecast = await client.forecast(owner.profile, request);
+      if (trip) {
+        const result = object(forecast.result);
+        if (result?.userId !== owner.userId || result?.processCode !== current.template.code) {
+          throw new Error('钉钉返回的审批路径与当前申请不匹配。');
+        }
+        if (!Array.isArray(result.workflowActivityRuleVOs) || !result.workflowActivityRuleVOs.some((raw) => {
+          const row = object(raw);
+          return object(row?.workflowActor)?.actorType === 'approver' || row?.activityType === 'target_approval';
+        })) throw new Error('钉钉未返回可核对的审批人。');
+      }
+      route = routeFrom(forecast);
+    } catch (error) {
+      if (!leave || !leaveField) {
+        if (tripReview) return { tripReview, message: '行程时长已由钉钉核算，审批路径尚未核对。' };
+        if (attendanceReview) return { attendanceReview, leavePreview, message: error instanceof Error ? error.message : '钉钉未返回实时审批路径。' };
+        throw error;
+      }
+      const result = object(forecast?.result);
+      if (result?.forecastSuccess === false && result.processCode === request.processCode &&
+        result.userId === owner.userId && result.processId != null) {
+        try {
+          const detail = await client.leaveProcess(owner.profile, request.processCode);
+          const current = records(detail.data).find((item) => item.processCode === request.processCode && item.processId === result.processId &&
+            typeof item.processConfig === 'string');
+          const lines = await leaveTemplateApprovers(client, owner, current?.processConfig, dept.id, leaveField.leave!.id, leave.durations);
+          const review = { lines, nodes: [], people: {}, source: 'template' as const };
+          return { leavePreview, review, message: '审批人按钉钉当前模板与通讯录核对。钉钉尚未返回实时审批路径，此申请可核对。' };
+        } catch (fallbackError) {
+          const cause = fallbackError instanceof Error ? fallbackError.message : '未取得可核对的模板规则。';
+          return { leavePreview, message: '请假时长已由钉钉核算，审批人待核对。' + cause };
+        }
+      }
+      const cause = error instanceof Error ? error.message : '未取得流程预测。';
+      return { leavePreview, message: '请假时长已由钉钉核算，审批人待核对。' + cause };
+    }
     const saved = object(selectedPeople) ?? {};
     const suggestions = view.requestedPeople ?? {};
     const people: Record<string, string[]> = Object.fromEntries(route.nodes.map((node) => {
@@ -254,17 +445,24 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     }));
     const missing = route.nodes.some((node) => node.required && !people[node.key]?.length);
     const review = { lines: route.lines, nodes: route.nodes, people };
-    if (missing) return { review };
+    if (missing) return { review, leavePreview, attendanceReview };
     if (route.nodes.length) {
       try {
         request.targetSelectActioners = (await Promise.all(route.nodes.map(async ({ key }) => ({
           actionerKey: key, actionerStaffIds: await Promise.all(people[key]!.map((name) => resolvePerson(owner, current.applicant, name))),
         })))).filter(({ actionerStaffIds }) => actionerStaffIds.length);
       } catch (error) {
-        return { review, message: error instanceof Error ? error.message : '无法核验自选处理人。' };
+        return { review, leavePreview, attendanceReview, message: error instanceof Error ? error.message : '无法核验自选处理人。' };
       }
     }
-    return { review, intent: { request, stamp: JSON.stringify([request, dept.name, route.stamps, review.people]) } };
+    // The forecast accepts the itinerary fields, while native submission also needs merchant city records.
+    if (tripReview) return { review, tripReview };
+    const stableRequest = { ...request, formComponentValues: formComponentValues.map((field) =>
+      field === leave?.wire || field.id === attendance?.goout?.duration.id && goout
+        ? { id: field.id, name: field.name, value: field.value } : field) };
+    const stamp = JSON.stringify([stableRequest, dept.name, route.stamps, review.people, overtime?.rule.stamp,
+      leave && [leave.leaveCode, leave.durations], goout?.stamp]);
+    return { review, leavePreview, attendanceReview, intent: { request, stamp } };
   }
 
   function change(view: ApplicationDraft, form: ApplicationForm, raw: unknown, department: string) {
@@ -279,10 +477,73 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     return { ...view, department: dept.id, values, message: undefined, phase: 'editing' as const, revision: view.revision + 1 };
   }
 
+  function windowKey(field: ApplicationField, range: ReturnType<typeof overtimeWindow>) {
+    return JSON.stringify([field.overtime, range.start, range.end]);
+  }
+
+  async function currentOvertimeRule(owner: Account, date: string) {
+    return readOvertimeRule(await client.overtimeRule(owner.profile, owner.userId, date), owner.userId);
+  }
+
+  async function previewOvertime(owner: Account, view: ApplicationDraft, field: ApplicationField,
+    previous: OvertimeReview | undefined, selection: unknown): Promise<OvertimeReview | undefined> {
+    checkValues(view.fields, view.values, true);
+    const suite = field.overtime!;
+    const range = overtimeWindow(view.values[field.name]);
+    const rule = await currentOvertimeRule(owner, range.dates[0]);
+    view.overtimeUnit = rule.unit;
+    view.review = undefined;
+    view.overtimePreview = undefined;
+    if (rule.unit !== range.unit) {
+      view.values[field.name] = range.dates;
+      view.message = '已按你的钉钉考勤组切换加班单位，请核对起止时间后重新计算。';
+      return;
+    }
+    const key = windowKey(field, range);
+    if (previous?.key !== key || previous.rule.stamp !== rule.stamp || selection === undefined) {
+      const quote = readOvertimeQuote(await client.calculateAttendanceDuration(owner.profile, overtimeArgs(range)), range.unit);
+      view.overtimePreview = quote.preview;
+      return { key, rule, quote };
+    }
+    if (previous.wire) {
+      view.overtimePreview = previous.quote.preview;
+      return previous;
+    }
+    const confirmation = overtimeConfirmation(selection, previous.quote);
+    const quote = readOvertimeQuote(await client.calculateAttendanceDuration(owner.profile, overtimeArgs(range, confirmation)), range.unit);
+    const previousDays = previous.quote.preview.days;
+    const matchesDays = quote.preview.days.length === previousDays.length && quote.preview.days.every(({date, amount}, index) =>
+      date === previousDays[index]?.date && Math.abs(amount - confirmation.amounts[index]!) <= 0.000001);
+    if (Math.abs(quote.preview.amount - confirmation.total) > 0.000001 || !matchesDays ||
+      (quote.preview.manualCompensation && !confirmation.compensation) ||
+      JSON.stringify(previous.quote.preview.messages) !== JSON.stringify(quote.preview.messages)) {
+      view.overtimePreview = quote.preview;
+      view.message = '钉钉更新了计算结果，请重新核对加班时长。';
+      return { key, rule, quote };
+    }
+    quote.preview.confirmed = true;
+    quote.preview.compensation = quote.preview.manualCompensation ? confirmation.compensation : undefined;
+    view.overtimePreview = quote.preview;
+    const wire = packOvertime(field.name, suite, range, quote, { id: owner.userId, name: view.applicant });
+    return { key, rule, quote, wire };
+  }
+
   return {
     async list(query: string) {
       const normalized = normalizeTemplate(query);
-      const all = await getCatalog(await account());
+      const owner = await account();
+      const overtime = /^(?:法定节假日)?加班(?:申请)?$/.test(normalized);
+      const attendanceType = overtime ? 'overtime' : /^(请假|请假申请)$/.test(normalized) ? 'leave'
+        : /^(外出|公出)(申请)?$/.test(normalized) ? 'travel' : /^(补卡|补打卡)(申请)?$/.test(normalized) ? 'repair-check' : undefined;
+      if (attendanceType) {
+        const result = records(await client.attendanceForms(owner.profile, attendanceType));
+        return { templates: result.flatMap((item) => {
+          if (typeof item.formName !== 'string' || (normalized.startsWith('法定') && !item.formName.includes('法定节假日加班')) ||
+            typeof item.processCode !== 'string' || !validCode.test(item.processCode)) return [];
+          return [{ code: item.processCode, title: item.formName, category: '考勤' }];
+        }) };
+      }
+      const all = await getCatalog(owner);
       if (separateReimbursement.test(normalized)) return { templates: [], message: '公司报销走「用友OA协同」，用友报销表单尚未接入。' };
       const exact = all.filter((item) => normalizeTemplate(item.title) === normalized);
       return { templates: exact.length ? exact : all.filter((item) => normalizeTemplate(item.title + item.category).includes(normalized)) };
@@ -304,25 +565,47 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       const ref = applicationPrefix + randomUUID();
       const view: ApplicationDraft = { ...form, ref, department: dept?.id ?? '', revision: 0, phase: 'editing', values,
         ...(requestedPeople ? { requestedPeople } : {}) };
-      drafts.set(ref, { owner: owner.profile, view, expires: Date.now() + lifetime });
+      drafts.set(ref, { owner: owner.profile, view, expires: Date.now() + lifetime, uploads: new Map() });
       return { ref, title: form.template.title, missing: form.fields.filter((field) => field.required && !Object.hasOwn(values, field.name))
         .map(({ name }) => name), blocked: blockingFields(form.fields).map(({ name }) => name), departmentNeeded: !view.department };
     },
     async view(ref: string) { return draftFor(ref, await account()).view; },
-    async preview(ref: string, revision: unknown, raw: unknown, department: string, people: unknown) {
+    async upload(ref: string, revision: unknown, fieldName: string, token: string, name: string) {
+      if (!upload) throw new Error('工作台暂未提供审批文件上传。');
+      const owner = await account();
+      const entry = draftFor(ref, owner);
+      draftChange(entry, revision, ['editing']);
+      const field = entry.view.fields.find(({ name }) => name === fieldName);
+      if (field?.input !== 'attachment' && field?.input !== 'image') throw new Error('请选择当前审批模板的文件控件。');
+      if (entry.uploads.size >= 100) throw new Error('当前草稿已达到文件上传上限。');
+      const receipt = await upload(owner.profile, field.input, token, name);
+      if (draftFor(ref, await account()) !== entry) throw new Error('申请已切换，请重新打开。');
+      draftChange(entry, revision, ['editing']);
+      const id = 'upload:' + randomUUID();
+      entry.uploads.set(id, { ...receipt, field: fieldName });
+      entry.view.uploadNames = { ...entry.view.uploadNames, [id]: receipt.name };
+      return { id, name: receipt.name };
+    },
+    async preview(ref: string, revision: unknown, raw: unknown, department: string, people: unknown, selection?: unknown) {
       const owner = await account();
       const entry = draftFor(ref, owner);
       draftChange(entry, revision, ['editing', 'ready']);
       const changed = change(entry.view, entry.view, raw, department);
-      const checked = await verify(owner, changed, people);
+      const fields = changed.fields.filter((field) => field.input === 'overtime');
+      if (fields.length > 1) throw new Error('该模板包含多个加班套件，请在钉钉填写。');
+      if (blockingFields(changed.fields).length) throw new Error('这份申请含需要在钉钉处理的必填字段。');
+      const overtime = fields[0] && await previewOvertime(owner, changed, fields[0], entry.overtime, selection);
+      const checked = !fields.length || overtime?.wire ? await verify(owner, changed, people, entry.uploads, overtime) : undefined;
       if (drafts.get(ref) !== entry) throw new Error('这份申请已取消。');
       draftChange(entry, revision, ['editing', 'ready']);
-      entry.view = { ...changed, review: checked.review, phase: checked.intent ? 'ready' : 'editing', message: checked.message };
-      entry.intent = checked.intent;
+      entry.view = { ...changed, review: checked?.review, leavePreview: checked?.leavePreview, attendanceReview: checked?.attendanceReview,
+        tripReview: checked?.tripReview, phase: checked?.intent ? 'ready' : 'editing', message: checked?.message ?? changed.message };
+      entry.intent = checked?.intent;
+      entry.overtime = overtime;
       return entry.view;
     },
     async cancel(ref: string, revision: unknown) {
-      const entry = draftFor(ref);
+      const entry = draftFor(ref, await account());
       draftChange(entry, revision, ['editing', 'ready']);
       drafts.delete(ref);
       return { cancelled: true };
@@ -336,10 +619,10 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       entry.view = { ...entry.view, phase: 'submitting' };
       let attempted = false;
       try {
-        const checked = await verify(owner, entry.view, entry.view.review?.people);
+        const checked = await verify(owner, entry.view, entry.view.review?.people, entry.uploads, entry.overtime);
         if (!checked.intent || checked.intent.stamp !== intent.stamp) throw new Error('表单或审批路径已变化，请返回重新核对。');
         attempted = true;
-        const result = await client.create(owner.profile, intent.request);
+        const result = await client.create(owner.profile, checked.intent.request);
         const id = typeof result.result === 'string' ? result.result : String(object(result.result)?.processInstanceId ?? '');
         if ((result.success !== true && result.ok !== true) || !validIdentity.test(id)) {
           throw new Error('钉钉提交回执无法核验，请先查看「我发起的」，避免重复提交。');
@@ -361,6 +644,8 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
   };
 }
 
-export function activateApplications(dataDir: string, created: Parameters<typeof makeApplications>[1]) {
-  return makeApplications(new ApplicationClient(join(dataDir, 'dws')), created);
+export function activateApplications(scope: PluginScope, created: Parameters<typeof makeApplications>[1]) {
+  const client = new ApplicationClient(join(scope.dataDir, 'dws'));
+  return makeApplications(client, created, (profile, type, token, name) => stageApplicationUpload(scope, type, token, name,
+    (path, filename) => client.upload(profile, type, path, filename)));
 }

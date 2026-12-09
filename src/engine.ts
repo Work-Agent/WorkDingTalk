@@ -238,8 +238,9 @@ export const workstudio = definePlugin({
     resourceGroup('dingtalk-oa-submitted', submittedRef, '钉钉审批 · 我发起的'),
   ],
   commands: {
-    ...batchCommands(() => batch),
+    ...batchCommands(() => batch, false),
     'dingtalk-oa.snapshot': {
+      expose: { agent: false },
       summary: '读取当前插件页面的数据',
       args: {},
       async run({ ref }) { return snapshot(ref); },
@@ -247,7 +248,7 @@ export const workstudio = definePlugin({
     'dingtalk-oa.createDraft': {
       summary: '创建一份未提交的采购申请草稿',
       args: {},
-      expose: { agent: true },
+      expose: { agent: false },
       async run() {
         const id = 'DRAFT-' + String(nextDraft++).padStart(4, '0');
         const ref = 'dingtalk-oa://drafts/' + id;
@@ -266,7 +267,7 @@ export const workstudio = definePlugin({
         quoteRef: { type: 'string' },
         revision: { type: 'number' },
       },
-      expose: { agent: true },
+      expose: { agent: false },
       async run(input) {
         const draft = draftWithUpdate(input);
         drafts.set(draft.ref, draft);
@@ -275,6 +276,7 @@ export const workstudio = definePlugin({
       },
     },
     'dingtalk-oa.submit': {
+      expose: { agent: false },
       summary: '中间页面确认后提交演示采购申请',
       args: { revision: { type: 'number', required: true } },
       async run(input) {
@@ -296,16 +298,19 @@ export const workstudio = definePlugin({
       },
     },
     'dingtalk-oa.approve': {
+      expose: { agent: false },
       summary: '通过当前演示审批',
       args: {},
       async run(input) { return decide(input, 'approve'); },
     },
     'dingtalk-oa.reject': {
+      expose: { agent: false },
       summary: '拒绝当前演示审批',
       args: { reason: { type: 'string', required: true } },
       async run(input) { return decide(input, 'reject'); },
     },
     'dingtalk-oa.transfer': {
+      expose: { agent: false },
       summary: '转交当前演示审批',
       args: { recipient: { type: 'string', required: true } },
       async run(input) { return decide(input, 'transfer'); },

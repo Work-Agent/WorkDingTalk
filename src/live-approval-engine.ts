@@ -8,7 +8,8 @@ import { applicationCommands } from './application-commands.js';
 import { activateApplications } from './application.js';
 import { singleReviewCommands } from './single-review-commands.js';
 import { activateLiveBatch, activateSingleReview } from './live-batch.js';
-import { approvalFolderBadge, refreshFolderTotals, registerOpenedApproval, workstudio as base } from './live-engine.js';
+import { approvalFolderBadge, guardApprovalCommands, onApprovalAccountReset, refreshFolderTotals, registerOpenedApproval,
+  withApprovalAccount, workstudio as base } from './live-engine.js';
 import { join } from 'node:path';
 import { DingTalkReader } from './dws.js';
 import { makeApprovalOverview } from './approval-overview.js';
@@ -44,8 +45,10 @@ const approvalsGroup: PluginResourceGroup = {
   definition: { ...base.resourceGroups![0]!.definition, label: '钉钉审批',
     fields: [{ key: 'title', type: 'text' }, { key: 'badge', type: 'count' }] },
   source: { type: 'custom', provider: () => [
-    { key: overviewRef, type: 'item', title: '审批总览', meta: { ref: overviewRef }, actions: ['open'] },
-    { key: pendingRef, type: 'item', title: '待我审批', badge: approvalFolderBadge(pendingRef), meta: { ref: pendingRef }, actions: ['open'] },
+    { key: overviewRef, type: 'item', title: '流程总览', meta: { ref: overviewRef }, actions: ['open'] },
+    ...(Number(approvalFolderBadge(pendingRef)) > 0 ? [
+      { key: pendingRef, type: 'item' as const, title: '待我处理', badge: approvalFolderBadge(pendingRef), meta: { ref: pendingRef }, actions: ['open'] },
+    ] : []),
     { key: submittedRef, type: 'item', title: '我发起的', badge: approvalFolderBadge(submittedRef), meta: { ref: submittedRef }, actions: ['open'] },
   ] },
 };
@@ -78,10 +81,17 @@ export const workstudio = definePlugin({
       },
       async read(ref, options) {
         if (ref === overviewRef || overviewRecordsView(ref)) return [];
-        if (ref.startsWith(batchPrefix)) return [activeBatch().view(ref)];
+        if (ref.startsWith(batchPrefix)) return withApprovalAccount(async () => [activeBatch().view(ref)]);
         if (ref.startsWith(applicationPrefix)) {
-          const { template, phase, values } = await activeApplications().view(ref);
-          return [{ type: 'application', locator: ref, title: template.title, phase, values }];
+          return withApprovalAccount(async () => {
+            const { template, phase, values, fields, uploadNames } = await activeApplications().view(ref);
+            const displayValues = { ...values };
+            for (const field of fields.filter(({ input }) => input === 'attachment' || input === 'image')) {
+              const selected = values[field.name];
+              if (Array.isArray(selected)) displayValues[field.name] = (selected as string[]).flatMap((id) => uploadNames?.[id] ?? []);
+            }
+            return [{ type: 'application', locator: ref, title: template.title, phase, values: displayValues }];
+          });
         }
         return resources.read(ref, options);
       },
@@ -97,7 +107,7 @@ export const workstudio = definePlugin({
         scope.events.emit('pendingChanged');
         scope.events.emit('overviewChanged');
       }
-      applications = activateApplications(scope.dataDir, (item) => {
+      applications = activateApplications(scope, (item) => {
         overview?.invalidate();
         registerOpenedApproval(item.ref, item.title);
         refreshFolderTotals(true);
@@ -105,7 +115,7 @@ export const workstudio = definePlugin({
       });
       singleReview = activateSingleReview(scope.dataDir, refreshPending);
       const backend = activateLiveBatch(scope.dataDir);
-      batch = makeApprovalBatch({
+      const newBatch = () => makeApprovalBatch({
         async collect(templates) {
           const groups = await backend.collect(templates);
           for (const { targets } of groups) {
@@ -118,6 +128,11 @@ export const workstudio = definePlugin({
         scope.events.emit('batchChanged', { ref });
         if (batch?.view(ref).phase === 'finished') refreshPending();
       });
+      batch = newBatch();
+      onApprovalAccountReset(() => {
+        overview?.invalidate();
+        batch = newBatch();
+      });
     },
     async deactivate(scope) {
       batch = undefined;
@@ -129,26 +144,37 @@ export const workstudio = definePlugin({
     },
   },
   commands: {
-    ...base.commands, ...batchCommands(activeBatch), ...applicationCommands(activeApplications), ...singleReviewCommands(activeSingleReview),
-    'dingtalk-oa.approvalOverview': {
-      summary: '读取本人审批总览和近期耗时',
-      args: { days: { type: 'number' }, refresh: { type: 'string' } },
-      async run({ days, refresh }) { return activeOverview().overview(Number(days) === 7 ? 7 : 30, refresh === 'true'); },
-    },
-    'dingtalk-oa.overviewRecords': {
-      summary: '查看总览对应的审批中、已办结或我已处理记录',
-      args: { page: { type: 'number' } },
-      async run({ ref, page }) {
-        const view = overviewRecordsView(ref);
-        const index = Number(page ?? 1);
-        if (!view || !Number.isInteger(index) || index < 1 || index > overviewPageLimit) throw new Error('审批分类或页码无效。');
-        return activeOverview().list(view.kind, index, view.period);
+    ...base.commands,
+    'dingtalk-oa.resolveApprovalLink': { ...base.commands['dingtalk-oa.resolveApprovalLink']!, expose: { agent: true } },
+    'dingtalk-oa.reviewPending': { ...base.commands['dingtalk-oa.reviewPending']!, expose: { agent: true } },
+    'dingtalk-oa.readAttachmentText': { ...base.commands['dingtalk-oa.readAttachmentText']!, expose: { agent: true } },
+    ...guardApprovalCommands({
+      ...batchCommands(activeBatch, true),
+      ...applicationCommands(activeApplications),
+      ...singleReviewCommands(activeSingleReview),
+      'dingtalk-oa.approvalOverview': {
+        expose: { agent: false },
+        summary: '读取本人发起流程和钉钉分配的待办',
+        args: { refresh: { type: 'string' } },
+        async run({ refresh }) { return activeOverview().overview(refresh === 'true'); },
       },
-    },
-    'dingtalk-oa.approvalProgress': {
-      summary: '读取当前审批单仍在处理的节点、审批人和任务开始时间',
-      args: {},
-      async run({ ref }) { return activeOverview().progress(ref); },
-    },
+      'dingtalk-oa.overviewRecords': {
+        expose: { agent: false },
+        summary: '查看总览对应的审批中、已办结或我已处理记录',
+        args: { page: { type: 'number' } },
+        async run({ ref, page }) {
+          const view = overviewRecordsView(ref);
+          const index = Number(page ?? 1);
+          if (!view || !Number.isInteger(index) || index < 1 || index > overviewPageLimit) throw new Error('审批分类或页码无效。');
+          return activeOverview().list(view.kind, index, view.period);
+        },
+      },
+      'dingtalk-oa.approvalProgress': {
+        expose: { agent: false },
+        summary: '读取当前审批单仍在处理的节点、审批人和任务开始时间',
+        args: {},
+        async run({ ref }) { return activeOverview().progress(ref); },
+      },
+    }),
   },
 });

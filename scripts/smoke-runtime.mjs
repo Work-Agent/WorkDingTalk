@@ -26,6 +26,10 @@ const objects = unzipSync(archive, { filter(file) {
 const pkg = JSON.parse(Buffer.from(objects['package.json']).toString('utf8'));
 assert.equal(pkg.workstudio.id, 'dingtalk-oa');
 assert.equal(pkg.version, version);
+assert.deepEqual(pkg.workstudio.skills, ['skills/dingtalk-oa']);
+const skill = Buffer.from(objects['skills/dingtalk-oa/SKILL.md'] ?? []).toString('utf8');
+assert.match(skill, /^---\r?\nname: dingtalk-oa\r?\n/);
+assert.match(skill, /^## 提问建议\s*\n\s*### 1\. 判断规则/m);
 const manifest = JSON.parse(Buffer.from(objects['dist/dws/runtimes.json']).toString('utf8'));
 assert.deepEqual(Object.keys(manifest.platforms).sort(), targets);
 assert(objects['dist/dws/runtimes.zst']?.length);
@@ -43,6 +47,15 @@ try {
     await writeFile(file, data);
   }
   const self = join(extracted, 'dist', 'runtime-smoke.mjs');
+  const { workstudio } = await import(pathToFileURL(join(extracted, 'dist', 'engine.js')).href);
+  const agentCommands = new Set([
+    'resolveApprovalLink', 'reviewPending', 'readAttachmentText', 'prepareBatchApproval', 'batchApprovalStatus',
+    'listApplicationForms', 'applicationForm', 'prepareApplication',
+  ].map((action) => 'dingtalk-oa.' + action));
+  for (const [name, command] of Object.entries(workstudio.commands)) {
+    assert.equal(command.expose?.agent, agentCommands.delete(name), name);
+  }
+  assert.deepEqual([...agentCommands], [], 'Every supported assistant command must be present');
   await build({ entryPoints: [join(root, 'src', 'dws-runtime.ts')], outfile: self,
     bundle: true, format: 'esm', platform: 'node', target: 'node24' });
   const entry = pathToFileURL(self).href;

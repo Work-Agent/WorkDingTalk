@@ -1,5 +1,10 @@
+import { parseOvertimeSuite } from './application-overtime.js';
+import { attendanceTime, normalizeAttendanceTimes } from './application-time.js';
+import { normalizeLeaveValues, parseLeaveSuite } from './application-leave.js';
+import { gooutValues, parseGooutSuite, parseRepairSuite, repairValues } from './application-attendance.js';
 import { object } from './dws.js';
-import type { ApplicationField, ApplicationValue, ApplicationValues } from './application-contract.js';
+import { isTripSuite, tripFields } from './application-trip.js';
+import { maxTripLegs, type ApplicationField, type ApplicationValue, type ApplicationValues } from './application-contract.js';
 
 export function required(value: unknown): boolean {
   return value === true || value === 'true' || value === 1 || value === '1';
@@ -25,7 +30,7 @@ const basicInputs: Partial<Record<string, ApplicationField['input']>> = {
   DepartmentField: 'department', InnerContactField: 'person', RelateField: 'related', AddressField: 'address',
 };
 
-export function formFields(raw: unknown): ApplicationField[] {
+export function formFields(raw: unknown, topLevel = true): ApplicationField[] {
   const content: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
   const items = Array.isArray(content) ? content : object(content)?.items;
   if (!Array.isArray(items)) throw new Error('钉钉表单结构无法识别。');
@@ -44,6 +49,27 @@ export function formFields(raw: unknown): ApplicationField[] {
       required: required(props.required) || (Array.isArray(props.validate) &&
         props.validate.some((rule) => required(object(rule)?.required) || object(rule)?.type === 'required')),
     };
+    if (type === 'DDHolidayField' && topLevel) {
+      const leave = parseLeaveSuite(props);
+      if (leave) return [{ ...field, name: '请假', input: 'leave', required: true, leave }];
+    }
+    if (topLevel && knownLabel && (type === 'DDPhotoField' || type === 'DDAttachment')) {
+      const cap = Number(props.maxUpload);
+      return [{ ...field, input: type === 'DDPhotoField' ? 'image' : 'attachment',
+        fileLimit: Number.isInteger(cap) && cap > 0 ? Math.min(cap, 50) : 20 }];
+    }
+    if (row && type === 'DDBizSuite' && topLevel) {
+      if (isTripSuite(row)) {
+        const trip = tripFields(row, items);
+        if (trip) return trip;
+      }
+      const overtime = parseOvertimeSuite(row);
+      if (overtime && knownLabel) return [{ ...field, input: 'overtime', required: true, overtime }];
+      const goout = parseGooutSuite(row);
+      if (goout) return [{ ...field, name: knownLabel || '外出', input: 'goout', required: true, goout }];
+      const repair = parseRepairSuite(row);
+      if (repair) return [{ ...field, name: knownLabel || repair.name, input: 'repair', required: true, repair }];
+    }
     if (type === 'DDBizSuite' || type === 'DDHolidayField') {
       return [{ ...field, required: true, reason: '此控件需要钉钉的专用业务校验' }];
     }
@@ -70,7 +96,7 @@ export function formFields(raw: unknown): ApplicationField[] {
     if (type === 'TableField') {
       const children = row?.children ?? props.children;
       if (Array.isArray(children) && children.length) {
-        field.children = formFields(children);
+        field.children = formFields(children, false);
         if (field.children.some((child) => child.input !== 'unavailable')) field.input = 'table';
       }
     }
@@ -104,9 +130,18 @@ function fieldValue(field: ApplicationField, raw: unknown, complete: boolean): A
   }
   const invalid = () => fail(field, '格式不正确');
   const input = field.input;
+  if (input === 'overtime') return normalizeAttendanceTimes(raw, complete, '加班');
+  if (input === 'leave') return normalizeLeaveValues(raw, complete);
+  if (input === 'goout') return gooutValues(raw, field.goout!, complete);
+  if (input === 'repair') return repairValues(raw, complete);
+  if (input === 'image' || input === 'attachment') {
+    const values = strings(raw);
+    if (!values || values.length > field.fileLimit! || values.some((id) => !/^upload:[a-f0-9-]{36}$/.test(id))) return invalid();
+    return [...new Set(values)];
+  }
   if (input === 'unavailable') fail(field, field.reason ?? '需在钉钉填写');
   if (input === 'table') {
-    if (!Array.isArray(raw) || raw.length > 100) return invalid();
+    if (!Array.isArray(raw) || raw.length > (field.trip ? maxTripLegs : 100)) return invalid();
     return raw.map((row) => {
       const validated = checkValues(field.children!, row, complete);
       if (Object.values(validated).some((cell) => typeof cell !== 'string' && !strings(cell))) {
@@ -141,6 +176,10 @@ function fieldValue(field: ApplicationField, raw: unknown, complete: boolean): A
   if (input === 'number' && !/^-?\d+(?:\.\d+)?$/.test(value)) return invalid();
   if (input === 'select' && !field.options?.includes(value)) return fail(field, '须从钉钉模板的选项中选择');
   if (input === 'date' || input === 'datetime') return date(value, input === 'datetime') ?? invalid();
+  if (input === 'half-day') {
+    const time = attendanceTime(value);
+    return time?.unit === 'halfDay' ? time.value : invalid();
+  }
   if (input === 'related' && !/^[A-Za-z0-9_-]{1,160}$/.test(value)) return invalid();
   return value;
 }

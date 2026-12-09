@@ -65,18 +65,21 @@ export const workstudio = definePlugin({
   },
   commands: {
     ...readonly.commands,
-    ...batchCommands(activeBatch),
+    ...batchCommands(activeBatch, false),
     'dingtalk-oa.testOptions': {
+      expose: { agent: false },
       summary: '查询已指定的测试流程和待办是否允许操作', args: {},
       async run({ ref }) {
         return { configured: __DINGTALK_TEST_SCOPE__ !== null, ...await active().options(ref) };
       },
     },
     'dingtalk-oa.testForm': {
+      expose: { agent: false },
       summary: '读取指定测试模板的表单和本人发起部门', args: {},
       async run() { return active().form(); },
     },
     'dingtalk-oa.prepareTestCreate': {
+      expose: { agent: false },
       summary: '只读预测测试申请，生成核对内容',
       args: { department: { type: 'string', required: true }, values: { type: 'string', required: true }, selections: { type: 'string' } },
       async run({ ref, department, values, selections }) {
@@ -84,6 +87,7 @@ export const workstudio = definePlugin({
       },
     },
     'dingtalk-oa.prepareTestReview': {
+      expose: { agent: false },
       summary: '核验测试单和待办，生成核对内容',
       args: { action: { type: 'string', required: true }, remark: { type: 'string' }, recipient: { type: 'string' } },
       async run({ ref, action, remark, recipient }) {
@@ -92,6 +96,7 @@ export const workstudio = definePlugin({
       },
     },
     'dingtalk-oa.confirmTestAction': {
+      expose: { agent: false },
       summary: '执行用户刚刚核对并确认的指定钉钉测试操作',
       args: { confirmationSecret: { type: 'string', required: true } },
       async run({ ref, confirmationSecret }) { return active().confirm(ref, String(confirmationSecret)); },

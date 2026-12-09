@@ -36,7 +36,8 @@ function showDialog(mount: HTMLElement, action: SingleReviewAction): void {
         preview = await call<SingleReviewPreview>('prepareSingleReview', { action, remark: note.value, recipient: recipient?.value });
         heading.textContent = '确认' + name;
         const details = [preview.recipient ? '转交给 · ' + preview.recipient : '',
-          preview.remark ? '意见 · ' + preview.remark : ''].filter(Boolean).map((text) => node('p', text));
+          preview.remark ? '意见 · ' + preview.remark : '',
+          action === 'transfer' ? '钉钉将在提交时核验当前节点能否转交。' : ''].filter(Boolean).map((text) => node('p', text));
         body.replaceChildren(...details);
         primary.textContent = '确认' + name;
         return;
@@ -72,7 +73,10 @@ function showDialog(mount: HTMLElement, action: SingleReviewAction): void {
 
 export async function showSingleReview(mount: HTMLElement): Promise<void> {
   const { available } = await call<{ available: boolean }>('singleReviewOptions');
-  if (!available) return;
+  if (!available) {
+    mount.append(node('p', '可查看原单。钉钉当前未确认此账号有可处理的待办。', 'muted'));
+    return;
+  }
   const actions = node('div', undefined, 'actions approval-actions');
   for (const action of Object.keys(singleReviewLabels) as SingleReviewAction[]) {
     const appearance = action === 'approve' ? 'primary' : action === 'reject' ? 'danger' : undefined;

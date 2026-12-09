@@ -8,12 +8,13 @@ const test = process.argv.includes('--test');
 const approval = process.argv.includes('--live');
 const readOnly = process.argv.includes('--readonly');
 const built = join(root, 'build', approval ? 'dingtalk-oa-live' : test ? 'dingtalk-oa-test' : readOnly ? 'dingtalk-oa-readonly' : 'dingtalk-oa');
-const { version } = JSON.parse(readFileSync(join(built, 'package.json'), 'utf8'));
+const { version, workstudio } = JSON.parse(readFileSync(join(built, 'package.json'), 'utf8'));
 const suffix = approval ? '.zip' : test ? (process.env.DINGTALK_OA_TEST_SCOPE ? '-test-mac-arm64.zip' : '-test-unconfigured-mac-arm64.zip')
   : readOnly ? '-readonly-mac-arm64.zip' : '-demo.zip';
 const archive = join(root, 'build', 'dingtalk-oa-' + version + suffix);
 rmSync(archive, { force: true });
-execFileSync('zip', ['-q', '-r', archive, 'package.json', 'commands.json', 'api.json', 'api.d.ts', 'dist'], {
+execFileSync('zip', ['-q', '-r', archive, 'package.json', 'commands.json', 'api.json', 'api.d.ts', 'dist',
+  ...(workstudio.skills ?? [])], {
   cwd: built,
 });
 const bytes = statSync(archive).size;

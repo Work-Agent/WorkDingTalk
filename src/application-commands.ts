@@ -25,18 +25,30 @@ export function applicationCommands(active: () => ReturnType<typeof makeApplicat
       },
     },
     'dingtalk-oa.applicationDraft': {
+      expose: { agent: false },
       summary: '读取要显示的临时申请', args: {},
       async run({ ref }) { return active().view(ref); },
+    },
+    'dingtalk-oa.uploadApplicationFile': {
+      expose: { agent: false },
+      summary: '上传用户在当前草稿选择的图片或文件',
+      args: { revision: { type: 'number', required: true }, field: { type: 'string', required: true },
+        inputToken: { type: 'string', required: true }, name: { type: 'string', required: true } },
+      async run({ ref, revision, field, inputToken, name }) {
+        return active().upload(ref, revision, String(field), String(inputToken), String(name));
+      },
     },
     'dingtalk-oa.previewApplication': {
       summary: '校验用户填写的字段并预测审批路径',
       args: { values: { type: 'string', required: true }, department: { type: 'string', required: true },
-        revision: { type: 'number', required: true }, people: { type: 'string' } },
-      async run({ ref, revision, values, department, people }) {
-        return active().preview(ref, revision, json(values), String(department), json(people));
+        revision: { type: 'number', required: true }, people: { type: 'string' }, overtime: { type: 'string' } },
+      expose: { agent: false },
+      async run({ ref, revision, values, department, people, overtime }) {
+        return active().preview(ref, revision, json(values), String(department), json(people), overtime === undefined ? undefined : json(overtime));
       },
     },
     'dingtalk-oa.cancelApplication': {
+      expose: { agent: false },
       summary: '丢弃临时申请', args: { revision: { type: 'number', required: true } },
       async run({ ref, revision }) { return active().cancel(ref, revision); },
     },

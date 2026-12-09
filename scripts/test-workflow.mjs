@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { after, test } from 'node:test';
 import { setImmediate } from 'node:timers/promises';
@@ -55,17 +55,17 @@ test('approval overview verifies current tasks and preserves missing node times'
       { taskId: 10, userId: 'finance', createTime: completed - 3_000_000, finishTime: completed },
     ] },
   };
+  const sources = [];
   const client = {
     async account() { return { authenticated: true, corp_id: 'org', user_id: 'me' }; },
     async list(source, _, page, __, options) {
       assert.equal(options.profile, 'org:me');
       assert.equal(page, 1);
+      sources.push(source);
+      assert.ok(source === 'list-pending' || source === 'list-submitted');
       const values = source === 'list-pending' ? [row('pending', { taskId: '42', activityId: 'manager-node' })]
-        : source === 'list-executed' ? [row('handled', { taskId: '9' })]
-        : source === 'list-cc' ? (assert.equal(options.unread, true), [row('cc')])
         : options.status === 'RUNNING' ? [row('running')]
-        : [row('closed', { status: 'COMPLETED', processEndTime: String(completed) })];
-      if (source === 'list-executed' || options.status === 'COMPLETED') assert.match(options.finishedFrom, /^\d{4}-\d{2}-\d{2}$/);
+        : [row('running'), row('closed', { status: 'COMPLETED', processEndTime: String(completed) })];
       return { result: { values, hasMore: false } };
     },
     async detail(id, profile) {
@@ -86,23 +86,28 @@ test('approval overview verifies current tasks and preserves missing node times'
   const overview = makeApprovalOverview(client);
   const direct = await overview.progress(ref('pending'));
   assert.deepEqual(direct.steps, [{ node: '直属主管', approver: '示例-me', beganAt: undefined }]);
-  const result = await overview.overview(7);
-  assert.equal(result.pending.measured, 0);
+  const result = await overview.overview();
+  assert.equal(result.pending.unmeasured, 1);
   assert.equal(result.pending.long, 0);
   assert.equal(result.pending.rows[0].progress.submittedAt, started);
-  assert.equal(result.active.long, 1);
-  assert.deepEqual(result.active.rows[0].progress.steps, [
+  assert.equal(result.started.long, 1);
+  assert.deepEqual(result.started.rows[0].progress.steps, [
     { node: '财务复核', approver: '示例-finance', beganAt: nodeStarted },
     { node: '法务复核', approver: '示例-second', beganAt: undefined },
   ]);
-  assert.equal(result.handled.median, 900_000);
-  assert.equal(result.finished.median, completed - started);
-  assert.equal(result.unread.total, 1);
+  assert.deepEqual(new Set(sources), new Set(['list-submitted', 'list-pending']));
+  assert.deepEqual(result.started.rows.map(({ ref }) => ref), [ref('running'), ref('closed')]);
+  assert.equal(result.started.total, 1);
   assert.equal((await overview.list('active', 1)).rows[0].ref, ref('running'));
 
   const list = client.list;
-  client.list = (...args) => args[4].status === 'RUNNING' ? { success: true, result: { values: [] } } : list(...args);
+  client.list = (...args) => (args[4].status === 'RUNNING' || args[0] === 'list-pending')
+    ? { success: true, result: { values: [] } } : list(...args);
   assert.deepEqual(await overview.list('active', 1), { rows: [], hasMore: false, limited: false });
+  const noPending = await overview.overview(true);
+  assert.equal(noPending.pending.total, 0);
+  assert.equal(noPending.started.unmeasured, 1);
+  assert.equal(noPending.started.long, 0);
 });
 
 test('attachment evidence keeps the file locator, exact source text and page or sheet location', async () => {
@@ -675,10 +680,11 @@ test('single approval actions remain bound to the current owner, task and confir
   const calls = [];
   const reservations = new Set();
   let status = 'RUNNING';
+  let currentUser = 'user-a';
   let taskOwner = 'user-a';
   let taskResult = 'NONE';
   const client = {
-    async account() { return { authenticated: true, corp_id: 'corp-a', corp_name: '测试组织', user_id: 'user-a' }; },
+    async account() { return { authenticated: true, corp_id: 'corp-a', corp_name: '测试组织', user_id: currentUser }; },
     async instance(_, id) {
       return { result: { processInstanceId: id, title: '通用审批', status,
         tasks: [{ userId: taskOwner, taskId: 123, taskStatus: status, taskResult }] } };
@@ -699,7 +705,7 @@ test('single approval actions remain bound to the current owner, task and confir
   await assert.rejects(review.prepare(original, 'reject', '', ''), /需要填写理由/);
   const transfer = await review.prepare(original, 'transfer', '', '测试同事');
   assert.equal(transfer.recipient, '测试同事');
-  review.cancel(original, transfer.confirmationSecret);
+  await review.cancel(original, transfer.confirmationSecret);
   await assert.rejects(review.confirm(original, transfer.confirmationSecret), /已失效/);
   const stale = await review.prepare(original, 'reject', '测试', '');
   taskOwner = 'user-b';
@@ -707,8 +713,486 @@ test('single approval actions remain bound to the current owner, task and confir
   assert.equal(calls.length, 0);
   taskOwner = 'user-a';
   const ready = await review.prepare(original, 'approve', '同意', '');
+  currentUser = 'user-b';
+  assert.deepEqual(await review.options(original), { available: false });
+  await assert.rejects(review.prepare(original, 'approve', '', ''), /没有分配给你的有效待办/);
+  await review.cancel(original, ready.confirmationSecret);
+  await assert.rejects(review.confirm(original, ready.confirmationSecret), /账号或待办状态已变化/);
+  assert.equal(calls.length, 0);
+  currentUser = 'user-a';
   assert.equal((await review.confirm(original, ready.confirmationSecret)).confirmed, true);
   assert.equal(calls.length, 1);
   await assert.rejects(review.confirm(original, ready.confirmationSecret), /已失效/);
   assert.deepEqual(await review.options(original), { available: false });
+});
+
+test('an employee confirms overtime duration and the approval route before any write', async () => {
+  const user = 'employee';
+  let loggedInUser = user;
+  const processCode = 'PROC-overtime';
+  const control = (componentName, bizAlias, label, extra = {}, children) => ({
+    componentName, props: { id: 'ctrl-' + bizAlias, bizAlias, label, ...extra }, children,
+  });
+  const schema = [
+    control('DDBizSuite', 'overtime', '加班', {
+      bizType: 'attendance.batchovertime', unit: 'hour', childFieldVisible: { partner: false },
+    }, [
+      control('InnerContactField', 'partner', '加班人'),
+      control('DDDateField', 'startTime', '开始时间'),
+      control('DDDateField', 'finishTime', '结束时间'),
+      control('TableField', 'everyDayDuration', '明细', { hidden: true }, [
+        control('DDDateField', 'overtimeDate', '加班时间'),
+        control('NumberField', 'overtimeDuration', ''),
+      ]),
+      control('NumberField', 'duration', '时长'),
+      control('DDSelectField', 'compensation', '加班补偿'),
+    ]),
+    control('TextField', 'reason', '加班原因', { required: true }),
+  ];
+  let policy = 'regular';
+  let calculated = 0;
+  let forecasted = 0;
+  let created = 0;
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'org', user_id: loggedInUser }; },
+    async attendanceForms() {
+      return { data: { templates: [{ processCode, formName: '加班' }, { processCode: 'PROC-holiday', formName: '法定节假日加班' }] } };
+    },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode, processName: '加班' }] } }; },
+    async self() {
+      return [{ corpId: 'org', userId: user, orgUserName: '测试员工', depts: [{ deptId: 42, deptName: '测试部门' }] }];
+    },
+    async schema() { return { result: { processCode, content: { items: schema } } }; },
+    async overtimeRule(profile, person, date) {
+      assert.equal(profile, 'org:employee');
+      assert.equal(person, user);
+      assert.equal(date, '2026-12-09');
+      return { data: { value: { interactMode: 3, overtimeSettingVO: { policy } } } };
+    },
+    async calculateAttendanceDuration(profile, args) {
+      assert.equal(profile, 'org:employee');
+      assert.ok(args.includes('2026-12-09 20:00:00'));
+      if (++calculated === 2) assert.equal(args[args.indexOf('--duration-in-hour') + 1], '2');
+      return { data: { value: {
+        overtimeDurationStatus: 0, durationInHour: 2, durationInDay: 0.25, durationUnit: 'HOUR', compressedValue: 'server-proof',
+        detailList: [{ workDate: Date.parse('2026-12-09T00:00:00+08:00'), approveInfo: {
+          overtimeDurationStatus: 0, durationInHour: 2, durationInDay: 0.25,
+        } }],
+      } } };
+    },
+    async forecast(profile, request) {
+      assert.equal(profile, 'org:employee');
+      assert.ok(request.formComponentValues.some(({ name, value }) => name === '加班原因' && value === '联调'));
+      const suite = request.formComponentValues.find(({ name }) => name === '加班');
+      const fields = JSON.parse(suite.value);
+      assert.equal(suite.id, 'ctrl-overtime');
+      assert.ok(!fields.some(({ bizAlias }) => bizAlias === 'partner'));
+      assert.equal(fields.find(({ bizAlias }) => bizAlias === 'duration').extendValue.compressedValue, 'server-proof');
+      forecasted++;
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [{
+        activityId: 'supervisor', activityName: '部门负责人', activityType: 'approver',
+        activityActioners: [{ emplId: 'supervisor', name: '测试主管' }],
+      }, {
+        activityId: 'cc', activityName: '抄送人事', activityType: 'target_select', targetSelect: true,
+        workflowActor: { actorType: 'notifier', required: false },
+        activityActioners: [{ emplId: 'hr', name: '测试人事' }],
+      }] } };
+    },
+    async create(profile) {
+      assert.equal(profile, 'org:employee');
+      created++;
+      return { success: true, result: 'overtime-receipt' };
+    },
+    async instance() { return { result: { processCode, processInstanceId: 'overtime-receipt' } }; },
+  };
+  const app = makeApplications(client, () => {});
+  assert.deepEqual((await app.list('加班申请')).templates.map(({title}) => title), ['加班', '法定节假日加班']);
+  const { ref } = await app.prepare(processCode, {}, '');
+  let draft = await app.view(ref);
+  assert.equal(draft.applicant, '测试员工');
+  assert.deepEqual(draft.fields.map(({ input }) => input), ['overtime', 'text']);
+  const values = { 加班: ['2026-12-09T20:00', '2026-12-09T22:00'], 加班原因: '联调' };
+  // A supplied selection on the first call cannot bypass the review shown to the employee.
+  draft = await app.preview(ref, draft.revision, values, '42', {}, { confirmed: true });
+  assert.equal(draft.overtimePreview.amount, 2);
+  assert.equal(draft.overtimePreview.confirmed, false);
+  assert.equal(forecasted, 0);
+  await assert.rejects(app.confirm(ref, draft.revision), /状态已更新/);
+  draft = await app.preview(ref, draft.revision, values, '42', {}, { confirmed: true });
+  assert.equal(draft.phase, 'ready');
+  assert.deepEqual(draft.review.lines, ['部门负责人 · 测试主管', '抄送人事 · 测试人事']);
+  assert.equal(created, 0);
+  loggedInUser = 'other-employee';
+  await assert.rejects(app.view(ref), /钉钉账号已切换/);
+  await assert.rejects(app.cancel(ref, draft.revision), /钉钉账号已切换/);
+  await assert.rejects(app.confirm(ref, draft.revision), /钉钉账号已切换/);
+  assert.equal(created, 0);
+  loggedInUser = user;
+  policy = 'updated';
+  draft = await app.confirm(ref, draft.revision);
+  assert.equal(draft.phase, 'editing');
+  assert.equal(created, 0);
+  draft = await app.preview(ref, draft.revision, values, '42', {});
+  draft = await app.preview(ref, draft.revision, values, '42', {}, { confirmed: true });
+  draft = await app.confirm(ref, draft.revision);
+  assert.equal(draft.phase, 'submitted');
+  assert.equal(draft.instance.id, 'overtime-receipt');
+  assert.equal(created, 1);
+});
+
+test('leave preview checks the employee leave type, half-day duration and approval path without submitting', async () => {
+  const processCode = 'PROC-leave';
+  const employee = 'employee';
+  const deptId = '42';
+  let calculated = 0;
+  let forecasted = 0;
+  let templateReview = false;
+  let upperBoundEqual = 5;
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'org', user_id: employee }; },
+    async attendanceForms(profile, type) {
+      assert.equal(profile, 'org:employee');
+      assert.equal(type, 'leave');
+      return { data: { templates: [{ processCode, formName: '请假申请' }] } };
+    },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode, processName: '请假申请' }] } }; },
+    async self() {
+      return [{ corpId: 'org', userId: employee, orgUserName: '测试员工', labels: [], depts: [{ deptId: 42, deptName: '测试部门' }] }];
+    },
+    async schema() {
+      return { result: { processCode, content: { items: [
+        { componentName: 'DDHolidayField', props: { id: 'holiday', label: ['开始时间', '结束时间'], required: true,
+          attendTypeLabel: '请假类型', options: [{ leaveCode: 'annual' }, { leaveCode: 'sick' }] } },
+        { componentName: 'TextareaField', props: { label: '请假事由', required: true } },
+      ] } } };
+    },
+    async leaveTypes() {
+      return { success: true, leaveTypes: [
+        { leaveCode: 'annual', leaveName: '年假', leaveViewUnit: 'halfDay', balance: { remainQuota: 3, quotaUnit: 'day' } },
+        { leaveCode: 'sick', leaveName: '病假', leaveViewUnit: 'halfDay',
+          balanceHidden: true, balance: { remainQuota: 5, quotaUnit: 'day' },
+          leaveCertificate: { enable: true, duration: 0.5, unit: 'day' } },
+        { leaveCode: 'unlisted', leaveName: '未列入模板的假种', leaveViewUnit: 'hour' },
+      ] };
+    },
+    async calculateLeave(profile, code, from, to) {
+      assert.equal(profile, 'org:employee');
+      assert.ok(['annual', 'sick'].includes(code));
+      assert.deepEqual([from, to], ['2026-12-09 下午', '2026-12-09 下午']);
+      calculated++;
+      return { success: true, corpId: 'org', durationInDay: 0.5, durationInHour: 4, detailList: [{}], compressedValue: 'proof' };
+    },
+    async checkLeave(profile, template, type, from, to, days, hours) {
+      assert.deepEqual([profile, template, type, from, to, days, hours],
+        ['org:employee', processCode, 'annual', '2026-12-09 12:00', '2026-12-09 23:59', 0.5, 4]);
+      return { success: true };
+    },
+    async forecast(profile, request) {
+      assert.equal(profile, 'org:employee');
+      const [holiday, reason] = request.formComponentValues;
+      assert.equal(holiday.id, 'holiday');
+      assert.deepEqual(JSON.parse(holiday.name), ['开始时间', '结束时间']);
+      assert.deepEqual(JSON.parse(holiday.value), ['2026-12-09 下午', '2026-12-09 下午', 0.5, 'halfDay', '年假', '请假类型']);
+      assert.deepEqual(JSON.parse(holiday.extValue).leaveParams, ['org', 'annual', '2026-12-09 下午', '2026-12-09 下午', null]);
+      assert.deepEqual(reason, { name: '请假事由', value: '联调测试' });
+      forecasted++;
+      if (templateReview) return { result: { forecastSuccess: false, userId: employee, processCode, processId: 19 } };
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [{
+        activityId: 'approver', activityName: '审批人', activityType: 'target_approval',
+        activityActioners: [{ emplId: 'manager', name: '测试主管' }],
+      }] } };
+    },
+    async leaveProcess(profile, template) {
+      assert.deepEqual([profile, template], ['org:employee', processCode]);
+      const approver = (name, rule) => ({ type: 'approver', name, properties: { actionerRules: [rule] } });
+      const config = { type: 'start', nodeId: 'sid-startevent', childNode: {
+        type: 'route', conditionNodes: [
+          { type: 'condition', properties: { conditions: [[{ type: 'dingtalk_actioner_range_condition',
+            paramKey: 'holiday__duration', upperBoundEqual }]] },
+            childNode: approver('人力行政部', { type: 'target_label', labels: 70 }) },
+          { type: 'condition', isdefault: true, childNode: approver('审批人', { type: 'target_approval',
+            approvals: [{ workNo: 'manager' }] }) },
+        ],
+      }};
+      return { data: { templates: [{ processCode, processId: 19, processConfig: JSON.stringify(config) }] } };
+    },
+    async labelMembers(profile, id) {
+      assert.deepEqual([profile, id], ['org:employee', '70']);
+      return { result: { success: true, labelUserList: [{ userId: 'hr', name: '测试人事' }] } };
+    },
+    async create() { assert.fail('验收不提交真实审批'); },
+  };
+  const app = makeApplications(client, () => {});
+  assert.equal((await app.list('请假申请')).templates[0].code, processCode);
+  const form = await app.form(processCode);
+  assert.deepEqual(form.leaveTypes.map(({ id }) => id), ['annual', 'sick']);
+  assert.equal(form.leaveTypes[1].balance, undefined);
+  const { ref } = await app.prepare(processCode, {}, '');
+  const draft = await app.view(ref);
+  const values = (code) => ({ 请假: [code, '2026-12-09 下午', '2026-12-09 下午'], 请假事由: '联调测试' });
+  await assert.rejects(app.preview(ref, draft.revision, values('unlisted'), deptId, {}), /可用的假种/);
+  await assert.rejects(app.preview(ref, draft.revision, values('sick'), deptId, {}), /需要上传证明/);
+  assert.equal(forecasted, 0);
+  const ready = await app.preview(ref, draft.revision, values('annual'), deptId, {});
+  assert.equal(calculated, 2);
+  assert.equal(ready.phase, 'ready');
+  assert.deepEqual(ready.leavePreview, { name: '年假', from: '2026-12-09 下午', to: '2026-12-09 下午', amount: 0.5, unit: '天' });
+  assert.deepEqual(ready.review.lines, ['审批人 · 测试主管']);
+  assert.deepEqual(await app.cancel(ref, ready.revision), { cancelled: true });
+  templateReview = true;
+  const second = await app.prepare(processCode, {}, '');
+  const basedOnTemplate = await app.preview(second.ref, 0, values('annual'), deptId, {});
+  assert.deepEqual(basedOnTemplate.review.lines, ['人力行政部 · 测试人事']);
+  assert.equal(basedOnTemplate.review.source, 'template');
+  assert.equal(basedOnTemplate.phase, 'editing');
+  await assert.rejects(app.confirm(second.ref, basedOnTemplate.revision), /状态已更新/);
+  upperBoundEqual = 1;
+  const ambiguous = await app.preview(second.ref, basedOnTemplate.revision, values('annual'), deptId, {});
+  assert.equal(ambiguous.review, undefined);
+  assert.match(ambiguous.message, /不同条件/);
+  assert.deepEqual(await app.cancel(second.ref, ambiguous.revision), { cancelled: true });
+});
+
+test('outside and time correction use the current employee attendance rules and preview without creating requests', async () => {
+  const bundle = join(directory, 'application-attendance-endtoend.mjs');
+  await build({ entryPoints: ['src/application.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { makeApplications } = await import(pathToFileURL(bundle).href);
+  const field = (componentName, label, extra = {}) => ({ componentName, props: { label, id: extra.bizAlias ?? label, required: true, ...extra } });
+  const schemas = {
+    'PROC-outside': [
+      { componentName: 'DDBizSuite', props: { bizType: 'attendance.goout', label: '外出', extract: true, unit: 'hour', childFieldVisible: { type: false } },
+        children: [field('DDDateField', '开始时间', { bizAlias: 'startTime' }), field('DDDateField', '结束时间', { bizAlias: 'finishTime' }),
+          field('NumberField', '时长', { bizAlias: 'duration' })] },
+      field('TextareaField', '外出事由'),
+    ],
+    'PROC-repair': [
+      { componentName: 'DDBizSuite', props: { bizType: 'attendance.supply', extract: true },
+        children: [field('DDDateField', '补卡时间', { bizAlias: 'userCheckTime' })] }, field('TextareaField', '补卡理由'),
+    ],
+  };
+  const forms = [{ processCode: 'PROC-outside', processName: '外出' }, { processCode: 'PROC-repair', processName: '补卡申请' }];
+  const time = Date.parse('2026-12-08T18:00:00+08:00');
+  const workDate = Date.parse('2026-12-08T00:00:00+08:00');
+  let qualify = false;
+  let forecasts = 0;
+  const app = makeApplications({
+    async account() { return { authenticated: true, corp_id: 'org', user_id: 'employee' }; },
+    async forms() { return { result: { hasMore: false, processCodeList: forms } }; },
+    async attendanceForms(profile, type) {
+      assert.equal(profile, 'org:employee');
+      assert(['travel', 'repair-check'].includes(type));
+      const index = type === 'travel' ? 0 : 1;
+      return { data: { templates: [{ processCode: forms[index].processCode, formName: forms[index].processName }] } };
+    },
+    async self() { return [{ corpId: 'org', userId: 'employee', orgUserName: '员工', depts: [{ deptId: 42, deptName: '产品部' }] }]; },
+    async schema(_, processCode) { return { result: { processCode, content: schemas[processCode] } }; },
+    async calculateAttendanceDuration(profile, args) {
+      assert.equal(profile, 'org:employee');
+      assert.deepEqual(args, ['--biz-type', '2', '--approve-biz-type', 'attendance.goout', '--duration-mode', '3', '--start', '2026-12-10 14:00:00', '--end', '2026-12-10 15:00:00']);
+      return { data: { value: { durationInDay: 0.11, durationInHour: 1, durationUnit: 'HOUR', compressedValue: 'dingtalk-proof',
+        detailList: [{ workDate, approveInfo: { durationInHour: 1 }, classInfo: { sections: [] } }] } } };
+    },
+    async supplyPlans(profile, value) {
+      assert.equal(profile, 'org:employee');
+      assert.equal(value, '2026-12-08 18:00');
+      return { success: true, plans: [{ planId: 36, planTip: '周二下班', planText: '下班时段', checkType: 'OffDuty', workDate,
+        supplyDate: time, timeRange: [time - 120000, time + 120000] }] };
+    },
+    async checkSupply(profile, submitted) {
+      assert.equal(profile, 'org:employee');
+      assert.equal(submitted, time);
+      return { qualify, title: '钉钉资格校验未通过' };
+    },
+    async forecast(profile, request) {
+      assert.equal(profile, 'org:employee');
+      forecasts++;
+      if (request.processCode === 'PROC-outside') {
+        const duration = request.formComponentValues.find(({ id }) => id === 'duration');
+        assert.equal(duration.value, 1);
+        assert.equal(JSON.parse(duration.extValue).compressedValue, 'dingtalk-proof');
+      } else {
+        const repair = request.formComponentValues.find(({ id }) => id === 'userCheckTime');
+        assert.equal(repair.value, '2026-12-08 18:00');
+        assert.equal(JSON.parse(repair.extValue).planId, 36);
+      }
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [{ activityType: 'approver', activityName: '主管审批', activityActioners: [{ name: '主管', emplId: 'manager' }] }] } };
+    },
+    async create() { assert.fail('验收到核对页'); },
+  }, () => {});
+  const { templates } = await app.list('外出');
+  const outside = await app.prepare(templates[0].code, {}, '');
+  const outsideValues = { 外出: ['', '2026-12-10 14:00', '2026-12-10 15:00'], 外出事由: '联调' };
+  const checkedOutside = await app.preview(outside.ref, 0, outsideValues, '42', {});
+  assert.equal(checkedOutside.phase, 'ready');
+  assert.deepEqual(checkedOutside.attendanceReview, { type: 'goout', amount: 1, unit: '小时' });
+  await app.cancel(outside.ref, checkedOutside.revision);
+  const repair = await app.prepare((await app.list('补卡')).templates[0].code, {}, '');
+  const values = (key) => ({ 补卡时间: ['2026-12-08T18:00', key], 补卡理由: '联调' });
+  const options = await app.preview(repair.ref, 0, values(''), '42', {});
+  assert.equal(options.phase, 'editing');
+  assert.equal(forecasts, 1);
+  const key = options.attendanceReview.plans[0].key;
+  const denied = await app.preview(repair.ref, options.revision, values(key), '42', {});
+  assert.equal(denied.message, '钉钉资格校验未通过');
+  assert.equal(forecasts, 1);
+  qualify = true;
+  const ready = await app.preview(repair.ref, denied.revision, values(key), '42', {});
+  assert.equal(ready.phase, 'ready');
+  assert.equal(ready.attendanceReview.selected.label, '周二下班');
+  assert.equal(forecasts, 2);
+  await app.cancel(repair.ref, ready.revision);
+});
+
+test('application attachments and images only accept stage receipts from the same draft and field', async () => {
+  const bundle = join(directory, 'application-upload-binding.mjs');
+  await build({ entryPoints: ['src/application.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { makeApplications } = await import(pathToFileURL(bundle).href);
+  const uploadBundle = join(directory, 'application-file-staging.mjs');
+  await build({ entryPoints: ['src/application-files.ts'], outfile: uploadBundle, bundle: true, format: 'esm', platform: 'node' });
+  const { stageApplicationUpload } = await import(pathToFileURL(uploadBundle).href);
+  const tokenFile = join(directory, 'selected-image-token');
+  await writeFile(tokenFile, 'fixture bytes');
+  const scope = { tempDir: directory, files: { resolveInput(token) { assert.equal(token, 'in:fixture-image'); return tokenFile; } } };
+  let temporary;
+  const staged = await stageApplicationUpload(scope, 'image', 'in:fixture-image', '联调.png', async (path, name) => {
+    temporary = path;
+    assert.equal(basename(path), '联调.png');
+    assert.equal(name, '联调.png');
+    assert.equal(await readFile(path, 'utf8'), 'fixture bytes');
+    return { data: { mediaIdV2: 'media-test' } };
+  });
+  assert.equal(staged.value, 'media-test');
+  await assert.rejects(readFile(temporary), { code: 'ENOENT' });
+  const code = 'PROC-files';
+  const attachment = { fileId: 'id', spaceId: 'space', fileName: '证据.pdf', fileSize: '42', fileType: 'pdf' };
+  let forecasts = 0;
+  const app = makeApplications({
+    async account() { return { authenticated: true, corp_id: 'org', user_id: 'employee' }; },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode: code, processName: '附件审批' }] } }; },
+    async self() { return [{ corpId: 'org', userId: 'employee', orgUserName: '员工', depts: [{ deptId: 42, deptName: '产品部' }] }]; },
+    async schema() { return { result: { processCode: code, content: [
+      { componentName: 'DDAttachment', props: { label: '材料', required: true, maxUpload: 2 } },
+      { componentName: 'DDPhotoField', props: { label: '图片' } },
+    ] } }; },
+    async forecast(_, request) {
+      forecasts++;
+      assert.deepEqual(request.formComponentValues.map(({name,value}) => [name,JSON.parse(value)]), [['材料',[attachment]],['图片',['dingtalk-media']]]);
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [{ activityType: 'approver', activityName: '主管审批', activityActioners: [{ name: '主管', emplId: 'manager' }] }] } };
+    },
+    async create() { assert.fail('验收到核对页'); },
+  }, () => {}, async (profile, type, token, name) => {
+    assert.equal(profile, 'org:employee');
+    assert.match(token, /^in:/);
+    return { type, name, value: type === 'attachment' ? attachment : 'dingtalk-media' };
+  });
+  const {ref} = await app.prepare(code, {}, '');
+  const doc = await app.upload(ref, 0, '材料', 'in:fixture-file', '证据.pdf');
+  const image = await app.upload(ref, 0, '图片', 'in:fixture-image', '图片.png');
+  const other = await app.prepare(code, {}, '');
+  await assert.rejects(app.preview(other.ref, 0, { 材料: [doc.id] }, '42', {}), /重新上传/);
+  await assert.rejects(app.preview(ref, 0, { 材料: [image.id] }, '42', {}), /重新上传/);
+  assert.equal(forecasts, 0);
+  const result = await app.preview(ref, 0, { 材料: [doc.id], 图片: [image.id] }, '42', {});
+  assert.equal(result.phase, 'ready');
+  assert.equal(result.uploadNames[doc.id], '证据.pdf');
+  assert.equal(forecasts, 1);
+  await app.cancel(ref,result.revision);
+});
+
+test('trip timing reminders follow the current neighboring periods and leave the draft untouched', async () => {
+  const bundle = join(directory, 'application-trip-reminders.mjs');
+  await build({ entryPoints: ['src/application-trip-reminders.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'browser' });
+  const { tripTimingReminders } = await import(pathToFileURL(bundle).href);
+  const suite = { from: { name: '出发时段' }, to: { name: '到达时段' } };
+  const first = Object.freeze({ 出发时段: '2026-12-14 上午', 到达时段: '2026-12-15 下午' });
+  const second = Object.freeze({ 出发时段: '2026-12-15 下午', 到达时段: '2026-12-16 下午' });
+  const same = tripTimingReminders(suite, Object.freeze([first, second]));
+  assert.equal(same[0].index, 1);
+  assert.equal(same[0].title, '两段行程使用了同一时段');
+  assert.match(same[0].detail, /2026-12-15 下午/);
+  const overlapping = tripTimingReminders(suite, [first, { ...second, 出发时段: '2026-12-15 上午' }]);
+  assert.match(overlapping[0].detail, /早于/);
+  for (const start of ['2026-12-16 上午', '2026-12-17 上午', '2026-12-15', '', '2026-02-30 上午']) {
+    assert.deepEqual(tripTimingReminders(suite, [first, { ...second, 出发时段: start }]), []);
+  }
+  assert.deepEqual(tripTimingReminders(suite, [first, {}, second]), []);
+});
+
+test('merchant trip forecasts use the employee’s template and cannot submit an itinerary preview', async () => {
+  const bundle = join(directory, 'application-trip-preview.mjs');
+  await build({ entryPoints: ['src/application.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { makeApplications } = await import(pathToFileURL(bundle).href);
+  const field = (componentName, bizAlias, label, props = {}) => ({ componentName, props: { id: bizAlias, bizAlias, label, ...props } });
+  const code = 'PROC-trip';
+  const schema = [
+    field('DDSelectField', 'mode', '交通工具', { required: true, options: ['飞机', '火车'] }),
+    {
+      ...field('DDBizSuite', 'tripSuite', '商旅出差', { bizType: 'alitrip.business', unit: 'halfDay',
+        childFieldVisible: { partner: false, invoiceTitle: false, costCenter: false } }),
+      children: [
+        field('TextField', 'reason', '出差事由'),
+        { ...field('TableField', 'itinerary', '行程'), children: [
+          field('DDSelectField', 'vehicle', '交通工具'), field('DDSelectField', 'singleOrReturn', '单程往返'),
+          field('TextField', 'departure', '出发城市'), field('TextField', 'arrival', '目的城市'),
+          field('DDDateField', 'startTime', '开始时间', { format: 'yyyy-MM-dd A' }),
+          field('DDDateField', 'endTime', '结束时间', { format: 'yyyy-MM-dd A' }), field('NumberField', 'duration', '时长'),
+        ] },
+        field('NumberField', 'days', '出差天数'), field('TextareaField', 'memo', '出差备注'),
+        field('DDSelectField', 'costCenter', '成本中心'), field('DDSelectField', 'invoiceTitle', '发票抬头'),
+        field('InnerContactField', 'partner', '同行人'),
+      ],
+    },
+  ];
+  let responseUser = 'employee';
+  const durations = [];
+  const app = makeApplications({
+    async account() { return { authenticated: true, corp_id: 'org', user_id: 'employee' }; },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode: code, processName: '出差申请' }] } }; },
+    async self() { return [{ corpId: 'org', userId: 'employee', orgUserName: '员工', depts: [{ deptId: 42, deptName: '产品部' }] }]; },
+    async schema() { return { result: { processCode: code, content: schema } }; },
+    async calculateAttendanceDuration(profile, args) {
+      assert.equal(profile, 'org:employee');
+      assert.deepEqual(args.slice(0, 6), ['--biz-type', '2', '--approve-biz-type', 'alitrip.business', '--duration-mode', '2']);
+      const amount = args[9] === '2026-12-15' ? 2 : 1;
+      durations.push(amount);
+      return { data: { value: { durationInDay: amount } } };
+    },
+    async forecast(profile, request) {
+      assert.equal(profile, 'org:employee');
+      assert.equal(request.deptId, 42);
+      assert.equal(request.processCode, code);
+      const values = request.formComponentValues;
+      assert.deepEqual(values.map(({ name }) => name), ['交通工具', '出差事由', '行程', '出差天数']);
+      assert.equal(values.find(({ id }) => id === 'days').value, 2);
+      const table = JSON.parse(values.find(({ id }) => id === 'itinerary').value);
+      assert.deepEqual(table[0].rowValue.map(({ key }) => key),
+        ['vehicle', 'singleOrReturn', 'departure', 'arrival', 'startTime', 'endTime', 'duration']);
+      assert.equal(table[1].rowValue.find(({ key }) => key === 'arrival').value, '南京');
+      assert.equal(table[0].rowValue.find(({ key }) => key === 'duration').value, 2);
+      return { result: { userId: responseUser, processCode: code, forecastSuccess: true, workflowActivityRuleVOs: [
+        { activityType: 'target_label', activityName: '部门主管审批', workflowActor: { actorType: 'approver' },
+          activityActioners: [{ name: '审批人甲', emplId: 'manager' }] },
+      ] } };
+    },
+    async create() { assert.fail('商旅行程预览不能写入审批'); },
+  }, () => {});
+  const leg = { 交通工具: '飞机', 单程往返: '单程', 出发城市: '深圳', 目的城市: '上海',
+    开始时间: '2026-12-14 上午', 结束时间: '2026-12-15 下午' };
+  const values = { 交通工具: '飞机', 出差事由: '商旅联调', 行程: [leg, {
+    ...leg, 交通工具: '火车', 出发城市: '上海', 目的城市: '南京', 结束时间: '2026-12-14 下午',
+  }] };
+  const draft = await app.prepare(code, {}, '');
+  const invalid = { ...values, 行程: [{ ...leg, 开始时间: '2026-12-16 上午' }] };
+  await assert.rejects(app.preview(draft.ref, 0, invalid, '42', {}), /第 1 段行程/);
+  assert.equal(durations.length, 0);
+  const checked = await app.preview(draft.ref, 0, values, '42', {});
+  assert.deepEqual(checked.tripReview, { field: '行程', days: 2, durations: [2, 1] });
+  assert.deepEqual(checked.review.lines, ['部门主管审批 · 审批人甲']);
+  assert.deepEqual(durations, [2, 1]);
+  await assert.rejects(app.confirm(draft.ref, checked.revision), /申请状态/);
+  responseUser = 'another-employee';
+  const mismatched = await app.preview(draft.ref, checked.revision, values, '42', {});
+  assert.equal(mismatched.review, undefined);
+  assert.match(mismatched.message, /审批路径尚未核对/);
+  await app.cancel(draft.ref, mismatched.revision);
 });

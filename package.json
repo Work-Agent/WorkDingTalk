@@ -1,6 +1,6 @@
 {
   "name": "workstudio-dingtalk-oa",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "private": true,
   "type": "module",
   "description": "WorkStudio 钉钉审批插件",
@@ -37,7 +37,7 @@
   },
   "devDependencies": {
     "@types/node": "24.10.2",
-    "@work-studio/sdk": "0.3.2",
+    "@work-studio/sdk": "0.3.6",
     "esbuild": "0.25.12",
     "fflate": "0.8.3",
     "mammoth": "1.13.0",
