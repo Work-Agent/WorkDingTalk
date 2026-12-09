@@ -17,7 +17,7 @@ export type ApprovalTimingRow = {
   progress?: ApprovalProgress;
   roles?: FlowRole[];
 };
-export type ApprovalStep = { node?: string; approver?: string; beganAt?: number };
+export type ApprovalStep = { node?: string; approver?: string; beganAt?: number; assigneeIsApplicant?: boolean };
 export type ApprovalProgress = { readAt: number; submittedAt?: number; steps: ApprovalStep[];
   completed?: Array<{ node?: string; completedAt: number }> };
 export type FlowQueue = { total: number; long: number; unmeasured: number; partial: boolean; rows: ApprovalTimingRow[] };
@@ -37,6 +37,13 @@ export function longestFlowWait(row: ApprovalTimingRow): number | undefined {
   if (waits.length) return Math.max(...waits);
 }
 
+export function flowElapsed(row: ApprovalTimingRow, readAt: number): { type: 'node' | 'submitted'; ms: number } | undefined {
+  const nodeWait = longestFlowWait(row);
+  if (nodeWait !== undefined) return { type: 'node', ms: nodeWait };
+  const submittedAt = row.progress?.submittedAt ?? row.submittedAt;
+  if (submittedAt !== undefined && submittedAt <= readAt) return { type: 'submitted', ms: readAt - submittedAt };
+}
+
 export function relatedFlowQueue(data: ApprovalOverview): FlowQueue | undefined {
   const roles = ['started', 'handled', 'pending'] as const;
   if (!roles.some((role) => data[role])) return;
@@ -44,7 +51,8 @@ export function relatedFlowQueue(data: ApprovalOverview): FlowQueue | undefined 
   for (const role of roles) {
     for (const row of data[role]?.rows ?? []) {
       const previous = byRef.get(row.ref);
-      byRef.set(row.ref, { ...previous, ...row, progress: row.progress ?? previous?.progress,
+      byRef.set(row.ref, { ...previous, ...row, submittedAt: row.submittedAt ?? previous?.submittedAt,
+        progress: row.progress ?? previous?.progress,
         roles: [...new Set([...(previous?.roles ?? []), role])] });
     }
   }

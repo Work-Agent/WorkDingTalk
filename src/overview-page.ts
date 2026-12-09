@@ -1,13 +1,18 @@
 import { copiedRef, overviewRef, pendingRef, relatedRef, submittedRef } from './approval.js';
 import { applicationPrefix } from './application-contract.js';
+import type { WorkflowBinding } from './approval-node-access.js';
 import { button, call, node, openResource, showDingTalkReauthorization, showList } from './live-page.js';
-import { longestFlowWait, overviewRecordsRef, overviewRecordsView, relatedFlowQueue, timingDay,
-  type ApprovalOverview, type ApprovalProgress, type ApprovalTimingRow, type FlowQueue, type FlowRole,
+import { flowElapsed, longestFlowWait, overviewRecordsRef, overviewRecordsView, relatedFlowQueue, timingDay,
+  type ApprovalOverview, type ApprovalProgress, type ApprovalTimingRow, type FlowRole,
   type OverviewRecords } from './overview-contract.js';
 
 const localDate = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
+
+function nodeLabel(step?: ApprovalProgress['steps'][number]) {
+  return step?.node ?? (step?.assigneeIsApplicant ? '待发起人处理' : '钉钉未返回节点名称');
+}
 
 function duration(ms: number): string {
   const minutes = Math.floor(ms / 60_000);
@@ -65,8 +70,8 @@ function renderProgress(mount: HTMLElement, progress: ApprovalProgress, detailed
   }
   for (const step of progress.steps) {
     const line = node('div', undefined, 'oa-step');
-    line.append(node('strong', step.node ?? '节点名称暂不可见'),
-      node('span', step.approver ? '等 ' + step.approver + ' 审批' : '审批人姓名暂不可见', 'muted'));
+    line.append(node('strong', nodeLabel(step)),
+      node('span', step.approver ? '等 ' + step.approver + ' 处理' : '钉钉未返回处理人姓名', 'muted'));
     if (step.beganAt === undefined) line.append(node('span', '节点停留时间暂不可见', 'muted'));
     else {
       const wait = progress.readAt - step.beganAt;
@@ -128,7 +133,7 @@ type FlowFilter = 'all' | 'active' | 'waiting' | 'closed';
 const flowScopes = ['related', 'pending', 'handled', 'copied'] as const;
 const flowLabels: Record<FlowScope, string> = { related: '全部', pending: '待我处理', handled: '我已处理', copied: '抄送给我' };
 const roleLabels: Record<FlowRole, string> = { started: '我发起的', pending: flowLabels.pending, handled: flowLabels.handled };
-const flowFilters: Record<FlowFilter, string> = { all: '全部状态', active: '进行中', waiting: '等待超 24 小时', closed: '已结束' };
+const flowFilters: Record<FlowFilter, string> = { all: '全部状态', active: '进行中', waiting: '节点等待超 24 小时', closed: '已结束' };
 
 function focusStep(row: ApprovalTimingRow) {
   return row.progress?.steps.reduce<ApprovalProgress['steps'][number] | undefined>((first, step) =>
@@ -172,59 +177,46 @@ function flowRail(row: ApprovalTimingRow, scope: FlowScope) {
   }
   if (running) {
     const all = row.progress?.steps ?? [];
-    for (const current of all) step(current.node ?? '节点名称暂不可见', current.approver ?? (awaitingMe(row, scope) ? '由你处理' : '处理人暂不可见'), true);
+    for (const current of all) step(nodeLabel(current), current.approver ?? (awaitingMe(row, scope) ? '由你处理' : '处理人暂不可见'), true);
     if (!all.length) step('当前节点暂不可见', undefined, true);
   } else step(flowState(row, scope), row.finishedAt === undefined ? undefined : localDate.format(row.finishedAt));
   return rail;
 }
 
-function flowFeature(row: ApprovalTimingRow | undefined, scope: FlowScope, data: FlowQueue | undefined, selected = false) {
-  const feature = node('section', undefined, 'flow-feature');
-  if (!row) {
-    feature.classList.add('flow-idle');
-    const title = scope === 'pending' ? '暂无待我处理的流程' : '暂无进行中的流程';
-    feature.append(node('h2', data ? title : '钉钉流程暂不可见'),
-      node('p', data ? '新流程的当前节点、处理人和等待时长会显示在这里。' : '点击刷新可重新读取钉钉数据。'));
-    return feature;
-  }
-
-  const current = focusStep(row);
-  const running = isRunning(row, scope);
-  const wait = longestFlowWait(row);
-  const largest = Math.max(-1, ...(data?.rows ?? []).map((item) => longestFlowWait(item) ?? -1));
-  const caption = !running ? '流程记录' : wait !== undefined && wait === largest && !selected && !data?.unmeasured && !data?.partial
-    ? '当前等待最久' : '当前跟进';
-  const copy = node('div', undefined, 'flow-feature-copy');
-  const title = node('h2', row.subject ? [row.template, row.subject].filter(Boolean).join(' · ') : row.title);
-  title.tabIndex = -1;
-  copy.append(node('p', caption, 'flow-kicker'), title);
-  if (running) {
-    copy.append(node('p', wait === undefined ? '等待时长暂不可见' : duration(wait), 'flow-wait-value'));
-    if (current?.beganAt !== undefined) copy.append(node('p', '进入当前节点 · ' + localDate.format(current.beganAt), 'flow-feature-detail'));
-  } else {
-    copy.append(node('p', flowState(row, scope), 'flow-wait-value'));
-    if (row.finishedAt !== undefined) copy.append(node('p', '结束于 ' + localDate.format(row.finishedAt), 'flow-feature-detail'));
-  }
-
-  const detail = node('div', undefined, 'flow-feature-route');
-  const header = node('div', undefined, 'flow-route-header');
-  header.append(node('strong', '流程进度'), node('span', flowState(row, scope)));
-  detail.append(header, flowRail(row, scope));
-  const footer = node('div', undefined, 'flow-feature-footer');
-  const summary = current
-    ? (current.node ?? '节点名称暂不可见') + ' · ' + (current.approver ? '等待 ' + current.approver + ' 处理' : awaitingMe(row, scope) ? '等待你处理' : '处理人暂不可见')
-    : running ? '钉钉暂未返回当前节点详情。' : '查看原单可核对完整结果。';
-  footer.append(node('p', summary), button('打开原单', () => openResource(row), 'flow-document-link'));
-  detail.append(footer);
-  feature.append(copy, detail);
-  return feature;
+function flowTitle(row: ApprovalTimingRow) {
+  return row.applicant && row.template ? row.applicant + ' · ' + row.template : row.title;
 }
 
-function flowTable(rows: ApprovalTimingRow[], scope: FlowScope, label: string, select?: (row: ApprovalTimingRow) => void, focused?: string) {
-  const table = node('table', undefined, 'flow-table');
+function followUpPanel(mine: ApprovalTimingRow[], waiting: ApprovalTimingRow[], readAt: number): HTMLElement | undefined {
+  const list = node('ul', undefined, 'flow-advice-list');
+  const priority = mine[0];
+  const elapsed = priority && flowElapsed(priority, readAt);
+  if (priority && elapsed) {
+    const elapsedLabel = elapsed.type === 'node' ? '本节点已等 ' : '提交至今 ';
+    const tip = node('li');
+    tip.append(node('strong', '优先核对'), button(flowTitle(priority), () => openResource(priority), 'flow-title-button'),
+      node('span', elapsedLabel + duration(elapsed.ms) + '，当前由你处理。', 'muted'));
+    list.append(tip);
+  }
+  const followUp = waiting.find((row) => focusStep(row)?.assigneeIsApplicant);
+  if (followUp) {
+    const tip = node('li');
+    tip.append(node('strong', '找发起人跟进'), button(flowTitle(followUp), () => openResource(followUp), 'flow-title-button'),
+      node('span', '当前任务由发起人处理，可打开原单核对是否仍需跟进。', 'muted'));
+    list.append(tip);
+  }
+  if (!list.childElementCount) return;
+  const panel = node('section', undefined, 'flow-advice');
+  panel.append(node('h2', 'AI 跟进提示'), list);
+  return panel;
+}
+
+function flowTable(rows: ApprovalTimingRow[], scope: FlowScope, label: string, readAt: number, inOverview = false) {
+  const table = node('table', undefined, 'flow-table' + (inOverview ? ' flow-table-overview' : ''));
   table.setAttribute('aria-label', label);
   const headers = table.createTHead().insertRow();
-  for (const text of ['流程', '状态', '当前节点与处理人', '节点已等']) {
+  const columns = inOverview ? ['流程', '当前节点与处理人', '等待时间'] : ['流程', '状态', '当前节点与处理人', '等待时间'];
+  for (const text of columns) {
     const cell = node('th', text);
     cell.scope = 'col';
     headers.append(cell);
@@ -232,26 +224,27 @@ function flowTable(rows: ApprovalTimingRow[], scope: FlowScope, label: string, s
   const body = table.createTBody();
   for (const row of rows) {
     const line = body.insertRow();
-    line.classList.toggle('flow-selected', row.ref === focused);
     const current = focusStep(row);
     const running = isRunning(row, scope);
-    const wait = longestFlowWait(row);
-    const title = button(row.subject ?? row.title, async () => {
-      if (select) select(row);
-      else await openResource(row);
-    }, 'flow-title-button');
-    if (select) title.setAttribute('aria-pressed', String(row.ref === focused));
+    const title = flowTitle(row);
     const name = line.insertCell();
-    name.append(title);
-    if (row.template && (row.subject || !row.title.includes(row.template))) name.append(node('small', row.template, 'muted'));
-    if (!select && row.roles?.length) name.append(node('small', row.roles.map((role) => roleLabels[role]).join(' · '), 'muted'));
-    line.insertCell().append(node('span', flowState(row, scope), 'flow-pill' + (running ? '' : ' flow-pill-closed')));
+    name.append(button(title, () => openResource(row), 'flow-title-button'));
+    if (row.subject && row.subject !== title) name.append(node('small', row.subject, 'muted'));
+    if (!inOverview && row.roles?.length) name.append(node('small', row.roles.map((role) => roleLabels[role]).join(' · '), 'muted'));
+    if (!inOverview) line.insertCell().append(node('span', flowState(row, scope), 'flow-pill' + (running ? '' : ' flow-pill-closed')));
     const detail = line.insertCell();
-    detail.append(node('span', running ? current?.node ?? '节点名称暂不可见' : row.finishedAt === undefined ? '—' : '结束于 ' + localDate.format(row.finishedAt)));
-    if (running) detail.append(node('small', current?.approver ? '等 ' + current.approver + ' 处理'
-      : awaitingMe(row, scope) ? '等待你处理' : '处理人暂不可见', 'muted'));
-    line.insertCell().append(node('span', running ? wait === undefined ? '暂无时间' : duration(wait) : '—',
-      wait !== undefined && wait > timingDay ? 'flow-late' : undefined));
+    detail.append(node('span', running ? nodeLabel(current) : row.finishedAt === undefined ? '—' : '结束于 ' + localDate.format(row.finishedAt)));
+    if (running) {
+      const handler = awaitingMe(row, scope) ? '由你处理' : current?.approver ? '等 ' + current.approver + ' 处理'
+        : current?.assigneeIsApplicant ? undefined : '钉钉未返回处理人';
+      if (handler) detail.append(node('small', handler, 'muted'));
+    }
+    const timing = line.insertCell();
+    const elapsed = running ? flowElapsed(row, readAt) : undefined;
+    if (elapsed) {
+      timing.append(node('strong', duration(elapsed.ms), elapsed.type === 'node' && elapsed.ms > timingDay ? 'flow-late' : undefined),
+        node('small', elapsed.type === 'node' ? '本节点已等' : '提交至今', 'muted'));
+    } else timing.append(node('span', running ? '钉钉未返回时间' : '—', 'muted'));
   }
   return table;
 }
@@ -259,43 +252,47 @@ function flowTable(rows: ApprovalTimingRow[], scope: FlowScope, label: string, s
 function dashboard(mount: HTMLElement, data: ApprovalOverview) {
   const queue = relatedFlowQueue(data);
   if (!queue) {
-    mount.replaceChildren(flowFeature(undefined, 'related', undefined));
+    mount.replaceChildren(node('p', '钉钉流程暂时无法读取，可点击刷新。', 'flow-empty muted'));
     return;
   }
   const active = queue.rows.filter((row) => isRunning(row, 'related'));
-  const mine = active.filter((row) => awaitingMe(row, 'related'));
-  const waiting = active.filter((row) => !awaitingMe(row, 'related'));
-  const featured = node('div');
-  const sections = node('div', undefined, 'flow-attention');
+  const mine = active.filter((row) => awaitingMe(row, 'related')).sort((left, right) => {
+    const a = flowElapsed(left, data.readAt);
+    const b = flowElapsed(right, data.readAt);
+    const bySource = Number(b?.type === 'node') - Number(a?.type === 'node');
+    return bySource || (b?.ms ?? -1) - (a?.ms ?? -1);
+  });
+  const canIdentifyWaiting = data.pending && !data.pending.partial;
+  const waiting = canIdentifyWaiting ? active.filter((row) => !awaitingMe(row, 'related')) : [];
   const queues = [
     { title: '需要我处理', rows: mine, empty: data.pending ? '暂无待处理流程。' : '待办暂时无法读取。',
       link: '查看待办', ref: pendingRef },
-    { title: '等他人处理', rows: waiting, empty: queue.partial ? '当前已读数据中暂无等待他人的流程。' : '暂无等待他人的流程。',
+    { title: '等他人处理', rows: waiting, empty: !canIdentifyWaiting ? '待办未完整读取，暂时无法确认哪些流程在等他人。'
+      : queue.partial ? '已读取的记录里暂无等待他人的流程。' : '暂无等待他人的流程。',
       link: '查看相关流程', ref: relatedRef },
   ];
 
-  function show(focus = active[0], selected = false) {
-    featured.replaceChildren(flowFeature(focus, 'related', queue, selected));
-    sections.replaceChildren(...queues.map(({ title, rows, empty, link: label, ref }) => {
-      const panel = node('section', undefined, 'flow-list flow-lane');
-      const header = node('header', undefined, 'flow-list-header');
-      const titleGroup = node('div', undefined, 'flow-lane-title');
-      titleGroup.append(node('h2', title));
-      if (rows.length) titleGroup.append(node('span', String(rows.length) + ' 件', 'flow-lane-count'));
-      header.append(titleGroup);
-      if (rows.length) header.append(link(label, ref, 'oa-text-button'));
-      panel.append(header);
-      if (!rows.length) panel.append(node('p', empty, 'flow-empty muted'));
-      else panel.append(flowTable(rows.slice(0, 3), 'related', title, (row) => {
-        show(row, true);
-        featured.querySelector('h2')?.focus({ preventScroll: true });
-        featured.scrollIntoView({ block: 'nearest' });
-      }, focus?.ref));
-      return panel;
-    }));
+  const sections = node('div', undefined, 'flow-attention');
+  for (const { title, rows, empty, link: label, ref } of queues) {
+    const panel = node('section', undefined, 'flow-list flow-lane');
+    const header = node('header', undefined, 'flow-list-header');
+    const titleGroup = node('div', undefined, 'flow-lane-title');
+    titleGroup.append(node('h2', title));
+    if (rows.length) {
+      titleGroup.append(node('span', String(rows.length) + ' 件', 'flow-lane-count'));
+      header.append(titleGroup, link(label, ref, 'oa-text-button'));
+    } else header.append(titleGroup);
+    const visible = rows.slice(0, 3);
+    panel.append(header, visible.length
+      ? flowTable(visible, 'related', title, data.readAt, true)
+      : node('p', empty, 'flow-empty muted'));
+    sections.append(panel);
   }
-  show();
-  mount.replaceChildren(featured, sections);
+  if ([...mine, ...waiting].some((row) => flowElapsed(row, data.readAt)?.type === 'submitted')) {
+    sections.append(node('p', '钉钉未返回节点开始时间的单据，显示「提交至今」。', 'flow-time-note muted'));
+  }
+  const advice = followUpPanel(mine, waiting, data.readAt);
+  mount.replaceChildren(...(advice ? [advice, sections] : [sections]));
 }
 
 async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promise<void> {
@@ -311,10 +308,17 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
   const titles = node('div');
   titles.append(node('h1', related ? '与我相关' : '流程总览'));
   if (!related) titles.append(node('p', '查看进行中的流程、当前节点和等待时长。', 'muted'));
-  heading.append(titles, button('刷新', async () => {
+  const actions = node('div', undefined, 'actions');
+  const binding = node('div');
+  let bindingUrl: string | undefined;
+  actions.append(binding, button('刷新', async () => {
     if (scope === 'copied') await showList(copied, copiedRef);
-    else await load(true);
+    else {
+      await load(true);
+      if (!bindingUrl && !binding.children.length) void bindWorkflow();
+    }
   }));
+  heading.append(titles, actions);
 
   const notice = node('p', undefined, 'muted oa-notice');
   notice.setAttribute('role', 'status');
@@ -401,8 +405,8 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
     const queue = scope === 'related' ? relatedFlowQueue(data) : data[scope];
     summary.textContent = queue ? [
       (queue.partial ? '已读取 ' : '') + (scope === 'pending' ? '待我处理 ' : '进行中 ') + queue.total + ' 件',
-      queue.long ? '等待超 24 小时 ' + queue.long + ' 件' : '',
-      queue.unmeasured ? queue.unmeasured + ' 件等待时长暂不可见' : '',
+      queue.long ? '节点等待超 24 小时 ' + queue.long + ' 件' : '',
+      queue.unmeasured ? queue.unmeasured + ' 件缺少节点开始时间' : '',
     ].filter(Boolean).join(' · ') : '钉钉暂时未返回列表。';
     const query = search.value.trim().toLocaleLowerCase();
     const matches = (queue?.rows ?? []).filter((row) => {
@@ -421,7 +425,7 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
     handled.hidden = scope === 'pending' || !data.handled?.hasHistory;
     pager.hidden = previous.hidden && next.hidden && history.hidden && handled.hidden;
     rows.replaceChildren(matches.length
-      ? flowTable(matches.slice(page * pageSize, (page + 1) * pageSize), scope, flowLabels[scope] + '流程')
+      ? flowTable(matches.slice(page * pageSize, (page + 1) * pageSize), scope, flowLabels[scope] + '流程', data.readAt)
       : node('p', query || filter !== 'all' ? '没有符合条件的流程。' : queue ? '暂无流程记录。' : '流程列表读取失败，可点击刷新。', 'flow-empty muted'));
   }
 
@@ -444,6 +448,42 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
       if (request === latest) display.removeAttribute('aria-busy');
     }
   }
+
+  async function bindWorkflow(start = false, wasWaiting = false) {
+    try {
+      const state = await call<WorkflowBinding>('workflowBinding', start ? { bind: 'true' } : {});
+      if (!binding.isConnected) return;
+      if (state.type === 'ready') {
+        bindingUrl = undefined;
+        binding.replaceChildren();
+        if (wasWaiting) await load(true);
+        return;
+      }
+      if (state.type === 'waiting') {
+        const { authorizationUrl } = state;
+        if (authorizationUrl) {
+          if (bindingUrl !== authorizationUrl) {
+            bindingUrl = authorizationUrl;
+            binding.replaceChildren(button('打开钉钉授权页', async () => {
+              const result = await window.workStudio.command('shell', 'native', 'openExternal', { url: authorizationUrl });
+              if (!result.ok) throw new Error(result.error.message);
+            }));
+          }
+        } else binding.replaceChildren(node('span', '正在获取授权链接…', 'muted'));
+        window.setTimeout(() => { if (binding.isConnected) void bindWorkflow(false, true); }, 2000);
+      } else {
+        bindingUrl = undefined;
+        binding.replaceChildren(button(state.type === 'failed' ? '重新绑定实时节点' : '启用实时节点', () => bindWorkflow(true)));
+        if (state.type === 'failed') notice.textContent = state.message ?? '授权未完成，请用 WorkStudio 当前选中的钉钉账号重新授权。';
+      }
+    } catch (error) {
+      if (!binding.isConnected) return;
+      bindingUrl = undefined;
+      binding.replaceChildren(button('启用实时节点', () => bindWorkflow(true)));
+      if (start || wasWaiting) notice.textContent = error instanceof Error ? error.message : '实时节点授权暂时不可用。';
+    }
+  }
+  if (scope !== 'copied') void bindWorkflow();
   if (related) await selectScope(scope);
   else await load();
 }

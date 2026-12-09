@@ -13,6 +13,8 @@ import { approvalFolderBadge, guardApprovalCommands, onApprovalAccountReset, ref
 import { join } from 'node:path';
 import { DingTalkReader } from './dws.js';
 import { makeApprovalOverview } from './approval-overview.js';
+import { WorkflowAccess } from './approval-node-access.js';
+import { currentApprovalAccount } from './live-data.js';
 import { overviewPageLimit, overviewRecordsView } from './overview-contract.js';
 
 let batch: ReturnType<typeof makeApprovalBatch> | undefined;
@@ -20,6 +22,8 @@ const resources = base.resources.approvals!;
 let singleReview: ReturnType<typeof activateSingleReview> | undefined;
 let applications: ReturnType<typeof activateApplications> | undefined;
 let overview: ReturnType<typeof makeApprovalOverview> | undefined;
+let workflowAccess: WorkflowAccess | undefined;
+let workflowReader: DingTalkReader | undefined;
 
 function activeOverview() {
   if (!overview) throw new Error('钉钉插件尚未启动。');
@@ -98,7 +102,9 @@ export const workstudio = definePlugin({
   lifecycle: {
     async activate(scope) {
       await base.lifecycle?.activate?.(scope);
-      overview = makeApprovalOverview(new DingTalkReader(join(scope.dataDir, 'dws')));
+      workflowReader = new DingTalkReader(join(scope.dataDir, 'dws'));
+      workflowAccess = new WorkflowAccess(scope.secrets);
+      overview = makeApprovalOverview(workflowReader, workflowAccess.tasks.bind(workflowAccess));
       function refreshPending() {
         overview?.invalidate();
         refreshFolderTotals(true);
@@ -136,6 +142,9 @@ export const workstudio = definePlugin({
       batch = undefined;
       overview?.invalidate();
       overview = undefined;
+      workflowAccess = undefined;
+      workflowReader?.dispose();
+      workflowReader = undefined;
       applications = undefined;
       singleReview = undefined;
       await base.lifecycle?.deactivate?.(scope);
@@ -172,6 +181,16 @@ export const workstudio = definePlugin({
         summary: '读取当前审批单仍在处理的节点、审批人和任务开始时间',
         args: {},
         async run({ ref }) { return activeOverview().progress(ref); },
+      },
+      'dingtalk-oa.workflowBinding': {
+        expose: { agent: false },
+        summary: '核对当前账号的实时审批节点授权',
+        args: { bind: { type: 'string' } },
+        async run({ bind }) {
+          if (!workflowAccess || !workflowReader) throw new Error('钉钉插件尚未启动。');
+          const { profile } = await currentApprovalAccount(workflowReader);
+          return bind === 'true' ? workflowAccess.bind(profile) : workflowAccess.status(profile);
+        },
       },
     }),
   },

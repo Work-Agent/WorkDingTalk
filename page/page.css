@@ -269,23 +269,6 @@ body:has(.flow-dashboard, .application-view) { background: light-dark(#f3f5fa, #
 .flow-heading > button { flex: none; color: var(--work-blue); background: var(--work-card); border-color: var(--work-border); }
 .flow-dashboard { display: grid; gap: 16px; }
 .flow-dashboard [hidden] { display: none; }
-.flow-feature { display: grid; grid-template-columns: minmax(150px, .82fr) minmax(0, 1.3fr); gap: 20px; position: relative;
-  background: radial-gradient(ellipse at 96% -24%, #355898, transparent 62%), linear-gradient(114deg, #14254f, #203c7b);
-  border: 1px solid #244483; border-radius: 14px; box-shadow: 0 8px 21px #203a7330;
-  color: #f3f6ff; margin: 0; padding: 22px; overflow: hidden;
-}
-.flow-feature::before { content: ""; position: absolute; inset: -210px -85px auto auto; width: 342px; height: 342px; border-radius: 50%;
-  border: 1px solid #b6cbff22; box-shadow: 0 0 0 19px #bccfff0d, 0 0 0 38px #bccfff0a; pointer-events: none; }
-.flow-feature > * { min-width: 0; position: relative; }
-.flow-idle { display: block; }
-.flow-feature h2 { font-size: clamp(19px, 3vw, 24px); font-weight: 720; line-height: 1.35; overflow-wrap: anywhere; }
-.flow-feature-copy { border-inline-end: 1px solid #c4d5ff3a; padding-inline-end: 17px; }
-.flow-kicker { display: flex; align-items: center; gap: 8px; margin-block-end: 9px; color: #d3dfff; font-size: 12px; }
-.flow-kicker::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: #ffcf79; box-shadow: 0 0 0 3px #ffcf7928; flex: none; }
-.flow-wait-value { color: #ffcf79; margin-block-start: 14px; font-weight: 730; font-size: clamp(19px, 3.2vw, 30px);
-  letter-spacing: -.025em; font-variant-numeric: tabular-nums; line-height: 1.2; }
-.flow-feature-detail, .flow-idle > p:last-child { color: #d4e1ff; font-size: 13px; margin-block-start: 6px; }
-.flow-route-header { display: flex; justify-content: space-between; gap: 8px; color: #dce6ff; font-size: 12px; margin-block-end: 15px; }
 .flow-rail { list-style: none; display: flex; flex-wrap: wrap; padding: 0; margin: 0; align-items: stretch; row-gap: 10px; }
 .flow-rail li { min-width: 88px; flex: 1 1 85px; padding: 17px 6px 0 0; position: relative;
   color: #dbe6ff; line-height: 1.35; font-size: 12px; overflow-wrap: anywhere; }
@@ -295,10 +278,6 @@ body:has(.flow-dashboard, .application-view) { background: light-dark(#f3f5fa, #
 .flow-rail li.flow-current { color: #ffdb99; }
 .flow-rail li.flow-current::after { background: #304e89; border: 2px solid #ffcf79; box-shadow: 0 0 0 3px #ffcf7948; }
 .flow-rail li span { display: block; margin-block-start: 4px; }
-.flow-feature-footer { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 7px; padding-block-start: 9px; margin-block-start: 12px; border-top: 1px solid #c4d5ff35; font-size: 12px; }
-.flow-feature-footer p { color: #f4e5c8; overflow-wrap: anywhere; }
-button.flow-document-link { color: #e3ebff; background: #5876af3d; border-color: #baccf870; }
-button.flow-document-link:hover:not(:disabled) { background: #607fb3aa; }
 .flow-rail-document { background: light-dark(#edf2ff, #263048); padding: 13px; border: 1px solid var(--line); border-radius: 9px; margin-block-end: 7px; }
 .flow-rail-document li, .flow-rail-document li.flow-current { color: var(--blue); }
 .flow-rail-document li.flow-current::after { background: #eabc67; border-color: light-dark(#996221, #ffda85); }
@@ -308,6 +287,13 @@ button.flow-document-link:hover:not(:disabled) { background: #607fb3aa; }
 .flow-list-header h2 { font-size: 17px; margin-block-end: 3px; }
 .flow-list-header p { font-size: 12px; }
 .flow-attention { display: grid; gap: 12px; }
+.flow-advice { margin: 0; padding: 10px 14px; border: 1px solid var(--work-border);
+  border-radius: 10px; background: var(--work-card); }
+.flow-advice h2 { margin-block-end: 5px; font-size: 13px; }
+.flow-advice-list { list-style: none; display: grid; gap: 4px; padding: 0; margin: 0; }
+.flow-advice-list li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 9px;
+  font-size: 12px; overflow-wrap: anywhere; }
+.flow-advice-list li strong { color: var(--ink); }
 .flow-lane-title { display: flex; align-items: baseline; gap: 9px; }
 .flow-lane-title h2 { margin: 0; }
 .flow-lane-count { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--work-blue); }
@@ -330,11 +316,13 @@ button.flow-document-link:hover:not(:disabled) { background: #607fb3aa; }
 .flow-table :is(th, td):first-child { width: 36%; padding-inline-start: 15px; }
 .flow-table :is(th, td):nth-child(2) { width: 16%; }
 .flow-table :is(th, td):nth-child(3) { width: 29%; }
+.flow-table-overview :is(th, td):first-child { width: 43%; }
+.flow-table-overview :is(th, td):nth-child(2) { width: 34%; }
+.flow-table-overview :is(th, td):nth-child(3) { width: 23%; }
+.flow-time-note { font-size: 12px; padding-inline: 2px; }
 .flow-table th { color: var(--muted); background: var(--work-canvas); font-size: 12px; font-weight: 620; }
 .flow-table small { display: block; margin-block-start: 2px; }
-.flow-table .flow-selected { background: var(--work-tint); }
-.flow-table .flow-selected td:first-child { box-shadow: inset 3px 0 var(--work-blue); }
-.flow-title-button { padding: 2px 0; background: transparent; border: none; font-weight: 680; text-align: start; overflow-wrap: anywhere; }
+.flow-title-button { color: var(--work-blue); padding: 2px 0; background: transparent; border: none; font-weight: 680; text-align: start; overflow-wrap: anywhere; }
 .flow-title-button:hover:not(:disabled) { text-decoration: underline; text-underline-offset: 3px; background: transparent; }
 .flow-pill { display: inline-block; color: var(--work-blue); background: var(--work-tint); border-radius: 5px; padding: 2px 5px; font-size: 11px; font-weight: 620; }
 .flow-pill-closed { color: light-dark(#32634f, #a5e1c5); background: light-dark(#e6f3ec, #243d35); }
@@ -414,9 +402,7 @@ button.application-trip-reminder-link:hover:not(:disabled) { background: transpa
 .application-view :is(input, select, textarea, button) { scroll-margin-bottom: 90px; }
 
 @media (max-width: 680px) {
-  .flow-feature, .application-grid { grid-template-columns: minmax(0, 1fr); }
-  .flow-feature { gap: 12px; padding: 15px; }
-  .flow-feature-copy { border-inline-end: 0; border-block-end: 1px solid #c4d5ff3a; padding: 0 0 12px; }
+  .application-grid { grid-template-columns: minmax(0, 1fr); }
   .application-aside:empty { display: none; }
 }
 @media (max-width: 480px) {
@@ -428,6 +414,9 @@ button.application-trip-reminder-link:hover:not(:disabled) { background: transpa
   .flow-table :is(th, td):first-child { width: 33%; padding-inline-start: 9px; }
   .flow-table :is(th, td):nth-child(2) { width: 17%; }
   .flow-table :is(th, td):nth-child(3) { width: 30%; }
+  .flow-table-overview :is(th, td):first-child { width: 40%; }
+  .flow-table-overview :is(th, td):nth-child(2) { width: 33%; }
+  .flow-table-overview :is(th, td):nth-child(3) { width: 27%; }
   .flow-table :is(th, td) { padding-inline: 5px; }
   .flow-tools input { max-width: 176px; }
 }

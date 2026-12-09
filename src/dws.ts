@@ -9,10 +9,23 @@ import { reauthorizationRequired } from './dingtalk-read-status.js';
 const execute = promisify(execFile);
 
 export type DingTalkProfile = { profile: string; userName: string; corpName: string };
-export type LoginState = { type: 'idle' | 'waiting' | 'ready' | 'failed'; authorizationUrl?: string; message?: string; profile?: DingTalkProfile };
+export type LoginState = {
+  type: 'idle' | 'waiting' | 'ready' | 'failed' | 'mismatch';
+  authorizationUrl?: string;
+  message?: string;
+  profile?: DingTalkProfile;
+  authorizedProfile?: DingTalkProfile;
+};
 const profileId = /^[A-Za-z0-9_-]{1,160}:[A-Za-z0-9_-]{1,160}$/;
-type ApprovalListOptions = { profile?: string; status?: 'RUNNING' | 'COMPLETED'; finishedFrom?: string; unread?: boolean };
+type ApprovalListOptions = { profile?: string; status?: 'RUNNING' | 'COMPLETED'; finishedFrom?: string; unread?: boolean;
+  createdFrom?: string; originatorId?: string };
 class TemporaryDingTalkReadError extends Error {}
+
+function responseProfile(response: Record<string, unknown>): DingTalkProfile | undefined {
+  const profile = `${response.corp_id}:${response.user_id}`;
+  if (typeof response.corp_id !== 'string' || typeof response.user_id !== 'string' || !profileId.test(profile)) return;
+  return { profile, userName: String(response.user_name ?? ''), corpName: String(response.corp_name ?? '') };
+}
 
 function errorDetail(response: Record<string, unknown> | undefined) {
   const error = object(response?.error);
@@ -33,9 +46,10 @@ export class DingTalkReader {
   private login?: ChildProcess;
   private state: LoginState = { type: 'idle' };
 
-  constructor(private readonly directory: string) {}
+  constructor(private readonly directory: string, private readonly serverBinary?: string) {}
 
   get authorizing(): boolean { return this.state.type === 'waiting'; }
+  get requiresAccountChoice(): boolean { return this.state.type === 'mismatch'; }
 
   async initialize(): Promise<NodeJS.ProcessEnv> {
     if (this.env) return this.env;
@@ -59,7 +73,7 @@ export class DingTalkReader {
 
   protected async json(args: string[], write = false, readDenial?: (response: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> {
     const env = await this.initialize();
-    const binary = await prepareDwsRuntime(this.directory);
+    const binary = this.serverBinary ?? await prepareDwsRuntime(this.directory);
     const { stdout } = await execute(binary, [...args, '--format', 'json'], {
       env,
       windowsHide: true,
@@ -98,14 +112,10 @@ export class DingTalkReader {
   }
 
   async connection(): Promise<LoginState> {
-    if (this.state.type === 'waiting') return { ...this.state };
-    const status = await this.json(['auth', 'status', '--readonly']);
-    const profile = `${status.corp_id}:${status.user_id}`;
-    if (status.authenticated === true && profileId.test(profile)) {
-      return { type: 'ready', profile: { profile, userName: String(status.user_name ?? ''), corpName: String(status.corp_name ?? '') } };
-    }
-    if (this.state.type === 'ready') this.state = { type: 'idle' };
-    return { ...this.state };
+    if (this.state.type !== 'idle' && this.state.type !== 'ready') return { ...this.state };
+    const status = await this.account();
+    const profile = responseProfile(status);
+    return status.authenticated === true && profile ? { type: 'ready', profile } : { type: 'idle' };
   }
 
   async profiles(): Promise<DingTalkProfile[]> {
@@ -122,37 +132,67 @@ export class DingTalkReader {
   async switchProfile(profile: string): Promise<LoginState> {
     if (!(await this.profiles()).some((entry) => entry.profile === profile)) throw new Error('请选择本机已授权的钉钉账号。');
     await this.json(['profile', 'switch', profile]);
+    this.state = { type: 'idle' };
     const state = await this.connection();
     if (state.type !== 'ready' || state.profile?.profile !== profile) throw new Error('钉钉账号未切换，请重新授权后重试。');
     return state;
   }
 
-  async authorize(onFinished?: () => void, profile?: string): Promise<LoginState> {
+  private async verifyLogin(output: string, expected?: DingTalkProfile): Promise<LoginState> {
+    const start = output.lastIndexOf('\n{');
+    const response = parse(output.trim()) ?? (start < 0 ? undefined : parse(output.slice(start).trim()));
+    const authorizedProfile = response?.success === true && response.token_valid === true ? responseProfile(response) : undefined;
+    if (!authorizedProfile) return { type: 'failed', profile: expected, message: '钉钉未返回可核对的授权结果，请重新获取授权链接。' };
+    if (expected && expected.profile !== authorizedProfile.profile) {
+      return { type: 'mismatch', profile: expected, authorizedProfile };
+    }
+    const saved = await this.account();
+    const selected = responseProfile(saved);
+    if (!expected && selected && selected.profile !== authorizedProfile.profile) {
+      return { type: 'mismatch', profile: selected, authorizedProfile };
+    }
+    if (saved.authenticated === true && saved.token_valid === true && selected?.profile === authorizedProfile.profile) {
+      return { type: 'ready', profile: selected };
+    }
+    return { type: 'failed', profile: expected, message: '钉钉返回了授权结果，但本机未能核对新凭证。请重新获取授权链接。' };
+  }
+
+  async authorize(onFinished?: () => void, profile?: DingTalkProfile): Promise<LoginState> {
     const env = await this.initialize();
-    const binary = await prepareDwsRuntime(this.directory);
+    const binary = this.serverBinary ?? await prepareDwsRuntime(this.directory);
     if (this.login) return { ...this.state };
     const process = spawn(binary, ['auth', 'login', '--device', '--no-browser', '--format', 'json',
-      ...(profile ? ['--profile', profile] : [])], {
+      ...(profile ? ['--profile', profile.profile] : [])], {
       env, cwd: this.directory, stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true,
     });
     this.login = process;
-    this.state = { type: 'waiting' };
+    this.state = { type: 'waiting', profile };
     let output = '';
+    let receipt = '';
+    let launchFailed = false;
     const track = (chunk: string): void => {
       output = (output + chunk).slice(-8192);
       const url = output.match(/https:\/\/login\.dingtalk\.com\/oauth2\/device\/verify\.htm\?[^\s\x1b]+/g)
         ?.find((candidate) => new URL(candidate).searchParams.has('user_code'));
-      if (url) this.state = { type: 'waiting', authorizationUrl: url };
+      if (url) this.state = { type: 'waiting', authorizationUrl: url, profile };
     };
-    process.stdout.setEncoding('utf8').on('data', track);
+    process.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      receipt = (receipt + chunk).slice(-8192);
+      track(chunk);
+    });
     process.stderr.setEncoding('utf8').on('data', track);
-    process.once('error', () => { this.state = { type: 'failed', message: '无法启动钉钉授权。' }; });
+    process.once('error', () => { launchFailed = true; });
     process.once('close', (code) => {
-      this.login = undefined;
-      this.state = code === 0 ? { type: 'ready' } : {
-        type: 'failed', message: '钉钉授权未完成，请确认组织允许 DWS 访问后重试。',
-      };
-      onFinished?.();
+      const failed: LoginState = { type: 'failed', profile, message: launchFailed
+        ? '无法启动钉钉授权。' : '钉钉授权未完成，请重新获取授权链接。' };
+      const result = code === 0 ? this.verifyLogin(receipt, profile).catch(() => ({
+        type: 'failed' as const, profile, message: '钉钉授权结果暂时无法核对，请重试。',
+      })) : Promise.resolve(failed);
+      void result.then((state) => {
+        this.login = undefined;
+        this.state = state;
+        onFinished?.();
+      });
     });
     return { ...this.state };
   }
@@ -168,6 +208,8 @@ export class DingTalkReader {
       ...(options.profile ? ['--profile', options.profile] : []),
       ...(options.status ? ['--process-instance-status', options.status] : []),
       ...(options.finishedFrom ? ['--finish-time-from', options.finishedFrom] : []),
+      ...(options.createdFrom ? ['--create-time-from', options.createdFrom] : []),
+      ...(options.originatorId ? ['--originator-user-id', options.originatorId] : []),
       ...(options.unread ? ['--unread-only'] : [])];
     try {
       return await this.json(args);

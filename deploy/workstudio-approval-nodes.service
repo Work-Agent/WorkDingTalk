@@ -1,0 +1,27 @@
+[Unit]
+Description=WorkStudio DingTalk approval node reader
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=workstudio-approval-nodes
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/workstudio-approval-nodes
+Environment=WORKSTUDIO_APPROVAL_STATE=/var/lib/workstudio-approval-nodes/sessions
+Environment=DWS_BINARY=/opt/workstudio-approval-nodes/dws
+Environment=NODE_PORT=3081
+EnvironmentFile=/etc/workstudio-approval-nodes/service.env
+LoadCredential=app.json:/etc/workstudio-approval-nodes/app.json
+ExecStart=/opt/workstudio-feedback/runtime/bin/node /opt/workstudio-approval-nodes/server.mjs
+Restart=on-failure
+RestartSec=3s
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

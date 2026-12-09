@@ -1,15 +1,17 @@
 import { type DingTalkReader, object } from './dws.js';
 import { needsDingTalkReauthorization } from './dingtalk-read-status.js';
-import { pendingRows, records } from './live-data.js';
+import { currentApprovalAccount, pendingRows, readEmployeeApproval, records } from './live-data.js';
 import { longestFlowWait, overviewPageLimit, timingDay, type ApprovalOverview, type ApprovalProgress, type ApprovalStep,
   type ApprovalTimingRow, type FlowQueue, type OverviewKind, type OverviewPeriod, type OverviewRecords,
   type TrackedFlowQueue } from './overview-contract.js';
 
 type ReadClient = Pick<DingTalkReader, 'account' | 'list' | 'detail' | 'approvalTemplate' | 'contacts'>;
+export type WorkflowTask = { taskId: string; userId: string; activityId?: string; beganAt?: number };
+type ReadWorkflowTasks = (profile: string, instanceId: string) => Promise<WorkflowTask[]>;
 type Kind = OverviewKind | 'pending' | 'submitted' | 'handled-active';
-type Entry = ApprovalTimingRow & { id: string; activity?: string; taskId?: string };
+type Entry = ApprovalTimingRow & { id: string; activity?: string; taskId?: string; applicantId?: string };
 type Account = { profile: string; id: string };
-type Task = ApprovalStep & { activity?: string; user?: string };
+type Task = ApprovalStep & { id?: string; activity?: string; user?: string };
 const validId = /^[A-Za-z0-9_-]{1,160}$/;
 const instancePrefix = 'dingtalk-oa://instances/';
 const shanghaiDay = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
@@ -46,12 +48,14 @@ function listEntries(payload: unknown, kind: Kind) {
     if (((kind === 'active' || kind === 'handled-active') && parsed.status !== 'RUNNING')
       || (kind === 'finished' && parsed.status !== 'COMPLETED')) continue;
     const fields = parsed.summaryFields ?? [];
+    const timeField = fields.find(({ label }) => /^(开始时间|开始日期|出发时间)$/.test(label));
     const subject = fields.find(({ label }) => /^(项目名称|申请内容|申请事项|目的地|出差地点)$/.test(label))?.value
-      ?? fields.find(({ label }) => /^(开始时间|开始日期|出发时间)$/.test(label))?.value;
+      ?? (timeField ? timeField.label + ' ' + timeField.value : undefined);
     entries.push({ id: parsed.id, ref: instancePrefix + parsed.id, title: parsed.title, template: parsed.template,
       subject: subject?.replace(/\s+/g, ' ').slice(0, 110),
       status: parsed.status, applicant: parsed.applicant, submittedAt: timestamp(row.processCreateTime ?? row.createTime),
-      finishedAt: timestamp(row.processEndTime ?? row.finishTime), activity: text(row.activityId), taskId: text(row.taskId) });
+      finishedAt: timestamp(row.processEndTime ?? row.finishTime), activity: text(row.activityId), taskId: text(row.taskId),
+      applicantId: text(row.originatorId) });
   }
   return { entries, hasMore: envelope.hasMore };
 }
@@ -78,7 +82,7 @@ function unresolvedTasks(detail: Record<string, unknown>, entry?: Entry, owner?:
     const user = text(task.userId);
     if (owner && user !== owner.id) return [];
     const activity = text(task.activityId) ?? (id && id === entry?.taskId ? entry.activity : undefined);
-    return [{ user, activity, node: text(task.activityName ?? task.nodeName) ?? stepName(detail, activity), beganAt: startedAt(task) }];
+    return [{ id, user, activity, node: text(task.activityName ?? task.nodeName) ?? stepName(detail, activity), beganAt: startedAt(task) }];
   });
 }
 
@@ -120,20 +124,9 @@ function publicRow(entry: Entry, progress?: ApprovalProgress): ApprovalTimingRow
   return { ref, title, subject, status, applicant, template, submittedAt, finishedAt, progress };
 }
 
-export function makeApprovalOverview(client: ReadClient) {
+export function makeApprovalOverview(client: ReadClient, readWorkflowTasks?: ReadWorkflowTasks) {
   type CachedOverview = { profile: string; until?: number; request: Promise<ApprovalOverview> };
   let last: CachedOverview | undefined;
-  const recent = new Map<string, Entry>();
-
-  async function account(): Promise<Account> {
-    const response = await client.account();
-    const org = text(response.corp_id);
-    const id = text(response.user_id);
-    if (response.authenticated !== true || !org || !id || !validId.test(org) || !validId.test(id)) {
-      throw new Error('请先连接钉钉并选择组织。');
-    }
-    return { profile: org + ':' + id, id };
-  }
 
   async function page(owner: Account, kind: Kind, offset: number, from?: string) {
     const source = kind === 'pending' ? 'list-pending'
@@ -169,6 +162,7 @@ export function makeApprovalOverview(client: ReadClient) {
     const templates = new Map<string, Promise<Map<string, string>>>();
     const contacts = new Map<string, Promise<string | undefined>>();
     const details = new Map<string, Promise<Record<string, unknown>>>();
+    const workflowTasks = new Map<string, Promise<WorkflowTask[]>>();
     function detail(id: string) {
       let request = details.get(id);
       if (!request) {
@@ -209,33 +203,50 @@ export function makeApprovalOverview(client: ReadClient) {
       }
       return request;
     }
+    function workflow(id: string) {
+      let request = workflowTasks.get(id);
+      if (!request) {
+        request = readWorkflowTasks?.(owner.profile, id).catch(() => []) ?? Promise.resolve([]);
+        workflowTasks.set(id, request);
+      }
+      return request;
+    }
     return {
       detail,
-      async progress(entry: Entry, pending = false): Promise<ApprovalProgress> {
-        const data = await detail(entry.id);
-        const tasks = unresolvedTasks(data, entry, pending ? owner : undefined);
+      async progress(entry: Entry, pending = false, checkedDetail?: Record<string, unknown>): Promise<ApprovalProgress> {
+        const data = checkedDetail ?? await detail(entry.id);
+        let tasks = unresolvedTasks(data, entry, pending ? owner : undefined);
+        if (readWorkflowTasks && tasks.some((task) => task.id && task.user && (!task.activity || task.beganAt === undefined))) {
+          const reported = await workflow(entry.id);
+          tasks = tasks.map((task) => {
+            const match = reported.find((row) => row.taskId === task.id && row.userId === task.user);
+            if (!match) return task;
+            const activity = match.activityId ?? task.activity;
+            return { ...task, activity, node: task.activity === activity ? task.node : stepName(data, activity),
+              beganAt: match.beganAt ?? task.beganAt };
+          });
+        }
         const completed = completedOperations(data, readAt);
         const code = text(data.processCode);
+        const applicantId = text(data.originatorUserid ?? data.originatorUserId) ?? entry.applicantId;
         const names = code && validId.test(code) && [...tasks, ...completed].some((task) => task.activity && !task.node)
           ? await template(code) : undefined;
-        const steps = await mapBounded(tasks, async ({ node, beganAt, activity, user }) => ({
-          node: node ?? (activity ? names?.get(activity) : undefined),
-          beganAt: elapsed(beganAt, readAt) === undefined ? undefined : beganAt,
-          approver: user && validId.test(user) ? await contact(user) : undefined,
-        }));
+        const steps = await mapBounded(tasks, async ({ node, beganAt, activity, user }) => {
+          const assigneeIsApplicant = user !== undefined && user === applicantId;
+          const approver = user && validId.test(user) ? await contact(user) : undefined;
+          return {
+            node: node ?? (activity ? names?.get(activity) : undefined),
+            beganAt: elapsed(beganAt, readAt) === undefined ? undefined : beganAt,
+            approver: approver ?? (assigneeIsApplicant ? entry.applicant : undefined),
+            ...(assigneeIsApplicant ? { assigneeIsApplicant } : {}),
+          };
+        });
         return { readAt, submittedAt: timestamp(data.createTime) ?? entry.submittedAt, steps,
           ...(completed.length ? { completed: completed.map(({ activity, node, completedAt }) => ({
             node: node ?? (activity ? names?.get(activity) : undefined), completedAt,
           })) } : {}) };
       },
     };
-  }
-
-  function remember(owner: Account, entry: Entry) {
-    const key = owner.profile + '/' + entry.id;
-    const previous = recent.get(key);
-    recent.set(key, entry.taskId || !previous ? entry : { ...entry, taskId: previous.taskId, activity: previous.activity });
-    if (recent.size > 400) recent.delete(recent.keys().next().value!);
   }
 
   function windowStart(period: OverviewPeriod, now: number) {
@@ -248,7 +259,6 @@ export function makeApprovalOverview(client: ReadClient) {
       const { entries, partial } = await collect(owner, kind);
       const sample = entries.slice(0, 20);
       const rows = await mapBounded(sample, async (entry) => {
-        remember(owner, entry);
         const progress = await reader.progress(entry, kind === 'pending').catch((error: unknown) => {
           if (needsDingTalkReauthorization(error)) throw error;
           return undefined;
@@ -288,9 +298,9 @@ export function makeApprovalOverview(client: ReadClient) {
   }
 
   return {
-    invalidate() { last = undefined; recent.clear(); },
+    invalidate() { last = undefined; },
     async overview(force = false): Promise<ApprovalOverview> {
-      const owner = await account();
+      const owner = await currentApprovalAccount(client);
       const now = Date.now();
       if (last?.profile === owner.profile && (last.until === undefined || (!force && last.until > now))) return last.request;
       const entry: CachedOverview = { profile: owner.profile, request: readOverview(owner, now) };
@@ -307,30 +317,24 @@ export function makeApprovalOverview(client: ReadClient) {
       }
     },
     async list(kind: OverviewKind, index: number, period?: OverviewPeriod): Promise<OverviewRecords> {
-      const owner = await account();
+      const owner = await currentApprovalAccount(client);
       const now = Date.now();
       const { entries, hasMore } = await page(owner, kind, index, period ? windowStart(period, now) : undefined);
       if (kind !== 'active') return { rows: entries.map((entry) => publicRow(entry)), hasMore, limited: index === overviewPageLimit };
       const reader = dataReader(owner, now);
-      const rows = await mapBounded(entries, async (entry) => {
-        remember(owner, entry);
-        return publicRow(entry, await reader.progress(entry).catch(() => undefined));
-      });
+      const rows = await mapBounded(entries, async (entry) =>
+        publicRow(entry, await reader.progress(entry).catch(() => undefined)));
       return { rows, hasMore, limited: index === overviewPageLimit };
     },
     async progress(ref: string): Promise<ApprovalProgress> {
       const id = ref.startsWith(instancePrefix) ? ref.slice(instancePrefix.length) : '';
       if (!validId.test(id)) throw new Error('请从审批列表打开单据。');
-      const owner = await account();
+      const owner = await currentApprovalAccount(client);
+      const { detail, row } = await readEmployeeApproval(client, owner.profile, id);
+      const [entry] = listEntries({ result: { values: [row], hasMore: false } }, 'submitted').entries;
+      if (!entry) throw new Error('钉钉未返回可核验的审批记录。');
       const reader = dataReader(owner, Date.now());
-      let entry = recent.get(owner.profile + '/' + id) ?? { id, ref, title: '钉钉审批单' };
-      const detail = await reader.detail(id);
-      if (unresolvedTasks(detail, entry, owner).some((task) => !task.activity)) {
-        const list = await collect(owner, 'pending').catch(() => undefined);
-        entry = list?.entries.find((item) => item.id === id) ?? entry;
-        remember(owner, entry);
-      }
-      return reader.progress(entry);
+      return reader.progress(entry, false, detail);
     },
   };
 }

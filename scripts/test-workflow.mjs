@@ -37,7 +37,7 @@ test('approval overview verifies current tasks and preserves missing node times'
   const bundle = join(directory, 'approval-overview.mjs');
   await build({ entryPoints: ['src/approval-overview.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
   const { makeApprovalOverview } = await import(pathToFileURL(bundle).href);
-  const { relatedFlowQueue } = await import('../src/overview-contract.ts');
+  const { flowElapsed, relatedFlowQueue } = await import('../src/overview-contract.ts');
   const { reauthorizationRequired } = await import('../src/dingtalk-read-status.ts');
   const started = Date.now() - 3 * 86_400_000;
   const nodeStarted = Date.now() - 25 * 3_600_000;
@@ -52,7 +52,7 @@ test('approval overview verifies current tasks and preserves missing node times'
       { taskId: 6, taskStatus: 'RUNNING', userId: 'finance', activityId: 'finance-node', createTime: nodeStarted },
       { taskId: 7, taskStatus: 'RUNNING', userId: 'second', activityId: 'legal-node' },
     ] },
-    handled: { status: 'RUNNING', tasks: [
+    handled: { status: 'RUNNING', originatorUserid: 'finance', tasks: [
       { taskId: 9, taskStatus: 'COMPLETED', userId: 'me', createTime: completed - 900_000, finishTime: completed },
       { taskId: 10, taskStatus: 'RUNNING', userId: 'finance', activityId: 'finance-node', createTime: nodeStarted },
     ] },
@@ -64,6 +64,7 @@ test('approval overview verifies current tasks and preserves missing node times'
       assert.equal(options.profile, 'org:me');
       assert.equal(page, 1);
       sources.push(source);
+      if (source === 'list-cc') return { success: true, result: { values: [] } };
       assert.ok(['list-pending', 'list-submitted', 'list-executed'].includes(source));
       if (source === 'list-executed') {
         const running = [row('running'), row('handled')];
@@ -94,16 +95,33 @@ test('approval overview verifies current tasks and preserves missing node times'
   const overview = makeApprovalOverview(client);
   const direct = await overview.progress(ref('pending'));
   assert.deepEqual(direct.steps, [{ node: '直属主管', approver: '示例-me', beganAt: undefined }]);
+  const enriched = makeApprovalOverview(client, async (profile, id) => {
+    assert.equal(profile, 'org:me');
+    if (id !== 'pending') return [];
+    return [
+      { taskId: '41', userId: 'me', activityId: 'former-node', beganAt: started },
+      { taskId: '42', userId: 'different-user', activityId: 'other-node', beganAt: started },
+      { taskId: '42', userId: 'me', activityId: 'manager-node', beganAt: nodeStarted },
+    ];
+  });
+  assert.deepEqual((await enriched.progress(ref('pending'))).steps, [
+    { node: '直属主管', approver: '示例-me', beganAt: nodeStarted },
+  ]);
+  const enrichedOverview = await enriched.overview();
+  assert.equal(enrichedOverview.pending.rows[0].progress.steps[0].beganAt, nodeStarted);
+  await assert.rejects(enriched.progress(ref('not-in-employee-lists')), /无权查看/);
   const result = await overview.overview();
   assert.equal(result.pending.unmeasured, 1);
   assert.equal(result.pending.long, 0);
   assert.equal(result.pending.rows[0].progress.submittedAt, started);
+  assert.deepEqual(flowElapsed(result.pending.rows[0], result.readAt), { type: 'submitted', ms: result.readAt - started });
   assert.equal(result.started.long, 1);
   assert.deepEqual(result.started.rows[0].progress.steps, [
     { node: '财务复核', approver: '示例-finance', beganAt: nodeStarted },
     { node: '法务复核', approver: '示例-second', beganAt: undefined },
   ]);
-  assert.deepEqual(new Set(sources), new Set(['list-submitted', 'list-pending', 'list-executed']));
+  assert.deepEqual(flowElapsed(result.started.rows[0], result.readAt), { type: 'node', ms: result.readAt - nodeStarted });
+  assert.deepEqual(new Set(sources), new Set(['list-submitted', 'list-pending', 'list-executed', 'list-cc']));
   assert.deepEqual(result.started.rows.map(({ ref }) => ref), [ref('running'), ref('closed')]);
   assert.equal(result.started.total, 1);
   assert.equal((await overview.list('active', 1)).rows[0].ref, ref('running'));
@@ -113,7 +131,7 @@ test('approval overview verifies current tasks and preserves missing node times'
   assert.deepEqual(related.rows[0].roles, ['pending']);
   assert.deepEqual(related.rows.find((item) => item.ref === ref('running')).roles, ['started', 'handled']);
   assert.deepEqual(related.rows.find((item) => item.ref === ref('handled')).progress.steps,
-    [{ node: '财务复核', approver: '示例-finance', beganAt: nodeStarted }]);
+    [{ node: '财务复核', approver: '示例-finance', beganAt: nodeStarted, assigneeIsApplicant: true }]);
   assert.deepEqual(related.rows.find((item) => item.ref === ref('handled-done')).roles, ['handled']);
 
   const list = client.list;
@@ -134,7 +152,144 @@ test('approval overview verifies current tasks and preserves missing node times'
   assert.equal((await overview.overview()).pending.total, 0);
 });
 
-test('approval reads retry a temporary network failure and report a stale grant from CLI stderr', async () => {
+test('direct details, links and progress follow the current employee lists after switching accounts', async (t) => {
+  const bundle = join(directory, 'employee-approval-read.mjs');
+  await build({ stdin: { contents: `export { workstudio } from './src/live-approval-engine.ts';
+    export { DingTalkReader } from './src/dws.ts';`, resolveDir: process.cwd() },
+  outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { workstudio, DingTalkReader } = await import(pathToFileURL(bundle).href);
+  const id = 'example-approval';
+  const url = 'https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?procInstId=' + id;
+  const row = { processInstanceId: id, title: '采购申请', originatorId: 'applicant', status: 'RUNNING' };
+  let user = 'reviewer';
+  let accessSource = 'list-executed';
+  let unreadable = false;
+  DingTalkReader.prototype.json = async (args) => {
+    const flag = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : undefined;
+    if (args[0] === 'auth') return { authenticated: true, corp_id: 'corp', user_id: user };
+    if (args[0] === 'profile' && args[1] === 'list') {
+      return { profiles: [{ profile: 'corp:reviewer' }, { profile: 'corp:employee' }] };
+    }
+    if (args[0] === 'profile' && args[1] === 'switch') {
+      user = args[2].split(':')[1];
+      return {};
+    }
+    if (args[0] === 'contact') return { result: [] };
+    if (args[2] === 'detail') {
+      assert.equal(flag('--profile'), 'corp:' + user);
+      assert.equal(flag('--instance-id'), id);
+      return { result: { ...row, originatorUserid: 'applicant', createTime: Date.parse('2025-08-11T13:21:00+08:00'),
+        formValueVOS: [{ name: '事由', value: '示例' }], tasks: [{ taskId: 42, taskStatus: 'RUNNING', userId: 'applicant' }] } };
+    }
+    assert.ok(['list-pending', 'list-executed', 'list-submitted', 'list-cc'].includes(args[2]));
+    if (!flag('--create-time-from')) return { result: { values: [], hasMore: false } };
+    assert.equal(flag('--create-time-from'), '2025-08-11');
+    assert.equal(flag('--create-time-to'), '2025-08-11');
+    assert.equal(flag('--originator-user-id'), 'applicant');
+    assert.equal(flag('--profile'), 'corp:' + user);
+    if (unreadable && args[2] === 'list-executed') throw new Error('temporary failure');
+    if (args[2] !== accessSource) {
+      return { success: true, result: { values: [{ ...row, processInstanceId: 'different-instance', title: row.title }], hasMore: false } };
+    }
+    if (flag('--page') === '1') {
+      return { result: { values: [{ ...row, processInstanceId: 'another-instance' }], hasMore: true } };
+    }
+    return { result: { values: [row], hasMore: false } };
+  };
+  const runtime = { dataDir: join(directory, 'employee-approval'), events: { emit() {} } };
+  const command = (name, args) => workstudio.commands['dingtalk-oa.' + name].run(args, runtime);
+  await workstudio.lifecycle.activate(runtime);
+  t.after(() => workstudio.lifecycle.deactivate(runtime));
+  const input = { ref: ref(id) };
+  assert.equal((await command('snapshot', input))[0].title, row.title);
+  assert.equal((await command('resolveApprovalLink', { url })).ref, ref(id));
+  assert.equal((await command('approvalProgress', input)).steps[0].assigneeIsApplicant, true);
+  accessSource = undefined;
+  await command('switchProfile', { profile: 'corp:employee' });
+  await assert.rejects(command('snapshot', input), /无权查看/);
+  await assert.rejects(command('resolveApprovalLink', { url }), /无权查看/);
+  await assert.rejects(command('approvalProgress', input), /无权查看/);
+  await assert.rejects(workstudio.resources.approvals.read(ref(id)), /无权查看/);
+  unreadable = true;
+  await assert.rejects(command('snapshot', input), /无法核验/);
+  unreadable = false;
+  accessSource = 'list-cc';
+  assert.equal((await command('snapshot', input))[0].title, row.title);
+  assert.equal((await command('approvalProgress', input)).steps.length, 1);
+});
+
+test('the node service validates the scanned account and checks employee lists before using the app token',
+  { skip: process.platform === 'win32' }, async (t) => {
+  const bundle = join(directory, 'approval-node-server.mjs');
+  await build({ entryPoints: ['src/approval-node-server.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { approvalNodeServer } = await import(pathToFileURL(bundle).href);
+  const state = await mkdtemp(join(directory, 'node-sessions-'));
+  const binary = join(state, 'test-dws');
+  await writeFile(binary, '#!' + process.execPath + '\n' + `
+    const fs = require('node:fs');
+    const identity = process.env.DWS_CONFIG_DIR + '/test-account';
+    const args = process.argv.slice(2);
+    if (args[0] === 'auth' && args[1] === 'login') fs.writeFileSync(identity, process.env.TEST_NODE_SCAN_USER);
+    const user_id = fs.readFileSync(identity, 'utf8');
+    const account = { success: true, authenticated: true, token_valid: true, corp_id: 'corp', user_id };
+    const row = { processInstanceId: 'same-order', originatorUserid: 'applicant', createTime: '1754889696000' };
+    const response = args[0] === 'auth' ? account : args[2] === 'detail' ? { result: row }
+      : { success: true, result: { hasMore: false, values: user_id === 'reviewer' && args[2] === 'list-executed' ? [row] : [] } };
+    console.log(JSON.stringify(response));
+  `, { mode: 0o700 });
+  const server = approvalNodeServer({ directory: state, binary, corpId: 'corp', app: { appKey: 'app', appSecret: 'stub' } });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise((resolve) => server.close(resolve)));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const originalFetch = globalThis.fetch;
+  const upstream = [];
+  t.after(() => { globalThis.fetch = originalFetch; delete process.env.TEST_NODE_SCAN_USER; });
+  globalThis.fetch = async (address, options) => {
+    const parsed = new URL(address);
+    assert.equal(parsed.hostname, 'api.dingtalk.com');
+    upstream.push(parsed.pathname);
+    if (parsed.pathname.endsWith('/accessToken')) return Response.json({ accessToken: 'test-token', expireIn: 7200 });
+    assert.equal(parsed.searchParams.get('processInstanceId'), 'same-order');
+    assert.equal(options.headers['x-acs-dingtalk-access-token'], 'test-token');
+    return Response.json({ result: { status: 'RUNNING', formComponentValues: ['never returned'], tasks: [
+      { taskId: 42, status: 'RUNNING', userId: 'applicant', activityId: 'starter', createTime: '2025-10-15T10:14Z' },
+      { taskId: 41, status: 'COMPLETED', userId: 'reviewer', createTime: '2025-08-11T05:21Z' },
+      { taskId: 40, status: 'RUNNING', userId: 'applicant', processInstanceId: 'another-order' },
+    ] } });
+  };
+  const request = (path, token) => originalFetch(url + path, token ? { headers: { Authorization: 'Bearer ' + token } } : {});
+  async function bind(expected, scanned) {
+    process.env.TEST_NODE_SCAN_USER = scanned;
+    const response = await originalFetch(url + '/sessions', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ profile: 'corp:' + expected }) });
+    assert.equal(response.status, 202);
+    const { token } = await response.json();
+    for (let i = 0; i < 50; i++) {
+      const state = await (await request('/session', token)).json();
+      if (state.type && state.type !== 'waiting') return { ...state, token };
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+    throw new Error('login did not finish');
+  }
+  assert.equal((await request('/tasks/same-order')).status, 401);
+  const wrong = await bind('reviewer', 'employee');
+  assert.equal(wrong.type, 'failed');
+  assert.equal(wrong.reason, 'account-mismatch');
+  assert.equal((await request('/tasks/same-order', wrong.token)).status, 401);
+  const employee = await bind('employee', 'employee');
+  assert.equal(employee.type, 'ready');
+  assert.equal((await request('/tasks/same-order', employee.token)).status, 403);
+  assert.deepEqual(upstream, []);
+  const reviewer = await bind('reviewer', 'reviewer');
+  assert.equal(reviewer.type, 'ready');
+  const result = await request('/tasks/same-order', reviewer.token);
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { tasks: [{ taskId: '42', userId: 'applicant', activityId: 'starter',
+    beganAt: Date.parse('2025-10-15T10:14Z') }] });
+  assert.deepEqual(upstream, ['/v1.0/oauth2/accessToken', '/v1.0/workflow/processInstances']);
+});
+
+test('approval reads retry temporary failures and account recovery verifies the authorized identity', async (t) => {
   const bundle = join(directory, 'dws-read-errors.mjs');
   await build({
     entryPoints: ['src/dws.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node',
@@ -143,8 +298,20 @@ test('approval reads retry a temporary network failure and report a stale grant 
       setup(esbuild) {
         esbuild.onResolve({ filter: /^(node:child_process|\.\/dws-runtime\.js)$/ }, ({ path }) => ({ path, namespace: 'cli-stub' }));
         esbuild.onLoad({ filter: /.*/, namespace: 'cli-stub' }, ({ path }) => ({ contents: path === 'node:child_process' ? `
+          import { EventEmitter } from 'node:events';
           import { readFileSync, writeFileSync } from 'node:fs';
-          export function spawn() { throw new Error('Unexpected device login'); }
+          import { PassThrough } from 'node:stream';
+          export function spawn(_file, args, { cwd }) {
+            const { receipt } = JSON.parse(readFileSync(cwd + '/login-fixture.json', 'utf8'));
+            const child = Object.assign(new EventEmitter(), { stdout: new PassThrough(), stderr: new PassThrough() });
+            writeFileSync(cwd + '/login-args.json', JSON.stringify(args));
+            setImmediate(() => {
+              child.stdout.end(JSON.stringify(receipt));
+              child.stderr.end();
+              child.emit('close', 0);
+            });
+            return child;
+          }
           export function execFile(_file, _args, { cwd }, callback) {
             const file = cwd + '/cli-fixture.json';
             const [response, ...remaining] = JSON.parse(readFileSync(file, 'utf8'));
@@ -173,6 +340,47 @@ test('approval reads retry a temporary network failure and report a stale grant 
   await writeFile(path, JSON.stringify([stale, success]));
   await assert.rejects(reader.list('list-submitted', '', 1), { message: reauthorizationRequired });
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), [success]);
+
+  const expected = { profile: 'company:original', userName: '原账号', corpName: '组织' };
+  const received = { success: true, token_valid: true, corp_id: 'company', corp_name: '组织', user_id: 'other', user_name: '另一账号' };
+  const fixture = join(directory, 'login-fixture.json');
+  async function finishLogin(receipt, saved) {
+    await writeFile(fixture, JSON.stringify({ receipt }));
+    await writeFile(path, JSON.stringify(saved ? [{ stdout: saved }] : []));
+    const { promise, resolve } = Promise.withResolvers();
+    assert.equal((await reader.authorize(resolve, expected)).type, 'waiting');
+    await promise;
+    return reader.connection();
+  }
+  await t.test('another account stays a choice until the user explicitly selects it', async () => {
+    const mismatch = await finishLogin(received);
+    const other = { profile: 'company:other', userName: '另一账号', corpName: '组织' };
+    assert.deepEqual(mismatch, { type: 'mismatch', profile: expected, authorizedProfile: other });
+    assert.deepEqual(JSON.parse(await readFile(join(directory, 'login-args.json'), 'utf8')).slice(-2), ['--profile', expected.profile]);
+    assert.equal(reader.requiresAccountChoice, true);
+    assert.deepEqual(await reader.connection(), mismatch);
+    await writeFile(path, JSON.stringify([
+      { stdout: { profiles: [other] } },
+      { stdout: { success: true } },
+      { stdout: { ...received, authenticated: true } },
+    ]));
+    assert.deepEqual(await reader.switchProfile(other.profile), { type: 'ready', profile: other });
+    assert.equal(reader.requiresAccountChoice, false);
+  });
+  await t.test('the matching account only becomes ready with fresh saved credentials', async () => {
+    const receipt = { ...received, user_id: 'original', user_name: '原账号' };
+    const status = { ...receipt, authenticated: true };
+    const stale = await finishLogin(receipt, { ...status, token_valid: false });
+    assert.equal(stale.type, 'failed');
+    assert.equal(stale.profile.profile, expected.profile);
+    assert.deepEqual(await reader.connection(), stale);
+    await writeFile(fixture, JSON.stringify({ receipt }));
+    await writeFile(path, JSON.stringify([{ stdout: status }, { stdout: status }]));
+    const { promise, resolve } = Promise.withResolvers();
+    await reader.authorize(resolve, expected);
+    await promise;
+    assert.deepEqual(await reader.connection(), { type: 'ready', profile: expected });
+  });
 });
 
 test('attachment evidence keeps the file locator, exact source text and page or sheet location', async () => {
