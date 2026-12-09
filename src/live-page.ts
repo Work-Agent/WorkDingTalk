@@ -1,5 +1,5 @@
 import '@work-studio/sdk/global';
-import { copiedRef, domain, overviewRef, pendingRef, reviewRef, submittedRef } from './approval.js';
+import { copiedRef, domain, overviewRef, pendingRef, relatedRef, reviewRef, submittedRef } from './approval.js';
 import type { DingTalkProfile, LoginState } from './dws.js';
 import type { Field, Pending } from './live-data.js';
 import type { ReviewReport, ReviewRow } from './review.js';
@@ -7,6 +7,7 @@ import { batchPrefix, type BatchView } from './batch-contract.js';
 import { renderBatch } from './batch-page.js';
 import { parseAttachmentPosition, splitAttachmentView, type AttachmentPosition } from './attachment-position.js';
 import { overviewRecordsView } from './overview-contract.js';
+import { needsDingTalkReauthorization, reauthorizationRequired } from './dingtalk-read-status.js';
 
 type PendingItem = Pending & { ref: string };
 type Document = { type: 'document'; title: string; status: string; fields: Field[] };
@@ -50,7 +51,19 @@ export async function call<T>(action: string, args: Record<string, unknown> = {}
 }
 
 function fail(error: unknown): void {
+  if (showDingTalkReauthorization(error)) return;
   status.textContent = error instanceof Error ? error.message : '读取失败。';
+}
+
+export function showDingTalkReauthorization(error: unknown): boolean {
+  if (!needsDingTalkReauthorization(error)) return false;
+  window.clearTimeout(filterTimer);
+  status.textContent = '';
+  const panel = node('section', undefined, 'oa-reauth');
+  panel.append(node('h1', '钉钉授权需要更新'), node('p', reauthorizationRequired, 'muted'),
+    button('重新授权当前账号', reauthorizeCurrent, 'primary'));
+  target.replaceChildren(panel);
+  return true;
 }
 
 export function button(label: string, action: () => Promise<void>, style?: string): HTMLButtonElement {
@@ -105,6 +118,10 @@ async function showConnection(state: LoginState): Promise<void> {
   }
 }
 
+async function reauthorizeCurrent() {
+  await showConnection(await call<LoginState>('authorize', { current: true }));
+}
+
 async function showAccountDialog(): Promise<void> {
   const [state, profiles] = await Promise.all([call<LoginState>('connection'), call<DingTalkProfile[]>('profiles')]);
   const dialog = node('dialog');
@@ -117,7 +134,12 @@ async function showAccountDialog(): Promise<void> {
     control.disabled = selected;
     accounts.append(control);
   }
-  dialog.append(node('h2', '切换钉钉账号'), accounts, button('授权其他钉钉账号', async () => {
+  dialog.append(node('h2', '切换钉钉账号'), accounts);
+  if (state.profile) dialog.append(button('重新授权当前账号', async () => {
+    dialog.close();
+    await reauthorizeCurrent();
+  }));
+  dialog.append(button('授权其他钉钉账号', async () => {
     await call<LoginState>('authorize');
   }), button('关闭', async () => { dialog.close(); }));
   dialog.addEventListener('close', () => dialog.remove(), { once: true });
@@ -225,10 +247,13 @@ function renderGroupedRows(list: HTMLElement, entries: PendingItem[], expanded: 
   }));
 }
 
-async function showList(): Promise<void> {
-  const submitted = ref === submittedRef;
-  const copied = ref === copiedRef;
-  const grouped = ref === pendingRef || submitted;
+export async function showList(mount = target, listRef = ref): Promise<void> {
+  const submitted = listRef === submittedRef;
+  const copied = listRef === copiedRef;
+  const grouped = listRef === pendingRef || submitted;
+  const embedded = mount !== target;
+  const listStatus = embedded ? node('p', undefined, 'muted oa-notice') : status;
+  listStatus.setAttribute('role', 'status');
   const filter = node('input');
   filter.type = 'search';
   filter.placeholder = '搜索审批标题或粘贴钉钉审批链接';
@@ -243,16 +268,29 @@ async function showList(): Promise<void> {
   let request = 0;
   const count = node('span', undefined, 'muted inbox-subtitle');
   const query = async (keyword: string, page: number) => {
+    if (embedded && !mount.isConnected) return;
     requested = { keyword, page };
     const id = ++request;
-    status.textContent = '正在加载…';
+    listStatus.textContent = '正在加载…';
     list.setAttribute('aria-busy', 'true');
     previous.disabled = next.disabled = true;
     retry.hidden = true;
+    let finished = false;
+    let showingRecent = false;
+    if (submitted && !current && !keyword) {
+      // Large histories can take several requests before the full grouping is ready.
+      void call<ApprovalList>('refreshList', { ref: listRef, page: 1 }).then((recent) => {
+        if (finished || id !== request || !recent.items.length) return;
+        showingRecent = true;
+        renderGroupedRows(list, recent.items, expanded, collapsed);
+        count.textContent = '近期 ' + recent.items.length + ' 张';
+        listStatus.textContent = '正在读取完整的发起记录…';
+      }).catch(() => {});
+    }
     try {
-      const result = await call<ApprovalList>(grouped ? 'groupedList' : 'refreshList', { query: keyword, page });
-      if (id !== request) return;
-      if (ref === pendingRef && result.page > 1 && !result.items.length && !result.hasMore) {
+      const result = await call<ApprovalList>(grouped ? 'groupedList' : 'refreshList', { ref: listRef, query: keyword, page });
+      if (id !== request || (embedded && !list.isConnected)) return;
+      if (listRef === pendingRef && result.page > 1 && !result.items.length && !result.hasMore) {
         await query(keyword, 1);
         return;
       }
@@ -265,13 +303,16 @@ async function showList(): Promise<void> {
       pageLabel.textContent = !grouped && (result.hasMore || result.page > 1) ? '第 ' + result.page + ' 页' : '';
       previous.hidden = result.page <= 1;
       next.hidden = !result.hasMore;
-      status.textContent = '';
+      listStatus.textContent = '';
     } catch (error) {
-      if (id !== request) return;
-      fail(error);
+      if (id !== request || (embedded && !list.isConnected)) return;
+      if (showDingTalkReauthorization(error)) return;
+      listStatus.textContent = showingRecent ? '已显示近期记录。完整列表读取失败，可以重试。'
+        : error instanceof Error ? error.message : '读取失败。';
       retry.onclick = () => { void query(keyword, page); };
       retry.hidden = false;
     } finally {
+      finished = true;
       if (id === request) {
         previous.disabled = next.disabled = false;
         list.setAttribute('aria-busy', 'false');
@@ -308,12 +349,16 @@ async function showList(): Promise<void> {
     search.append(filter, openLink);
     header.append(search);
     renderActions(submitted ? 'submitted' : 'pending', header);
-    target.replaceChildren(header, list, footer);
+    mount.replaceChildren(header, list, footer);
+  } else if (embedded) {
+    const controls = node('div', undefined, 'flow-copied-search');
+    controls.append(filter, openLink);
+    mount.replaceChildren(controls, listStatus, list, footer);
   } else {
-    target.replaceChildren(header, filter, openLink, list, footer);
+    mount.replaceChildren(header, filter, openLink, list, footer);
     renderActions('copied');
   }
-  refreshPendingPage = ref === pendingRef ? () => {
+  refreshPendingPage = listRef === pendingRef ? () => {
     window.clearTimeout(filterTimer);
     const keyword = openLink.hidden ? filter.value.trim() : requested.keyword;
     void query(keyword, keyword === requested.keyword ? requested.page : 1);
@@ -517,7 +562,7 @@ async function watchApprovalEvents(): Promise<void> {
       window.location.reload();
     } else if (ref === reviewRef && update.event === 'listChanged' && !target.hidden) {
       void showReview().catch(fail);
-    } else if (ref === overviewRef && update.event === 'overviewChanged' && !target.hidden) {
+    } else if ((ref === overviewRef || ref === relatedRef) && update.event === 'overviewChanged' && !target.hidden) {
       reloadApprovalPage();
     } else if (update.event === 'pendingChanged' && !target.hidden) {
       refreshPendingPage?.();
@@ -555,7 +600,8 @@ async function start(): Promise<void> {
     await showReview();
     return;
   }
-  if (ref === pendingRef || ref === submittedRef || ref === copiedRef || (workspace && (ref === overviewRef || overviewRecordsView(ref)))) {
+  if (ref === pendingRef || ref === submittedRef || ref === copiedRef ||
+    (workspace && (ref === overviewRef || ref === relatedRef || overviewRecordsView(ref)))) {
     await showConnection(await call<LoginState>('connection'));
     return;
   }

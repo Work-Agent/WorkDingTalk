@@ -1,10 +1,12 @@
 import { type DingTalkReader, object } from './dws.js';
+import { needsDingTalkReauthorization } from './dingtalk-read-status.js';
 import { pendingRows, records } from './live-data.js';
-import { overviewPageLimit, timingDay, type ApprovalOverview, type ApprovalProgress, type ApprovalStep,
-  type ApprovalTimingRow, type FlowQueue, type OverviewKind, type OverviewPeriod, type OverviewRecords } from './overview-contract.js';
+import { longestFlowWait, overviewPageLimit, timingDay, type ApprovalOverview, type ApprovalProgress, type ApprovalStep,
+  type ApprovalTimingRow, type FlowQueue, type OverviewKind, type OverviewPeriod, type OverviewRecords,
+  type TrackedFlowQueue } from './overview-contract.js';
 
 type ReadClient = Pick<DingTalkReader, 'account' | 'list' | 'detail' | 'approvalTemplate' | 'contacts'>;
-type Kind = OverviewKind | 'pending' | 'submitted';
+type Kind = OverviewKind | 'pending' | 'submitted' | 'handled-active';
 type Entry = ApprovalTimingRow & { id: string; activity?: string; taskId?: string };
 type Account = { profile: string; id: string };
 type Task = ApprovalStep & { activity?: string; user?: string };
@@ -41,7 +43,8 @@ function listEntries(payload: unknown, kind: Kind) {
     if (!row) throw new Error('钉钉列表包含无法识别的记录。');
     const [parsed] = pendingRows([row]);
     if (!parsed || !validId.test(parsed.id)) throw new Error('钉钉列表缺少有效的审批单号。');
-    if ((kind === 'active' && parsed.status !== 'RUNNING') || (kind === 'finished' && parsed.status !== 'COMPLETED')) continue;
+    if (((kind === 'active' || kind === 'handled-active') && parsed.status !== 'RUNNING')
+      || (kind === 'finished' && parsed.status !== 'COMPLETED')) continue;
     const fields = parsed.summaryFields ?? [];
     const subject = fields.find(({ label }) => /^(项目名称|申请内容|申请事项|目的地|出差地点)$/.test(label))?.value
       ?? fields.find(({ label }) => /^(开始时间|开始日期|出发时间)$/.test(label))?.value;
@@ -118,7 +121,8 @@ function publicRow(entry: Entry, progress?: ApprovalProgress): ApprovalTimingRow
 }
 
 export function makeApprovalOverview(client: ReadClient) {
-  let last: { profile: string; until: number; request: Promise<ApprovalOverview> } | undefined;
+  type CachedOverview = { profile: string; until?: number; request: Promise<ApprovalOverview> };
+  let last: CachedOverview | undefined;
   const recent = new Map<string, Entry>();
 
   async function account(): Promise<Account> {
@@ -133,8 +137,8 @@ export function makeApprovalOverview(client: ReadClient) {
 
   async function page(owner: Account, kind: Kind, offset: number, from?: string) {
     const source = kind === 'pending' ? 'list-pending'
-      : kind === 'handled' ? 'list-executed' : 'list-submitted';
-    const status = kind === 'active' ? 'RUNNING' : kind === 'finished' ? 'COMPLETED' : undefined;
+      : kind === 'handled' || kind === 'handled-active' ? 'list-executed' : 'list-submitted';
+    const status = kind === 'active' || kind === 'handled-active' ? 'RUNNING' : kind === 'finished' ? 'COMPLETED' : undefined;
     return listEntries(await client.list(source, '', offset, undefined, {
       profile: owner.profile, status, finishedFrom: from,
     }), kind);
@@ -146,7 +150,7 @@ export function makeApprovalOverview(client: ReadClient) {
       let result;
       try { result = await page(owner, kind, index, from); }
       catch (error) {
-        if (index === 1) throw error;
+        if (index === 1 || needsDingTalkReauthorization(error)) throw error;
         return { entries: [...entries.values()], partial: true };
       }
       for (const item of result.entries) entries.set(kind === 'handled' ? item.id + ':' + item.taskId : item.id, item);
@@ -240,14 +244,17 @@ export function makeApprovalOverview(client: ReadClient) {
 
   async function readOverview(owner: Account, readAt: number): Promise<ApprovalOverview> {
     const reader = dataReader(owner, readAt);
-    async function waiting(kind: 'pending' | 'active'): Promise<FlowQueue> {
+    async function waiting(kind: 'pending' | 'active' | 'handled-active'): Promise<FlowQueue> {
       const { entries, partial } = await collect(owner, kind);
       const sample = entries.slice(0, 20);
       const rows = await mapBounded(sample, async (entry) => {
         remember(owner, entry);
-        const progress = await reader.progress(entry, kind === 'pending').catch(() => undefined);
-        const waits = progress?.steps.flatMap(({ beganAt }) => beganAt === undefined ? [] : [readAt - beganAt]) ?? [];
-        return { row: publicRow(entry, progress), wait: waits.length ? Math.max(...waits) : undefined };
+        const progress = await reader.progress(entry, kind === 'pending').catch((error: unknown) => {
+          if (needsDingTalkReauthorization(error)) throw error;
+          return undefined;
+        });
+        const row = publicRow(entry, progress);
+        return { row, wait: longestFlowWait(row) };
       });
       const measured = rows.filter(({ wait }) => wait !== undefined).length;
       const long = rows.filter(({ wait }) => wait !== undefined && wait > timingDay).length;
@@ -255,23 +262,29 @@ export function makeApprovalOverview(client: ReadClient) {
       return { total: entries.length, unmeasured: entries.length - measured, long, partial,
         rows: [...rows.map(({ row }) => row), ...entries.slice(sample.length).map((entry) => publicRow(entry))] };
     }
-    const [pending, active, recentSubmitted] = await Promise.allSettled([
-      waiting('pending'), waiting('active'), page(owner, 'submitted', 1),
-    ]);
-    const current = active.status === 'fulfilled' ? active.value : undefined;
-    const recentPage = recentSubmitted.status === 'fulfilled' ? recentSubmitted.value : undefined;
-    const known = new Map((current?.rows ?? []).map((row) => [row.ref, row]));
-    for (const entry of recentPage?.entries ?? []) {
-      if (!known.has(entry.ref)) known.set(entry.ref, publicRow(entry));
+    function loaded<T>(result: PromiseSettledResult<T>): T | undefined {
+      if (result.status === 'fulfilled') return result.value;
+      if (needsDingTalkReauthorization(result.reason)) throw result.reason;
     }
-    const rows = [...known.values()];
-    const total = rows.filter((row) => row.status === 'RUNNING').length;
-    const started = current || recentPage ? {
-      total, unmeasured: (current?.unmeasured ?? 0) + Math.max(0, total - (current?.total ?? 0)),
-      long: current?.long ?? 0, partial: !current || current.partial, rows,
-      hasHistory: recentPage?.hasMore === true || !recentPage,
-    } : undefined;
-    return { readAt, pending: pending.status === 'fulfilled' ? pending.value : undefined, started };
+    async function tracked(active: 'active' | 'handled-active', recentKind: 'submitted' | 'handled'): Promise<TrackedFlowQueue | undefined> {
+      const [activeResult, recentResult] = await Promise.allSettled([waiting(active), page(owner, recentKind, 1)]);
+      const current = loaded(activeResult);
+      const recentPage = loaded(recentResult);
+      if (!current && !recentPage) return;
+      const known = new Map((current?.rows ?? []).map((row) => [row.ref, row]));
+      for (const entry of recentPage?.entries ?? []) {
+        if (!known.has(entry.ref)) known.set(entry.ref, publicRow(entry));
+      }
+      const rows = [...known.values()];
+      const total = rows.filter((row) => row.status === 'RUNNING').length;
+      return { rows, total, long: current?.long ?? 0, partial: !current || current.partial || !recentPage,
+        unmeasured: (current?.unmeasured ?? 0) + Math.max(0, total - (current?.total ?? 0)),
+        hasHistory: recentPage?.hasMore === true || !recentPage };
+    }
+    const [pending, started, handled] = await Promise.allSettled([
+      waiting('pending'), tracked('active', 'submitted'), tracked('handled-active', 'handled'),
+    ]);
+    return { readAt, pending: loaded(pending), started: loaded(started), handled: loaded(handled) };
   }
 
   return {
@@ -279,10 +292,19 @@ export function makeApprovalOverview(client: ReadClient) {
     async overview(force = false): Promise<ApprovalOverview> {
       const owner = await account();
       const now = Date.now();
-      if (!force && last?.profile === owner.profile && last.until > now) return last.request;
-      const request = readOverview(owner, now);
-      last = { profile: owner.profile, until: now + 45_000, request };
-      return request;
+      if (last?.profile === owner.profile && (last.until === undefined || (!force && last.until > now))) return last.request;
+      const entry: CachedOverview = { profile: owner.profile, request: readOverview(owner, now) };
+      last = entry;
+      try {
+        const result = await entry.request;
+        if ([result.started, result.pending, result.handled].every((queue) => queue && !queue.partial)) {
+          entry.until = Date.now() + 45_000;
+        } else if (last === entry) last = undefined;
+        return result;
+      } catch (error) {
+        if (last === entry) last = undefined;
+        throw error;
+      }
     },
     async list(kind: OverviewKind, index: number, period?: OverviewPeriod): Promise<OverviewRecords> {
       const owner = await account();

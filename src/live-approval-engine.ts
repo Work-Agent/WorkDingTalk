@@ -1,5 +1,5 @@
 import { definePlugin, type PluginResourceGroup } from '@work-studio/sdk';
-import { overviewRef, pendingRef, submittedRef } from './approval.js';
+import { overviewRef, pendingRef, relatedRef, submittedRef } from './approval.js';
 import { makeApprovalBatch } from './batch.js';
 import { batchCommands } from './batch-commands.js';
 import { batchPrefix } from './batch-contract.js';
@@ -46,10 +46,8 @@ const approvalsGroup: PluginResourceGroup = {
     fields: [{ key: 'title', type: 'text' }, { key: 'badge', type: 'count' }] },
   source: { type: 'custom', provider: () => [
     { key: overviewRef, type: 'item', title: '流程总览', meta: { ref: overviewRef }, actions: ['open'] },
-    ...(Number(approvalFolderBadge(pendingRef)) > 0 ? [
-      { key: pendingRef, type: 'item' as const, title: '待我处理', badge: approvalFolderBadge(pendingRef), meta: { ref: pendingRef }, actions: ['open'] },
-    ] : []),
     { key: submittedRef, type: 'item', title: '我发起的', badge: approvalFolderBadge(submittedRef), meta: { ref: submittedRef }, actions: ['open'] },
+    { key: relatedRef, type: 'item', title: '与我相关', badge: approvalFolderBadge(pendingRef), meta: { ref: relatedRef }, actions: ['open'] },
   ] },
 };
 
@@ -80,7 +78,7 @@ export const workstudio = definePlugin({
         } : root);
       },
       async read(ref, options) {
-        if (ref === overviewRef || overviewRecordsView(ref)) return [];
+        if (ref === overviewRef || ref === relatedRef || overviewRecordsView(ref)) return [];
         if (ref.startsWith(batchPrefix)) return withApprovalAccount(async () => [activeBatch().view(ref)]);
         if (ref.startsWith(applicationPrefix)) {
           return withApprovalAccount(async () => {
@@ -154,7 +152,7 @@ export const workstudio = definePlugin({
       ...singleReviewCommands(activeSingleReview),
       'dingtalk-oa.approvalOverview': {
         expose: { agent: false },
-        summary: '读取本人发起流程和钉钉分配的待办',
+        summary: '读取本人发起、待处理和已处理的流程',
         args: { refresh: { type: 'string' } },
         async run({ refresh }) { return activeOverview().overview(refresh === 'true'); },
       },

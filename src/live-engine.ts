@@ -456,12 +456,17 @@ export const workstudio = definePlugin({
     'dingtalk-oa.authorize': {
       expose: { agent: false },
       summary: '创建钉钉设备授权链接',
-      args: {},
-      run: () => changeAccount(() => reader().authorize(() => {
-        clearAccountData();
-        scope?.events.emit('accountChanged');
-        refreshFolderTotals();
-      })),
+      args: { current: { type: 'boolean' } },
+      run: ({ current }) => changeAccount(async () => {
+        const client = reader();
+        const profile = current === true ? (await client.connection()).profile?.profile : undefined;
+        if (current === true && !profile) throw new Error('未找到当前钉钉账号，请重新连接钉钉。');
+        return client.authorize(() => {
+          clearAccountData();
+          scope?.events.emit('accountChanged');
+          refreshFolderTotals();
+        }, profile);
+      }),
     },
     'dingtalk-oa.profiles': {
       expose: { agent: false },
