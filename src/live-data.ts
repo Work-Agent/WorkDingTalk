@@ -1,4 +1,5 @@
-import { object } from './dws.js';
+import { object, type DingTalkReader } from './dws.js';
+import { approvalReadDenied, approvalReadUnconfirmed, needsDingTalkReauthorization } from './dingtalk-read-status.js';
 
 export type Field = { label: string; value: string };
 export type Pending = {
@@ -28,6 +29,56 @@ export function records(value: unknown, depth = 0): Record<string, unknown>[] {
 }
 
 const instanceKeys = ['processInstanceId', 'process_instance_id', 'instanceId', 'processInstanceIdStr'];
+const accountPart = /^[A-Za-z0-9_-]{1,160}$/;
+const shanghaiDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
+const employeeApprovalSources = ['list-pending', 'list-submitted', 'list-executed', 'list-cc'] as const;
+
+export async function currentApprovalAccount(client: Pick<DingTalkReader, 'account'>) {
+  const { authenticated, corp_id, user_id } = await client.account();
+  if (authenticated !== true || typeof corp_id !== 'string' || typeof user_id !== 'string'
+    || !accountPart.test(corp_id) || !accountPart.test(user_id)) {
+    throw new Error('请先连接钉钉并选择组织。');
+  }
+  return { profile: corp_id + ':' + user_id, id: user_id };
+}
+
+export async function readEmployeeApproval(client: Pick<DingTalkReader, 'detail' | 'list'>, profile: string, id: string) {
+  // The per-user detail lookup can return unrelated orders. Use its metadata only to narrow the employee-list queries.
+  const payload = await client.detail(id, profile);
+  const detail = object(payload.result);
+  if (detail?.processInstanceId !== id) throw new Error(approvalReadDenied);
+  const created = valueAt(detail, ['createTime']);
+  const timestamp = created && /^\d{13}$/.test(created) ? Number(created) : Date.parse(created ?? '');
+  const day = Number.isFinite(timestamp) ? shanghaiDate.format(timestamp) : undefined;
+  const originatorId = valueAt(detail, ['originatorUserid', 'originatorUserId']);
+  const options = { profile, createdFrom: day, originatorId };
+
+  const results = await Promise.allSettled(employeeApprovalSources.map(async (source) => {
+    // DingTalk caps each list query at 200 results. A direct link narrows the search to its applicant and date.
+    for (let page = 1; page <= 10; page++) {
+      const response = await client.list(source, '', page, day, options);
+      const result = object(response.result);
+      if (response.success === false || response.ok === false || !Array.isArray(result?.values)) break;
+      for (const value of result.values) {
+        const row = object(value);
+        if (row && valueAt(row, instanceKeys) === id) return row;
+      }
+      if (result.hasMore === false || (response.success === true && result.hasMore === undefined && !result.values.length)) return;
+      if (result.hasMore !== true || !result.values.length) break;
+    }
+    throw new Error(approvalReadUnconfirmed);
+  }));
+  for (const result of results) {
+    if (result.status === 'fulfilled' && result.value) return { payload, detail, row: result.value };
+  }
+  for (const result of results) {
+    if (result.status === 'rejected' && needsDingTalkReauthorization(result.reason)) throw result.reason;
+  }
+  if (results.some((result) => result.status === 'rejected')) {
+    throw new Error(approvalReadUnconfirmed);
+  }
+  throw new Error(approvalReadDenied);
+}
 
 const summaryEntities: Record<string, string> = {
   '&amp;': '&', '&nbsp;': ' ', '&quot;': '"', '&#39;': "'", '&apos;': "'", '&lt;': '<', '&gt;': '>',

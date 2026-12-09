@@ -8,7 +8,8 @@ import { randomUUID } from 'node:crypto';
 import { definePlugin, type Item, type PluginCommand, type PluginResourceGroup, type PluginScope, type ResourceAdapter } from '@work-studio/sdk';
 import { copiedRef, domain, pendingRef, reviewRef, submittedRef } from './approval.js';
 import { DingTalkReader, object } from './dws.js';
-import { approvalDetail, approvalIdFromLink, approvalPageAfterLimit, approvalRecords, attachmentUrl, pendingRows, type Pending } from './live-data.js';
+import { approvalDetail, approvalIdFromLink, approvalPageAfterLimit, approvalRecords, attachmentUrl, currentApprovalAccount,
+  pendingRows, readEmployeeApproval, type Pending } from './live-data.js';
 import { reviewReport, reviewRow, type ReviewReport, type ReviewRow, type ReviewRules } from './review.js';
 import { attachmentPosition, attachmentPrefix, attachmentViewRef, findQuotedPassage, parseAttachmentPosition, splitAttachmentView } from './attachment-position.js';
 
@@ -63,6 +64,7 @@ function clearAccountData(): void {
 
 export async function withApprovalAccount<T>(run: () => Promise<T>, writes = false): Promise<T> {
   if (switching || reader().authorizing) throw new Error('正在切换钉钉账号，请稍后重试。');
+  if (reader().requiresAccountChoice) throw new Error('刚才授权的是另一个钉钉账号，请先在插件里确认要使用的账号。');
   const request = Promise.resolve().then(run);
   accountRequests.add(request);
   if (writes) pendingWrites.add(request);
@@ -210,21 +212,10 @@ async function snapshot(ref: string): Promise<Array<Root | Document | File | Rev
   if (ref === reviewRef) return review ? [review] : [];
   if (isFolder(ref) || !ref) return [list(ref || pendingRef)];
   const entry = findInstance(ref);
-  const payload = await reader().detail(entry.id);
-  if (object(payload.result)?.processInstanceId !== entry.id) {
-    throw new Error('钉钉未向当前账号返回这张单的详情。');
-  }
-  let detail = approvalDetail(payload, entry);
-  if (detail.title === '钉钉审批单' && !opened.has(ref)) {
-    for (const folder of folders) {
-      const rows = await reader().list(folder.source, '', 1).then(pendingRows).catch(() => []);
-      const match = rows.find((row) => row.id === entry.id);
-      if (!match) continue;
-      opened.set(ref, match);
-      detail = { ...detail, title: match.title };
-      break;
-    }
-  }
+  const client = reader();
+  const { profile } = await currentApprovalAccount(client);
+  const { payload, row } = await readEmployeeApproval(client, profile, entry.id);
+  const detail = approvalDetail(payload, pendingRows(row)[0] ?? entry);
   return [
     { type: 'document', locator: 'dingtalk-oa:document', title: detail.title, status: detail.status, fields: detail.fields },
     ...detail.attachments.map((file): File => ({
@@ -459,7 +450,7 @@ export const workstudio = definePlugin({
       args: { current: { type: 'boolean' } },
       run: ({ current }) => changeAccount(async () => {
         const client = reader();
-        const profile = current === true ? (await client.connection()).profile?.profile : undefined;
+        const profile = current === true ? (await client.connection()).profile : undefined;
         if (current === true && !profile) throw new Error('未找到当前钉钉账号，请重新连接钉钉。');
         return client.authorize(() => {
           clearAccountData();

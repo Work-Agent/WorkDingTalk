@@ -7,7 +7,7 @@ import { batchPrefix, type BatchView } from './batch-contract.js';
 import { renderBatch } from './batch-page.js';
 import { parseAttachmentPosition, splitAttachmentView, type AttachmentPosition } from './attachment-position.js';
 import { overviewRecordsView } from './overview-contract.js';
-import { needsDingTalkReauthorization, reauthorizationRequired } from './dingtalk-read-status.js';
+import { approvalReadDenied, approvalReadUnconfirmed, needsDingTalkReauthorization, reauthorizationRequired } from './dingtalk-read-status.js';
 
 type PendingItem = Pending & { ref: string };
 type Document = { type: 'document'; title: string; status: string; fields: Field[] };
@@ -52,7 +52,9 @@ export async function call<T>(action: string, args: Record<string, unknown> = {}
 
 function fail(error: unknown): void {
   if (showDingTalkReauthorization(error)) return;
-  status.textContent = error instanceof Error ? error.message : '读取失败。';
+  const message = error instanceof Error ? error.message : '读取失败。';
+  if (message === approvalReadDenied || message === approvalReadUnconfirmed) target.replaceChildren();
+  status.textContent = message;
 }
 
 export function showDingTalkReauthorization(error: unknown): boolean {
@@ -60,8 +62,9 @@ export function showDingTalkReauthorization(error: unknown): boolean {
   window.clearTimeout(filterTimer);
   status.textContent = '';
   const panel = node('section', undefined, 'oa-reauth');
-  panel.append(node('h1', '钉钉授权需要更新'), node('p', reauthorizationRequired, 'muted'),
-    button('重新授权当前账号', reauthorizeCurrent, 'primary'));
+  const controls = node('div', undefined, 'actions');
+  controls.append(button('重新授权当前账号', reauthorizeCurrent, 'primary'), button('切换钉钉账号', showAccountDialog));
+  panel.append(node('h1', '钉钉授权需要更新'), node('p', reauthorizationRequired, 'muted'), controls);
   target.replaceChildren(panel);
   return true;
 }
@@ -88,6 +91,7 @@ function renderActions(view: View, container = target): void {
 
 async function showConnection(state: LoginState): Promise<void> {
   window.clearTimeout(authorizationTimer);
+  status.textContent = '';
   if (state.type === 'ready') {
     if (await workspace?.render(ref, target)) {
       status.textContent = '';
@@ -97,9 +101,25 @@ async function showConnection(state: LoginState): Promise<void> {
     return;
   }
 
+  if (state.type === 'mismatch' && state.profile && state.authorizedProfile) {
+    const authorized = state.authorizedProfile;
+    const differentOrganization = state.profile.corpName !== authorized.corpName;
+    const current = [state.profile.userName, differentOrganization ? state.profile.corpName : ''].filter(Boolean).join(' · ') || '当前账号';
+    const scanned = [authorized.userName, differentOrganization ? authorized.corpName : ''].filter(Boolean).join(' · ') || '刚才扫码的账号';
+    const panel = node('section', undefined, 'oa-reauth');
+    const controls = node('div', undefined, 'actions');
+    controls.append(button('继续授权' + current, reauthorizeCurrent, 'primary'), button('切换到' + scanned, async () => {
+      await call('switchProfile', { profile: authorized.profile });
+    }));
+    panel.append(node('h1', '扫码账号与当前账号不同'),
+      node('p', '当前使用 ' + current + '，刚才授权的是 ' + scanned + '。请选择要使用的钉钉账号。', 'muted'), controls);
+    target.replaceChildren(panel);
+    return;
+  }
+
   const header = node('h1', '连接钉钉');
   const guidance = node('p', state.message ?? (state.type === 'waiting'
-    ? '在钉钉授权页选择要读取的组织。'
+    ? (state.profile?.userName ? '请用「' + state.profile.userName + '」扫码，并选择' + (state.profile.corpName ? '「' + state.profile.corpName + '」。' : '原来的组织。') : '在钉钉授权页选择要读取的组织。')
     : '授权后可读取本人待办和选中单据的附件。'), 'muted');
   const controls = node('div', undefined, 'actions');
   if (state.authorizationUrl) controls.append(button('打开钉钉授权页', async () => {
@@ -107,7 +127,7 @@ async function showConnection(state: LoginState): Promise<void> {
     if (!result.ok) throw new Error(result.error.message);
   }, 'primary'));
   else if (state.type !== 'waiting') controls.append(button('获取授权链接', async () => {
-    await showConnection(await call<LoginState>('authorize'));
+    await showConnection(await call<LoginState>('authorize', state.profile ? { current: true } : {}));
   }, 'primary'));
   target.replaceChildren(header, guidance, controls);
 
