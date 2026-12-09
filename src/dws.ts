@@ -6,7 +6,9 @@ import { prepareDwsRuntime } from './dws-runtime.js';
 
 const execute = promisify(execFile);
 
-export type LoginState = { type: 'idle' | 'waiting' | 'ready' | 'failed'; authorizationUrl?: string; message?: string };
+export type DingTalkProfile = { profile: string; userName: string; corpName: string };
+export type LoginState = { type: 'idle' | 'waiting' | 'ready' | 'failed'; authorizationUrl?: string; message?: string; profile?: DingTalkProfile };
+const profileId = /^[A-Za-z0-9_-]{1,160}:[A-Za-z0-9_-]{1,160}$/;
 type ApprovalListOptions = { profile?: string; status?: 'RUNNING' | 'COMPLETED'; finishedFrom?: string; unread?: boolean };
 
 export class DingTalkReader {
@@ -15,6 +17,8 @@ export class DingTalkReader {
   private state: LoginState = { type: 'idle' };
 
   constructor(private readonly directory: string) {}
+
+  get authorizing(): boolean { return this.state.type === 'waiting'; }
 
   async initialize(): Promise<NodeJS.ProcessEnv> {
     if (this.env) return this.env;
@@ -36,7 +40,7 @@ export class DingTalkReader {
     return this.env;
   }
 
-  protected async json(args: string[], write = false): Promise<Record<string, unknown>> {
+  protected async json(args: string[], write = false, readDenial?: (response: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> {
     const env = await this.initialize();
     const binary = await prepareDwsRuntime(this.directory);
     const { stdout } = await execute(binary, [...args, '--format', 'json'], {
@@ -54,6 +58,7 @@ export class DingTalkReader {
         : undefined;
       const code = [serviceCode, nested?.subtype, nested?.type, response?.code]
         .find((value): value is string => typeof value === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(value));
+      if (response && readDenial?.(response)) return { stdout: JSON.stringify(response) };
       if (write) throw new Error('钉钉写入回执未确认' + (code ? '（' + code + '）' : '') + '。请先在钉钉核对，避免重复提交。');
       throw new Error(failure.killed
         ? '读取钉钉超时，请重试。'
@@ -61,7 +66,7 @@ export class DingTalkReader {
     });
 
     const response = parse(stdout);
-    if (!response || response.ok === false || response.success === false) {
+    if (!response || (!readDenial?.(response) && (response.ok === false || response.success === false))) {
       throw new Error(write
         ? '钉钉没有返回成功回执。请核对单据状态后再决定是否重试。'
         : '钉钉返回读取失败，请核对访问权限。');
@@ -72,12 +77,34 @@ export class DingTalkReader {
   async connection(): Promise<LoginState> {
     if (this.state.type === 'waiting') return { ...this.state };
     const status = await this.json(['auth', 'status', '--readonly']);
-    if (status.authenticated === true) return { type: 'ready' };
+    const profile = `${status.corp_id}:${status.user_id}`;
+    if (status.authenticated === true && profileId.test(profile)) {
+      return { type: 'ready', profile: { profile, userName: String(status.user_name ?? ''), corpName: String(status.corp_name ?? '') } };
+    }
     if (this.state.type === 'ready') this.state = { type: 'idle' };
     return { ...this.state };
   }
 
-  async authorize(): Promise<LoginState> {
+  async profiles(): Promise<DingTalkProfile[]> {
+    const { profiles } = await this.json(['profile', 'list']);
+    if (!Array.isArray(profiles)) throw new Error('钉钉没有返回本机授权账号。');
+    return profiles.flatMap((entry) => {
+      const row = object(entry);
+      return row && typeof row.profile === 'string' && profileId.test(row.profile)
+        ? [{ profile: row.profile, userName: String(row.userName ?? ''), corpName: String(row.corpName ?? '') }]
+        : [];
+    });
+  }
+
+  async switchProfile(profile: string): Promise<LoginState> {
+    if (!(await this.profiles()).some((entry) => entry.profile === profile)) throw new Error('请选择本机已授权的钉钉账号。');
+    await this.json(['profile', 'switch', profile]);
+    const state = await this.connection();
+    if (state.type !== 'ready' || state.profile?.profile !== profile) throw new Error('钉钉账号未切换，请重新授权后重试。');
+    return state;
+  }
+
+  async authorize(onFinished?: () => void): Promise<LoginState> {
     const env = await this.initialize();
     const binary = await prepareDwsRuntime(this.directory);
     if (this.login) return { ...this.state };
@@ -101,6 +128,7 @@ export class DingTalkReader {
       this.state = code === 0 ? { type: 'ready' } : {
         type: 'failed', message: '钉钉授权未完成，请确认组织允许 DWS 访问后重试。',
       };
+      onFinished?.();
     });
     return { ...this.state };
   }

@@ -215,19 +215,21 @@ export function makeSingleReview(client: SingleClient, reserve: ReturnType<typeo
       pending.set(confirmationSecret, { owner, id, taskId: task.taskId, recipientId, view, expires: Date.now() + 3 * 60_000 });
       return view;
     },
-    cancel(ref: string, secret: string) {
-      if (pending.get(secret)?.id === instance(ref)) pending.delete(secret);
+    async cancel(ref: string, secret: string) {
+      const intent = pending.get(secret);
+      if (intent?.id === instance(ref) && intent.owner.profile === (await account(client)).profile) pending.delete(secret);
       return { cancelled: true };
     },
     async confirm(ref: string, secret: string): Promise<SingleReviewResult> {
       sweep();
       const intent = pending.get(secret);
       if (!intent || intent.id !== instance(ref)) throw new Error('确认页已失效，请重新核对。');
-      pending.delete(secret);
       const owner = await account(client);
       if (owner.profile !== intent.owner.profile || !await verifyTask(client, owner, intent.id, undefined, intent.taskId)) {
         throw new Error('当前账号或待办状态已变化，请重新打开原单。');
       }
+      if (pending.get(secret) !== intent) throw new Error('确认页已失效，请重新核对。');
+      pending.delete(secret);
       const action = intent.view.action;
       if (intent.view.recipient && await verifyRecipient(owner, intent.view.recipient) !== intent.recipientId) {
         throw new Error('转交对象已变化，请重新核对。');

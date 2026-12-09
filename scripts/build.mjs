@@ -18,6 +18,12 @@ if (live) {
   workstudio.label = approval ? '钉钉审批 · 真实' : test ? '钉钉审批 · 联调' : '钉钉审批 · 只读';
   workstudio.pages.settings = 'dist/index.html';
 }
+if (approval) {
+  const skill = 'skills/dingtalk-oa';
+  workstudio.skills = [skill];
+  await mkdir(join(destination, skill), { recursive: true });
+  await copyFile(join(root, skill, 'SKILL.md'), join(destination, skill, 'SKILL.md'));
+}
 
 let scope = null;
 if (test && process.env.DINGTALK_OA_TEST_SCOPE) {

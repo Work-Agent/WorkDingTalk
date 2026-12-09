@@ -7,23 +7,22 @@ export type OverviewKind = 'handled' | 'active' | 'finished';
 export type ApprovalTimingRow = {
   ref: string;
   title: string;
+  subject?: string;
   status?: string;
   applicant?: string;
+  template?: string;
   submittedAt?: number;
   finishedAt?: number;
   progress?: ApprovalProgress;
 };
 export type ApprovalStep = { node?: string; approver?: string; beganAt?: number };
-export type ApprovalProgress = { readAt: number; submittedAt?: number; steps: ApprovalStep[] };
-export type TimingMetric = { total: number; inspected: number; measured: number; median?: number; partial: boolean };
-type WaitingSummary = { total: number; inspected: number; measured: number; long: number; partial: boolean; rows: ApprovalTimingRow[] };
+export type ApprovalProgress = { readAt: number; submittedAt?: number; steps: ApprovalStep[];
+  completed?: Array<{ node?: string; completedAt: number }> };
+export type FlowQueue = { total: number; long: number; unmeasured: number; partial: boolean; rows: ApprovalTimingRow[] };
 export type ApprovalOverview = {
   readAt: number;
-  pending?: WaitingSummary;
-  active?: WaitingSummary;
-  handled?: TimingMetric;
-  finished?: TimingMetric;
-  unread?: { total: number; partial: boolean };
+  pending?: FlowQueue;
+  started?: FlowQueue & { hasHistory: boolean };
 };
 export type OverviewRecords = { rows: ApprovalTimingRow[]; hasMore: boolean; limited: boolean };
 

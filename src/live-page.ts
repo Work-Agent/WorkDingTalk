@@ -1,6 +1,6 @@
 import '@work-studio/sdk/global';
 import { copiedRef, domain, overviewRef, pendingRef, reviewRef, submittedRef } from './approval.js';
-import type { LoginState } from './dws.js';
+import type { DingTalkProfile, LoginState } from './dws.js';
 import type { Field, Pending } from './live-data.js';
 import type { ReviewReport, ReviewRow } from './review.js';
 import { batchPrefix, type BatchView } from './batch-contract.js';
@@ -24,6 +24,8 @@ const status = document.querySelector<HTMLElement>('#page-status')!;
 let authorizationTimer: number | undefined;
 let filterTimer: number | undefined;
 let stopApprovalUpdates: (() => void) | undefined;
+let accountButton: HTMLButtonElement | undefined;
+let refreshPendingPage: (() => void) | undefined;
 type View = 'pending' | 'submitted' | 'copied' | 'document';
 let afterRender: ((view: View, mount: HTMLElement) => Promise<void>) | undefined;
 let batchEnabled = false;
@@ -101,6 +103,26 @@ async function showConnection(state: LoginState): Promise<void> {
       void call<LoginState>('connection').then(showConnection).catch(fail);
     }, 1200);
   }
+}
+
+async function showAccountDialog(): Promise<void> {
+  const [state, profiles] = await Promise.all([call<LoginState>('connection'), call<DingTalkProfile[]>('profiles')]);
+  const dialog = node('dialog');
+  const accounts = node('div', undefined, 'draft-form');
+  for (const profile of profiles) {
+    const selected = state.profile?.profile === profile.profile;
+    const control = button([profile.userName, profile.corpName, selected ? '当前账号' : ''].filter(Boolean).join(' · '), async () => {
+      await call('switchProfile', { profile: profile.profile });
+    });
+    control.disabled = selected;
+    accounts.append(control);
+  }
+  dialog.append(node('h2', '切换钉钉账号'), accounts, button('授权其他钉钉账号', async () => {
+    await call<LoginState>('authorize');
+  }), button('关闭', async () => { dialog.close(); }));
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  target.append(dialog);
+  dialog.showModal();
 }
 
 function openRow(title: string, rowRef: string) {
@@ -291,12 +313,12 @@ async function showList(): Promise<void> {
     target.replaceChildren(header, filter, openLink, list, footer);
     renderActions('copied');
   }
-  const updates = ref === pendingRef ? watchApprovalEvent('pendingChanged', () => {
+  refreshPendingPage = ref === pendingRef ? () => {
     window.clearTimeout(filterTimer);
     const keyword = openLink.hidden ? filter.value.trim() : requested.keyword;
     void query(keyword, keyword === requested.keyword ? requested.page : 1);
-  }) : undefined;
-  await Promise.all([query('', 1), updates]);
+  } : undefined;
+  await query('', 1);
 }
 
 function appendFields(container: HTMLElement, fields: Field[]): void {
@@ -480,10 +502,26 @@ function stopWatchingApprovals(): void {
   bridge.unsubscribe(domain, 'events');
 }
 
-async function watchApprovalEvent(event: string, refresh: () => void): Promise<void> {
+async function watchApprovalEvents(): Promise<void> {
   stopWatchingApprovals();
   const stop = bridge.onUpdate((update) => {
-    if (update.type === 'event' && update.domain === domain && update.resource === 'events' && update.event === event) refresh();
+    if (update.type !== 'event' || update.domain !== domain || update.resource !== 'events') return;
+    if (update.event === 'accountChanging') {
+      window.clearTimeout(authorizationTimer);
+      window.clearTimeout(filterTimer);
+      target.querySelectorAll('dialog[open]').forEach((dialog) => (dialog as HTMLDialogElement).close());
+      target.hidden = true;
+      target.replaceChildren();
+      status.textContent = '正在切换钉钉账号…';
+    } else if (update.event === 'accountChanged') {
+      window.location.reload();
+    } else if (ref === reviewRef && update.event === 'listChanged' && !target.hidden) {
+      void showReview().catch(fail);
+    } else if (ref === overviewRef && update.event === 'overviewChanged' && !target.hidden) {
+      reloadApprovalPage();
+    } else if (update.event === 'pendingChanged' && !target.hidden) {
+      refreshPendingPage?.();
+    }
   });
   stopApprovalUpdates = stop;
   try { await bridge.subscribe(domain, 'events'); }
@@ -494,6 +532,15 @@ async function watchApprovalEvent(event: string, refresh: () => void): Promise<v
 }
 
 async function start(): Promise<void> {
+  if (accountButton) {
+    const state = await call<LoginState>('connection');
+    accountButton.textContent = state.profile?.userName ? '钉钉 · ' + state.profile.userName : '切换钉钉账号';
+    accountButton.hidden = state.type !== 'ready';
+    if (state.type !== 'ready') {
+      await showConnection(state);
+      return;
+    }
+  }
   if (await renderSpecial?.(ref, target)) {
     status.textContent = '';
     return;
@@ -505,12 +552,10 @@ async function start(): Promise<void> {
     return;
   }
   if (ref === reviewRef) {
-    await watchApprovalEvent('listChanged', () => { void showReview().catch(fail); });
     await showReview();
     return;
   }
   if (ref === pendingRef || ref === submittedRef || ref === copiedRef || (workspace && (ref === overviewRef || overviewRecordsView(ref)))) {
-    if (ref === overviewRef) await watchApprovalEvent('overviewChanged', reloadApprovalPage);
     await showConnection(await call<LoginState>('connection'));
     return;
   }
@@ -535,5 +580,13 @@ export function startLivePage(actions?: typeof afterRender, enableBatch = false,
   workspace = approvalWorkspace;
   if (workspace && !params.get('ref')) ref = overviewRef;
   workspace?.navigate(ref);
-  void start().catch(fail);
+  const header = workspace ? document.querySelector('.page-context') : null;
+  if (header) {
+    accountButton = button('切换钉钉账号', showAccountDialog);
+    accountButton.classList.add('oa-account');
+    accountButton.setAttribute('aria-label', '切换钉钉账号');
+    accountButton.hidden = true;
+    header.append(accountButton);
+  }
+  void watchApprovalEvents().then(start).catch(fail);
 }
