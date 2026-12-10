@@ -1,6 +1,6 @@
 {
   "name": "workstudio-dingtalk-oa",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "private": true,
   "type": "module",
   "description": "WorkStudio 钉钉审批插件",
