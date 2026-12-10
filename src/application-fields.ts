@@ -136,7 +136,7 @@ function fieldValue(field: ApplicationField, raw: unknown, complete: boolean): A
   if (input === 'repair') return repairValues(raw, complete);
   if (input === 'image' || input === 'attachment') {
     const values = strings(raw);
-    if (!values || values.length > field.fileLimit! || values.some((id) => !/^upload:[a-f0-9-]{36}$/.test(id))) return invalid();
+    if (!values || values.length > field.fileLimit! || values.some((id) => !/^file:[a-f0-9-]{36}$/.test(id))) return invalid();
     return [...new Set(values)];
   }
   if (input === 'unavailable') fail(field, field.reason ?? '需在钉钉填写');

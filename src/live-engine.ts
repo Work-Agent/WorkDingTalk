@@ -95,7 +95,7 @@ async function changeAccount<T>(run: () => Promise<T>): Promise<T> {
 }
 
 const accountCommands = new Set(['connection', 'authorize', 'profiles', 'switchProfile']);
-const writeCommands = new Set(['confirmApplication', 'confirmSingleReview', 'confirmBatchApproval', 'confirmTestAction', 'saveAttachment', 'uploadApplicationFile']);
+const writeCommands = new Set(['confirmApplication', 'confirmSingleReview', 'confirmBatchApproval', 'confirmTestAction', 'saveAttachment']);
 
 export function guardApprovalCommands<T extends Record<string, PluginCommand>>(commands: T): T {
   for (const [name, command] of Object.entries(commands)) {

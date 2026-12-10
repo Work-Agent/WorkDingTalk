@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -1302,29 +1302,20 @@ test('outside and time correction use the current employee attendance rules and 
   await app.cancel(repair.ref, ready.revision);
 });
 
-test('application attachments and images only accept stage receipts from the same draft and field', async () => {
-  const bundle = join(directory, 'application-upload-binding.mjs');
+test('application files are staged locally and cleared when removed, cancelled, or submitted', async () => {
+  const bundle = join(directory, 'application-files.mjs');
   await build({ entryPoints: ['src/application.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
   const { makeApplications } = await import(pathToFileURL(bundle).href);
-  const uploadBundle = join(directory, 'application-file-staging.mjs');
-  await build({ entryPoints: ['src/application-files.ts'], outfile: uploadBundle, bundle: true, format: 'esm', platform: 'node' });
-  const { stageApplicationUpload } = await import(pathToFileURL(uploadBundle).href);
+  const tempDir = await mkdtemp(join(directory, 'staged-files-'));
   const tokenFile = join(directory, 'selected-image-token');
-  await writeFile(tokenFile, 'fixture bytes');
-  const scope = { tempDir: directory, files: { resolveInput(token) { assert.equal(token, 'in:fixture-image'); return tokenFile; } } };
-  let temporary;
-  const staged = await stageApplicationUpload(scope, 'image', 'in:fixture-image', '联调.png', async (path, name) => {
-    temporary = path;
-    assert.equal(basename(path), '联调.png');
-    assert.equal(name, '联调.png');
-    assert.equal(await readFile(path, 'utf8'), 'fixture bytes');
-    return { data: { mediaIdV2: 'media-test' } };
-  });
-  assert.equal(staged.value, 'media-test');
-  await assert.rejects(readFile(temporary), { code: 'ENOENT' });
+  await writeFile(tokenFile, 'image bytes');
   const code = 'PROC-files';
-  const attachment = { fileId: 'id', spaceId: 'space', fileName: '证据.pdf', fileSize: '42', fileType: 'pdf' };
-  let forecasts = 0;
+  const attachment = { fileId: 'id', spaceId: 'space', fileName: '证据.pdf', fileSize: '13', fileType: 'pdf' };
+  const operations = [];
+  const forecasts = [];
+  const uploadedPaths = [];
+  let imageFails = true;
+  let routedManager = '主管';
   const app = makeApplications({
     async account() { return { authenticated: true, corp_id: 'org', user_id: 'employee' }; },
     async forms() { return { result: { hasMore: false, processCodeList: [{ processCode: code, processName: '附件审批' }] } }; },
@@ -1334,28 +1325,95 @@ test('application attachments and images only accept stage receipts from the sam
       { componentName: 'DDPhotoField', props: { label: '图片' } },
     ] } }; },
     async forecast(_, request) {
-      forecasts++;
-      assert.deepEqual(request.formComponentValues.map(({name,value}) => [name,JSON.parse(value)]), [['材料',[attachment]],['图片',['dingtalk-media']]]);
-      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [{ activityType: 'approver', activityName: '主管审批', activityActioners: [{ name: '主管', emplId: 'manager' }] }] } };
+      const fields = request.formComponentValues.map(({name,value}) => [name,JSON.parse(value)]);
+      forecasts.push(fields);
+      const manager = fields.some(([field]) => field === '图片') ? '材料主管' : routedManager;
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [
+        { activityType: 'approver', activityName: '主管审批', activityActioners: [{ name: manager, emplId: manager === '主管' ? 'first' : 'second' }] },
+      ] } };
     },
-    async create() { assert.fail('验收到核对页'); },
-  }, () => {}, async (profile, type, token, name) => {
-    assert.equal(profile, 'org:employee');
-    assert.match(token, /^in:/);
-    return { type, name, value: type === 'attachment' ? attachment : 'dingtalk-media' };
+    async create(_, request) {
+      operations.push('create');
+      assert.deepEqual(request.formComponentValues.map(({name,value}) => [name,JSON.parse(value)]),
+        [['材料',[attachment]],['图片',['dingtalk-media']]]);
+      return { success: true, result: 'created-instance' };
+    },
+    async instance() { return { result: { processInstanceId: 'created-instance', processCode: code } }; },
+  }, () => {}, {
+    tempDir,
+    resolveInput(token) { assert.equal(token, 'in:fixture-image'); return tokenFile; },
+    async upload(profile, type, path, name) {
+      assert.equal(profile, 'org:employee');
+      assert.equal(basename(path), name);
+      assert.equal(await readFile(path, 'utf8'), type === 'attachment' ? 'document bytes' : 'image bytes');
+      operations.push(type);
+      uploadedPaths.push(path);
+      if (type === 'attachment') return { data: attachment };
+      if (imageFails) throw new Error('upload failed');
+      return { data: { mediaIdV2: 'dingtalk-media' } };
+    },
   });
-  const {ref} = await app.prepare(code, {}, '');
-  const doc = await app.upload(ref, 0, '材料', 'in:fixture-file', '证据.pdf');
-  const image = await app.upload(ref, 0, '图片', 'in:fixture-image', '图片.png');
+  async function prepare() {
+    const { ref, missing } = await app.prepare(code, {}, '', undefined, {
+      refs: ['materials/证据.pdf'],
+      async read(ref) { assert.equal(ref, 'materials/证据.pdf'); return Buffer.from('document bytes'); },
+    });
+    assert.deepEqual(missing, []);
+    return app.view(ref);
+  }
+
+  const draft = await prepare();
+  const { ref } = draft;
+  const [doc] = draft.values.材料;
+  assert.equal(draft.fileNames[doc], '证据.pdf');
+  const image = await app.addFile(ref, 0, '图片', 'in:fixture-image', '图片.png');
   const other = await app.prepare(code, {}, '');
-  await assert.rejects(app.preview(other.ref, 0, { 材料: [doc.id] }, '42', {}), /重新上传/);
-  await assert.rejects(app.preview(ref, 0, { 材料: [image.id] }, '42', {}), /重新上传/);
-  assert.equal(forecasts, 0);
-  const result = await app.preview(ref, 0, { 材料: [doc.id], 图片: [image.id] }, '42', {});
-  assert.equal(result.phase, 'ready');
-  assert.equal(result.uploadNames[doc.id], '证据.pdf');
-  assert.equal(forecasts, 1);
-  await app.cancel(ref,result.revision);
+  await assert.rejects(app.preview(other.ref, 0, { 材料: [doc] }, '42', {}), /重新添加/);
+  await assert.rejects(app.preview(ref, 0, { 材料: [image.id] }, '42', {}), /重新添加/);
+  const values = { 材料: [doc], 图片: [image.id] };
+  const preview = await app.preview(ref, 0, values, '42', {});
+  assert.equal(preview.phase, 'ready');
+  assert.equal(preview.fileNames[image.id], '图片.png');
+  assert.deepEqual(forecasts, [[]]);
+  assert.deepEqual(operations, []);
+
+  routedManager = '新主管';
+  const stale = await app.confirm(ref, preview.revision);
+  assert.match(stale.message, /审批路径已变化/);
+  assert.deepEqual(operations, []);
+  routedManager = '主管';
+  const refresh = await app.preview(ref, stale.revision, values, '42', {});
+  const failed = await app.confirm(ref, refresh.revision);
+  assert.equal(failed.phase, 'editing');
+  assert.match(failed.message, /图片.png/);
+  assert.deepEqual(failed.values, values);
+  assert.deepEqual(operations, ['attachment', 'image']);
+
+  imageFails = false;
+  const retry = await app.preview(ref, failed.revision, values, '42', {});
+  assert.deepEqual(forecasts.at(-1), [['材料', [attachment]]]);
+  const changed = await app.confirm(ref, retry.revision);
+  assert.equal(changed.phase, 'ready');
+  assert.match(changed.message, /重新核对并确认/);
+  assert.deepEqual(changed.review.lines, ['主管审批 · 材料主管']);
+  assert.deepEqual(operations, ['attachment', 'image', 'image']);
+  const submitted = await app.confirm(ref, changed.revision);
+  assert.equal(submitted.phase, 'submitted');
+  assert.deepEqual(operations, ['attachment', 'image', 'image', 'create']);
+  await Promise.all(uploadedPaths.map((path) => assert.rejects(readFile(path), { code: 'ENOENT' })));
+
+  await app.cancel(other.ref, 0);
+  const discard = await prepare();
+  const discardId = discard.values.材料[0];
+  const discarded = await app.addFile(discard.ref, 0, '图片', 'in:fixture-image', '取消.png');
+  await app.removeFile(discard.ref, 0, discardId);
+  const pending = await app.view(discard.ref);
+  assert.deepEqual(pending.values.材料, []);
+  assert.equal(pending.fileNames[discardId], undefined);
+  assert.equal(pending.fileNames[discarded.id], '取消.png');
+  await app.cancel(discard.ref, 0);
+  assert.deepEqual(await readdir(tempDir), []);
+  assert.deepEqual(operations, ['attachment', 'image', 'image', 'create']);
 });
 
 test('trip timing reminders follow the current neighboring periods and leave the draft untouched', async () => {

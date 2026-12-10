@@ -14,7 +14,8 @@ import { leaveTemplateApprovers } from './application-leave-route.js';
 import { leaveChoices, leaveDuration, leaveRange } from './application-leave.js';
 import { checkValues, fieldDefaults, formFields, required } from './application-fields.js';
 import { gooutRequest, gooutReview, repairPlans, repairWire } from './application-attendance.js';
-import { stageApplicationUpload, type ApplicationUpload, type UploadType } from './application-files.js';
+import { conversationFiles, discardApplicationFile, fileDestination, isFileField, stageApplicationFile, uploadApplicationFile,
+  type ApplicationUpload, type FileField, type StagedFile, type UploadType } from './application-files.js';
 import { tripPreview } from './application-trip.js';
 
 type Account = { profile: string; corpId: string; corpName: string; userId: string };
@@ -23,9 +24,15 @@ type WireValue = { name: string; value: string | number; id?: string; extValue?:
 type OvertimeReview = { key: string; rule: OvertimeRule; quote: OvertimeQuote; wire?: WireValue };
 type Submission = { processCode: string; deptId: number; formComponentValues: WireValue[];
   targetSelectActioners?: Array<{ actionerKey: string; actionerStaffIds: string[] }> };
-type DraftEntry = { owner: string; expires: number; view: ApplicationDraft;
+type DraftFile = StagedFile & { field: string; receipt?: ApplicationUpload };
+type ApplicationFiles = {
+  tempDir: string;
+  resolveInput(token: string): string;
+  upload(profile: string, type: UploadType, path: string, name: string): Promise<unknown>;
+};
+type DraftEntry = { owner: string; expires: number; view: ApplicationDraft; expiryTimer?: NodeJS.Timeout;
   intent?: { request: Submission; stamp: string }; overtime?: OvertimeReview;
-  uploads: Map<string, ApplicationUpload & { field: string }> };
+  files: Map<string, DraftFile>; fileVersion: number };
 
 const lifetime = 30 * 60_000;
 const validCode = /^PROC-[A-Za-z0-9_-]+$/;
@@ -187,7 +194,7 @@ function routeFrom(response: unknown) {
 }
 
 export function makeApplications(client: Client, created: (item: NonNullable<ApplicationDraft['instance']>) => void,
-  upload?: (profile: string, type: UploadType, token: string, name: string) => Promise<ApplicationUpload>) {
+  fileAccess?: ApplicationFiles) {
   const drafts = new Map<string, DraftEntry>();
   let catalog: { owner: string; until: number; templates: Promise<ApplicationTemplate[]> } | undefined;
   const departmentChoices = new Map<string, string>();
@@ -250,9 +257,21 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       fields, ...(types ? { leaveTypes: types } : {}) };
   }
 
+  async function discardFiles(entry: DraftEntry) {
+    const files = [...entry.files.values()];
+    entry.files.clear();
+    await Promise.allSettled(files.map(discardApplicationFile));
+  }
+
+  async function discardDraft(ref: string, entry: DraftEntry) {
+    drafts.delete(ref);
+    clearTimeout(entry.expiryTimer);
+    await discardFiles(entry);
+  }
+
   function cleanExpired() {
     for (const [ref, entry] of drafts) {
-      if (entry.expires <= Date.now() && entry.view.phase !== 'submitting') drafts.delete(ref);
+      if (entry.expires <= Date.now() && entry.view.phase !== 'submitting') void discardDraft(ref, entry);
     }
   }
 
@@ -269,13 +288,47 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     }
   }
 
+  function fileIds(values: ApplicationValues, field: string): string[] {
+    return (values[field] as string[] | undefined) ?? [];
+  }
+
+  function fileSelections(fields: FileField[], values: ApplicationValues, files: DraftEntry['files']) {
+    return fields.map((field) => {
+      const ids = fileIds(values, field.name);
+      const selected = ids.map((id) => {
+        const file = files.get(id);
+        if (!file || file.field !== field.name) throw new Error('请从此草稿重新添加「' + field.name + '」。');
+        return file;
+      });
+      return { field, ids, selected };
+    });
+  }
+
+  function checkFileLimit(entry: DraftEntry, field: FileField) {
+    if (entry.files.size >= 100) throw new Error('当前草稿最多可添加 100 个文件。');
+    if (fileIds(entry.view.values, field.name).length >= field.fileLimit!) {
+      throw new Error('「' + field.name + '」最多可添加 ' + field.fileLimit + ' 个文件。');
+    }
+  }
+
+  function addDraftFile(entry: DraftEntry, field: FileField, file: StagedFile) {
+    const id = 'file:' + randomUUID();
+    entry.files.set(id, { ...file, field: field.name });
+    entry.fileVersion++;
+    entry.intent = undefined;
+    entry.view = { ...entry.view, phase: 'editing', values: {
+      ...entry.view.values, [field.name]: [...fileIds(entry.view.values, field.name), id],
+    }, fileNames: { ...entry.view.fileNames, [id]: file.name } };
+    return { id, name: file.name };
+  }
+
   async function resolvePerson(owner: Account, applicant: string, name: string): Promise<string> {
     if (name === applicant || name === '本人' || name === '我') return owner.userId;
     return resolveOrganizationPerson(client, owner, name);
   }
 
   async function wireValues(owner: Account, form: ApplicationForm, fields: ApplicationField[], values: ApplicationValues,
-    uploads: DraftEntry['uploads']): Promise<WireValue[]> {
+    fileValues: ReadonlyMap<string, string>): Promise<WireValue[]> {
     const wire = async (field: ApplicationField, value: ApplicationValue): Promise<string> => {
       if (field.input === 'person') return JSON.stringify(await Promise.all((value as string[])
         .map((name) => resolvePerson(owner, form.applicant, name))));
@@ -284,14 +337,8 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
         return Array.isArray(value) ? JSON.stringify((value as string[]).map(resolve)) : resolve(value);
       }
       if (field.input === 'table') return JSON.stringify(await Promise.all((value as Array<Record<string, string | string[]>>)
-        .map((row) => wireValues(owner, form, field.children!, row, uploads))));
-      if (field.input === 'image' || field.input === 'attachment') {
-        return JSON.stringify((value as string[]).map((id) => {
-          const receipt = uploads.get(id);
-          if (!receipt || receipt.field !== field.name || receipt.type !== field.input) throw new Error('请从此草稿重新上传「' + field.name + '」。');
-          return receipt.value;
-        }));
-      }
+        .map((row) => wireValues(owner, form, field.children!, row, fileValues))));
+      if (isFileField(field)) return fileValues.get(field.name)!;
       if (field.input === 'related') {
         const detail = object((await client.instance(owner.profile, value as string)).result);
         if (detail?.processInstanceId !== value) throw new Error('无法核验关联审批单「' + value + '」。');
@@ -299,7 +346,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       return typeof value === 'string' ? value : JSON.stringify(value);
     };
     return Promise.all(fields.filter(({ name, input, trip }) => !trip && !['overtime', 'leave', 'goout', 'repair'].includes(input)
-      && Object.hasOwn(values, name)).map(async (field) => ({
+      && Object.hasOwn(values, name)).filter((field) => !isFileField(field) || fileValues.has(field.name)).map(async (field) => ({
       ...(field.tripControl ? { id: field.tripControl.id } : {}), name: field.name, value: await wire(field, values[field.name]!),
     })));
   }
@@ -330,14 +377,18 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     return { wire, leavePreview, durations: [duration.days, duration.hours], leaveCode: id };
   }
 
-  async function verify(owner: Account, view: ApplicationDraft, selectedPeople: unknown, uploads: DraftEntry['uploads'], overtime?: OvertimeReview) {
+  async function verify(owner: Account, view: ApplicationDraft, selectedPeople: unknown, files: DraftEntry['files'], overtime?: OvertimeReview) {
     const current = await formFor(owner, view.template.code, false);
     if (current.applicant !== view.applicant || current.template.title !== view.template.title
       || JSON.stringify(current.fields) !== JSON.stringify(view.fields)) throw new Error('钉钉模板或账号资料已更新，请重新填写。');
     if (blockingFields(current.fields).length) throw new Error('这份申请含需要在钉钉处理的必填字段。');
     const dept = matchingDepartment(current.departments, view.department);
     const values = checkValues(current.fields, view.values, true);
-    const formComponentValues = await wireValues(owner, current, current.fields, values, uploads);
+    const selections = fileSelections(current.fields.filter(isFileField), values, files);
+    const fileValues = new Map(selections.flatMap(({ field, selected }) =>
+      selected.length && selected.every((file) => file.receipt !== undefined)
+        ? [[field.name, JSON.stringify(selected.map(({ receipt }) => receipt))] as const] : []));
+    const formComponentValues = await wireValues(owner, current, current.fields, values, fileValues);
     const tripFields = current.fields.filter((field) => field.trip);
     if (tripFields.length > 1) throw new Error('当前钉钉模板有多个商旅行程控件，无法核对。');
     const trip = tripFields[0] && await tripPreview(tripFields[0], values,
@@ -457,11 +508,11 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     }
     // The forecast accepts the itinerary fields, while native submission also needs merchant city records.
     if (tripReview) return { review, tripReview };
-    const stableRequest = { ...request, formComponentValues: formComponentValues.map((field) =>
+    const stableRequest = { ...request, formComponentValues: formComponentValues.filter(({ name }) => !fileValues.has(name)).map((field) =>
       field === leave?.wire || field.id === attendance?.goout?.duration.id && goout
         ? { id: field.id, name: field.name, value: field.value } : field) };
     const stamp = JSON.stringify([stableRequest, dept.name, route.stamps, review.people, overtime?.rule.stamp,
-      leave && [leave.leaveCode, leave.durations], goout?.stamp]);
+      leave && [leave.leaveCode, leave.durations], goout?.stamp, selections.map(({ field, ids }) => [field.name, ids])]);
     return { review, leavePreview, attendanceReview, intent: { request, stamp } };
   }
 
@@ -549,7 +600,12 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       return { templates: exact.length ? exact : all.filter((item) => normalizeTemplate(item.title + item.category).includes(normalized)) };
     },
     async form(code: string) { return formFor(await account(), code); },
-    async prepare(code: string, raw: unknown, department: string, people?: unknown) {
+    async clearDrafts() {
+      await Promise.all([...drafts].filter(([, entry]) => entry.view.phase !== 'submitting')
+        .map(([ref, entry]) => discardDraft(ref, entry)));
+    },
+    async prepare(code: string, raw: unknown, department: string, people?: unknown,
+      attachments?: { refs: unknown; read: (ref: string) => Promise<Uint8Array> }) {
       const specified = people === undefined ? undefined : object(people);
       if (people !== undefined && (!specified || Object.values(specified).some((names) =>
         !Array.isArray(names) || names.some((name) => typeof name !== 'string')))) {
@@ -565,38 +621,84 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       const ref = applicationPrefix + randomUUID();
       const view: ApplicationDraft = { ...form, ref, department: dept?.id ?? '', revision: 0, phase: 'editing', values,
         ...(requestedPeople ? { requestedPeople } : {}) };
-      drafts.set(ref, { owner: owner.profile, view, expires: Date.now() + lifetime, uploads: new Map() });
-      return { ref, title: form.template.title, missing: form.fields.filter((field) => field.required && !Object.hasOwn(values, field.name))
-        .map(({ name }) => name), blocked: blockingFields(form.fields).map(({ name }) => name), departmentNeeded: !view.department };
+      const entry: DraftEntry = { owner: owner.profile, view, expires: Date.now() + lifetime, files: new Map(), fileVersion: 0 };
+      if (attachments) {
+        if (!fileAccess) throw new Error('工作台暂未提供审批文件导入。');
+        const fields = form.fields.filter(isFileField);
+        const skipped: string[] = [];
+        for (const { ref, name, field } of conversationFiles(attachments.refs)) {
+          const target = fileDestination(fields, name, field);
+          try {
+            if (!target) throw new Error('请选择表单中的图片或附件栏。');
+            checkFileLimit(entry, target);
+            const file = await stageApplicationFile(fileAccess.tempDir, target.input, name, await attachments.read(ref).catch(() => {
+              throw new Error('无法读取对话原文件。');
+            }));
+            addDraftFile(entry, target, file);
+          } catch (error) {
+            skipped.push(name + '（' + (error instanceof Error ? error.message : '读取失败') + '）');
+          }
+        }
+        if (skipped.length) entry.view.message = '未带入以下文件，请在表单中补选或调整字段：' + skipped.join('、');
+      }
+      if (drafts.size >= 40) {
+        await discardFiles(entry);
+        throw new Error('临时表单过多，请先关闭几份再试。');
+      }
+      drafts.set(ref, entry);
+      entry.expiryTimer = setTimeout(cleanExpired, Math.max(0, entry.expires - Date.now())).unref();
+      return { ref, title: form.template.title, missing: form.fields.filter((field) => field.required && !Object.hasOwn(entry.view.values, field.name))
+        .map(({ name }) => name), blocked: blockingFields(form.fields).map(({ name }) => name), departmentNeeded: !view.department,
+        ...(entry.view.message ? { message: entry.view.message } : {}) };
     },
     async view(ref: string) { return draftFor(ref, await account()).view; },
-    async upload(ref: string, revision: unknown, fieldName: string, token: string, name: string) {
-      if (!upload) throw new Error('工作台暂未提供审批文件上传。');
-      const owner = await account();
-      const entry = draftFor(ref, owner);
-      draftChange(entry, revision, ['editing']);
-      const field = entry.view.fields.find(({ name }) => name === fieldName);
-      if (field?.input !== 'attachment' && field?.input !== 'image') throw new Error('请选择当前审批模板的文件控件。');
-      if (entry.uploads.size >= 100) throw new Error('当前草稿已达到文件上传上限。');
-      const receipt = await upload(owner.profile, field.input, token, name);
-      if (draftFor(ref, await account()) !== entry) throw new Error('申请已切换，请重新打开。');
-      draftChange(entry, revision, ['editing']);
-      const id = 'upload:' + randomUUID();
-      entry.uploads.set(id, { ...receipt, field: fieldName });
-      entry.view.uploadNames = { ...entry.view.uploadNames, [id]: receipt.name };
-      return { id, name: receipt.name };
+    async addFile(ref: string, revision: unknown, fieldName: string, token: string, name: string) {
+      if (!fileAccess) throw new Error('工作台暂未提供审批文件导入。');
+      const entry = draftFor(ref, await account());
+      draftChange(entry, revision, ['editing', 'ready']);
+      const field = entry.view.fields.filter(isFileField).find(({ name }) => name === fieldName);
+      if (!field) throw new Error('请选择当前审批模板的文件控件。');
+      checkFileLimit(entry, field);
+      const file = await stageApplicationFile(fileAccess.tempDir, field.input, name, fileAccess.resolveInput(token));
+      try {
+        if (draftFor(ref, await account()) !== entry) throw new Error('申请已切换，请重新打开。');
+        draftChange(entry, revision, ['editing', 'ready']);
+        checkFileLimit(entry, field);
+        return addDraftFile(entry, field, file);
+      } catch (error) {
+        await discardApplicationFile(file);
+        throw error;
+      }
+    },
+    async removeFile(ref: string, revision: unknown, id: string) {
+      const entry = draftFor(ref, await account());
+      draftChange(entry, revision, ['editing', 'ready']);
+      const file = entry.files.get(id);
+      if (!file) return;
+      entry.files.delete(id);
+      entry.fileVersion++;
+      entry.intent = undefined;
+      const fileNames = { ...entry.view.fileNames };
+      delete fileNames[id];
+      entry.view = { ...entry.view, phase: 'editing', fileNames, values: {
+        ...entry.view.values, [file.field]: fileIds(entry.view.values, file.field).filter((fileId) => fileId !== id),
+      } };
+      await discardApplicationFile(file);
     },
     async preview(ref: string, revision: unknown, raw: unknown, department: string, people: unknown, selection?: unknown) {
       const owner = await account();
       const entry = draftFor(ref, owner);
       draftChange(entry, revision, ['editing', 'ready']);
+      const fileVersion = entry.fileVersion;
       const changed = change(entry.view, entry.view, raw, department);
+      fileSelections(changed.fields.filter(isFileField), changed.values, entry.files);
       const fields = changed.fields.filter((field) => field.input === 'overtime');
       if (fields.length > 1) throw new Error('该模板包含多个加班套件，请在钉钉填写。');
       if (blockingFields(changed.fields).length) throw new Error('这份申请含需要在钉钉处理的必填字段。');
       const overtime = fields[0] && await previewOvertime(owner, changed, fields[0], entry.overtime, selection);
-      const checked = !fields.length || overtime?.wire ? await verify(owner, changed, people, entry.uploads, overtime) : undefined;
+      const checked = !fields.length || overtime?.wire ? await verify(owner, changed, people, entry.files, overtime) : undefined;
       if (drafts.get(ref) !== entry) throw new Error('这份申请已取消。');
+      if (fileVersion !== entry.fileVersion) throw new Error('文件选择已变化，请重新核对。');
       draftChange(entry, revision, ['editing', 'ready']);
       entry.view = { ...changed, review: checked?.review, leavePreview: checked?.leavePreview, attendanceReview: checked?.attendanceReview,
         tripReview: checked?.tripReview, phase: checked?.intent ? 'ready' : 'editing', message: checked?.message ?? changed.message };
@@ -607,7 +709,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     async cancel(ref: string, revision: unknown) {
       const entry = draftFor(ref, await account());
       draftChange(entry, revision, ['editing', 'ready']);
-      drafts.delete(ref);
+      await discardDraft(ref, entry);
       return { cancelled: true };
     },
     async confirm(ref: string, revision: unknown) {
@@ -619,10 +721,38 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       entry.view = { ...entry.view, phase: 'submitting' };
       let attempted = false;
       try {
-        const checked = await verify(owner, entry.view, entry.view.review?.people, entry.uploads, entry.overtime);
+        const checked = await verify(owner, entry.view, entry.view.review?.people, entry.files, entry.overtime);
         if (!checked.intent || checked.intent.stamp !== intent.stamp) throw new Error('表单或审批路径已变化，请返回重新核对。');
+        let submission = checked.intent.request;
+        let uploaded = false;
+        for (const { field, selected } of fileSelections(entry.view.fields.filter(isFileField), entry.view.values, entry.files)) {
+          for (const file of selected) {
+            if (file.receipt !== undefined) continue;
+            if (!fileAccess) throw new Error('工作台暂未提供审批文件上传。');
+            try {
+              file.receipt = await uploadApplicationFile(field.input, file,
+                (path, name) => fileAccess.upload(owner.profile, field.input, path, name));
+            } catch {
+              throw new Error('无法确认「' + file.name + '」已上传到钉钉。请重新核对申请后再试。');
+            }
+            uploaded = true;
+          }
+        }
+        if (uploaded) {
+          const final = await verify(owner, entry.view, entry.view.review?.people, entry.files, entry.overtime);
+          if (!final.intent || final.intent.stamp !== intent.stamp) {
+            entry.intent = final.intent;
+            entry.view = { ...entry.view, review: final.review, leavePreview: final.leavePreview,
+              tripReview: final.tripReview, attendanceReview: final.attendanceReview,
+              phase: final.intent ? 'ready' : 'editing', revision: entry.view.revision + 1,
+              message: final.message ?? '上传文件后审批信息已变化，请重新核对并确认。' };
+            cleanExpired();
+            return entry.view;
+          }
+          submission = final.intent.request;
+        }
         attempted = true;
-        const result = await client.create(owner.profile, checked.intent.request);
+        const result = await client.create(owner.profile, submission);
         const id = typeof result.result === 'string' ? result.result : String(object(result.result)?.processInstanceId ?? '');
         if ((result.success !== true && result.ok !== true) || !validIdentity.test(id)) {
           throw new Error('钉钉提交回执无法核验，请先查看「我发起的」，避免重复提交。');
@@ -638,7 +768,9 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
         entry.view = { ...entry.view, phase: attempted ? 'uncertain' : 'editing',
           message: error instanceof Error ? error.message : '提交结果待核对。' };
       }
+      if (attempted) await discardFiles(entry);
       entry.view.revision++;
+      cleanExpired();
       return entry.view;
     },
   };
@@ -646,6 +778,9 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
 
 export function activateApplications(scope: PluginScope, created: Parameters<typeof makeApplications>[1]) {
   const client = new ApplicationClient(join(scope.dataDir, 'dws'));
-  return makeApplications(client, created, (profile, type, token, name) => stageApplicationUpload(scope, type, token, name,
-    (path, filename) => client.upload(profile, type, path, filename)));
+  return makeApplications(client, created, {
+    tempDir: scope.tempDir,
+    resolveInput: (token) => scope.files.resolveInput(token),
+    upload: (profile, type, path, name) => client.upload(profile, type, path, name),
+  });
 }

@@ -69,7 +69,7 @@ export const workstudio = definePlugin({
             'ws dingtalk-oa/dingtalk-oa batchApprovalStatus <确认单ref>'],
         } : root.root === submittedRef ? {
           ...root, label: '钉钉 · 发起申请和记录',
-          summary: '用户要发起、申请或填写钉钉表单时，先调用 listApplicationForms 搜真实模板；同名或相近模板无法唯一确定时请用户选择。然后用 applicationForm 读取当前字段。按字段名和类型从用户消息和其提供的材料提取已知值，缺失或不确定的留空。用户明确指定发起部门时传 --department；明确指定审批人或抄送人时，无论它是否出现在表单字段里，都通过 --people 传入姓名数组，如 {"审批人":["本人"],"抄送人":["实际姓名"]}，钉钉预测流程后会按实际节点匹配。用 prepareApplication 生成临时表单，再立刻用 open 打开返回的 ref，让用户在中间补填、核对并确认。不得填造组织、日期、金额或人员。模板里有未接入的专用控件时，仍打开可填写的部分。公司报销走用友OA协同，不能套用通用审批或钉钉报销模板。',
+          summary: '用户要发起、申请或填写钉钉表单时，先调用 listApplicationForms 搜真实模板；同名或相近模板无法唯一确定时请用户选择。然后用 applicationForm 读取当前字段。按字段名和类型从用户消息和其提供的材料提取已知值，缺失或不确定的留空。用户明确指定发起部门时传 --department；明确指定审批人或抄送人时，无论它是否出现在表单字段里，都通过 --people 传入姓名数组，如 {"审批人":["本人"],"抄送人":["实际姓名"]}，钉钉预测流程后会按实际节点匹配。用户明确指定文件随单提交时，通过 --attachments 传入 JSON 数组，保留原样的对话附件引用，已确定对应栏名时使用 {ref,field}。没有原文件引用的对话内联图片请用户在表单中补选。用 prepareApplication 生成临时表单，再立刻用 open 打开返回的 ref，让用户在中间补填、核对并确认。不得填造组织、日期、金额或人员。模板里有未接入的专用控件时，仍打开可填写的部分。公司报销走用友OA协同，不能套用通用审批或钉钉报销模板。',
           examples: [
             'ws dingtalk-oa/dingtalk-oa listApplicationForms dingtalk-oa://submitted --query 通用审批',
             'ws dingtalk-oa/dingtalk-oa applicationForm dingtalk-oa://submitted --processCode <流程编码>',
@@ -82,11 +82,11 @@ export const workstudio = definePlugin({
         if (ref.startsWith(batchPrefix)) return withApprovalAccount(async () => [activeBatch().view(ref)]);
         if (ref.startsWith(applicationPrefix)) {
           return withApprovalAccount(async () => {
-            const { template, phase, values, fields, uploadNames } = await activeApplications().view(ref);
+            const { template, phase, values, fields, fileNames } = await activeApplications().view(ref);
             const displayValues = { ...values };
             for (const field of fields.filter(({ input }) => input === 'attachment' || input === 'image')) {
               const selected = values[field.name];
-              if (Array.isArray(selected)) displayValues[field.name] = (selected as string[]).flatMap((id) => uploadNames?.[id] ?? []);
+              if (Array.isArray(selected)) displayValues[field.name] = (selected as string[]).flatMap((id) => fileNames?.[id] ?? []);
             }
             return [{ type: 'application', locator: ref, title: template.title, phase, values: displayValues }];
           });
@@ -128,6 +128,7 @@ export const workstudio = definePlugin({
       });
       batch = newBatch();
       onApprovalAccountReset(() => {
+        void applications?.clearDrafts();
         overview?.invalidate();
         batch = newBatch();
       });
@@ -136,6 +137,7 @@ export const workstudio = definePlugin({
       batch = undefined;
       overview?.invalidate();
       overview = undefined;
+      await applications?.clearDrafts();
       applications = undefined;
       singleReview = undefined;
       await base.lifecycle?.deactivate?.(scope);
