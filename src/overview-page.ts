@@ -9,6 +9,8 @@ const localDate = new Intl.DateTimeFormat('zh-CN', {
   timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 const overviewRefreshAfter = 60_000;
+const newPendingWindow = 60 * 60_000;
+const newPendingPreviewLimit = 3;
 let overviewLifetime: AbortController | undefined;
 
 function nodeLabel(step?: ApprovalProgress['steps'][number]) {
@@ -188,8 +190,35 @@ function flowTitle(row: ApprovalTimingRow) {
   return row.applicant && row.template ? row.applicant + ' · ' + row.template : row.title;
 }
 
-function followUpPanel(mine: ApprovalTimingRow[], waiting: ApprovalTimingRow[], readAt: number): HTMLElement | undefined {
+function newPendingRows(rows: ApprovalTimingRow[], readAt: number, firstSeen: ReadonlyMap<string, number>) {
+  return rows.flatMap((row) => {
+    const starts = (row.progress?.steps ?? []).flatMap(({ beganAt }) => beganAt === undefined ? [] : [beganAt]);
+    const assignedAt = starts.length ? Math.max(...starts) : undefined;
+    const detectedAt = firstSeen.get(row.ref);
+    const submittedAt = row.progress?.submittedAt ?? row.submittedAt;
+    const at = assignedAt ?? detectedAt ?? submittedAt;
+    if (at === undefined || at > readAt || readAt - at >= newPendingWindow) return [];
+    const label = assignedAt !== undefined ? '到达你的环节' : detectedAt !== undefined ? '发现于' : '提交于';
+    return [{ row, at, label }];
+  }).sort((left, right) => right.at - left.at);
+}
+
+function followUpPanel(mine: ApprovalTimingRow[], waiting: ApprovalTimingRow[], readAt: number,
+  arrivals: ReturnType<typeof newPendingRows>): HTMLElement | undefined {
   const list = node('ul', undefined, 'flow-advice-list');
+  if (arrivals.length) {
+    const tip = node('li');
+    const details = node('div', undefined, 'flow-new-pending');
+    for (const { row, at, label } of arrivals.slice(0, newPendingPreviewLimit)) {
+      const line = node('div');
+      line.append(button(flowTitle(row), () => openResource(row), 'flow-title-button'),
+        node('span', label + ' ' + localDate.format(at), 'muted'));
+      details.append(line);
+    }
+    if (arrivals.length > newPendingPreviewLimit) details.append(link('查看待办', pendingRef, 'oa-text-button'));
+    tip.append(node('strong', '新到待办' + (arrivals.length > 1 ? ' ' + arrivals.length + ' 件' : '')), details);
+    list.append(tip);
+  }
   const priority = mine[0];
   const elapsed = priority && flowElapsed(priority, readAt);
   if (priority && elapsed) {
@@ -257,7 +286,7 @@ function flowTable(rows: ApprovalTimingRow[], scope: FlowScope, label: string, r
   return table;
 }
 
-function dashboard(mount: HTMLElement, data: ApprovalOverview) {
+function dashboard(mount: HTMLElement, data: ApprovalOverview, firstSeen: ReadonlyMap<string, number>) {
   const queue = relatedFlowQueue(data);
   if (!queue) {
     mount.replaceChildren(node('p', '钉钉流程暂时无法读取。', 'flow-empty muted'));
@@ -299,7 +328,8 @@ function dashboard(mount: HTMLElement, data: ApprovalOverview) {
   if ([...mine, ...waiting].some((row) => flowElapsed(row, data.readAt)?.type === 'submitted')) {
     sections.append(node('p', '钉钉未返回节点开始时间的单据，显示「提交至今」。', 'flow-time-note muted'));
   }
-  const advice = followUpPanel(mine, waiting, data.readAt);
+  const arrivals = newPendingRows(data.pending?.rows ?? [], data.readAt, firstSeen);
+  const advice = followUpPanel(mine, waiting, data.readAt, arrivals);
   mount.replaceChildren(...(advice ? [advice, sections] : [sections]));
 }
 
@@ -315,6 +345,8 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
   let filter: FlowFilter = 'all';
   let page = 0;
   let data: ApprovalOverview | undefined;
+  let previousPending: Set<string> | undefined;
+  const firstSeen = new Map<string, number>();
   const pageSize = 7;
 
   const heading = node('header', undefined, 'flow-heading');
@@ -399,7 +431,7 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
   function render() {
     if (!data || scope === 'copied') return;
     if (!related) {
-      dashboard(display, data);
+      dashboard(display, data, firstSeen);
       return;
     }
     updateTabs();
@@ -458,19 +490,38 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
         return;
       }
       if (scope !== 'copied') notice.textContent = '读取于 ' + localDate.format(incoming.readAt);
+      if (!related && incoming.pending && !incoming.pending.partial) {
+        const currentPending = new Set(incoming.pending.rows.map(({ ref }) => ref));
+        for (const [ref, at] of firstSeen) {
+          if (!currentPending.has(ref) || incoming.readAt - at >= newPendingWindow) firstSeen.delete(ref);
+        }
+        if (previousPending) {
+          for (const ref of currentPending) {
+            if (!previousPending.has(ref)) firstSeen.set(ref, incoming.readAt);
+          }
+        }
+        previousPending = currentPending;
+      }
       data = incoming;
       render();
     } catch (error) {
       if (request !== latest || !display.isConnected || lifetime.signal.aborted || showDingTalkReauthorization(error)) return;
       readFailed(request, error instanceof Error ? error.message : '流程读取失败。', retry);
     } finally {
-      if (request === latest) display.removeAttribute('aria-busy');
+      if (request === latest) {
+        display.removeAttribute('aria-busy');
+        if (!related) {
+          lastLoadAt = Date.now();
+          refreshOnReturn();
+        }
+      }
     }
   }
 
   const refreshOnReturn = () => {
     window.clearTimeout(returnRefreshTimer);
-    if (!display.isConnected || document.hidden || scope === 'copied' || display.hasAttribute('aria-busy')) return;
+    if (!display.isConnected || document.hidden || scope === 'copied' || lifetime.signal.aborted
+      || display.hasAttribute('aria-busy')) return;
     const delay = Math.max(0, lastLoadAt + overviewRefreshAfter - Date.now());
     returnRefreshTimer = window.setTimeout(() => {
       if (!display.isConnected || document.hidden || scope === 'copied' || lifetime.signal.aborted
