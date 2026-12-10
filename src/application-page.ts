@@ -107,46 +107,53 @@ function gooutControl(suite: GooutSuite, values: string[]): FieldControl {
   return { element: group, read: () => [choice.value, ...timing.read(), ...split(travelers.value)] };
 }
 
-function uploadControl(field: ApplicationField, values: string[], draft: ApplicationDraft): FieldControl {
+function fileControl(field: ApplicationField, values: string[], draft: ApplicationDraft): FieldControl {
   const group = node('fieldset', undefined, 'draft-form');
   group.append(node('legend', field.name + (field.required ? ' *' : '')));
   const input = node('input');
   input.type = 'file';
   input.multiple = true;
   if (field.input === 'image') input.accept = '.jpg,.jpeg,.png,.gif,.webp,.bmp';
-  const selected = new Map(values.flatMap((id) => draft.uploadNames?.[id] ? [[id, draft.uploadNames[id]]] : []));
+  const selected = new Map(values.flatMap((id) => draft.fileNames?.[id] ? [[id, draft.fileNames[id]]] : []));
   const list = node('ul');
-  let uploading = false;
+  let editingFiles = 0;
   function showFiles() {
     list.replaceChildren(...Array.from(selected, ([id, name]) => {
       const row = node('li');
-      const remove = button('移除', async () => { selected.delete(id); showFiles(); });
+      const remove = button('移除', async () => {
+        editingFiles++;
+        try {
+          await call('removeApplicationFile', { revision: draft.revision, id });
+          selected.delete(id);
+          showFiles();
+        } finally { editingFiles--; }
+      });
       remove.setAttribute('aria-label', '移除 ' + name);
       row.append(node('span', name + ' '), remove);
       return row;
     }));
   }
-  const add = button('上传到钉钉', async () => {
+  const add = button('添加到申请', async () => {
     const files = Array.from(input.files ?? []);
     if (!files.length) throw new Error('请先选择文件。');
     if (selected.size + files.length > field.fileLimit!) throw new Error('「' + field.name + '」最多 ' + field.fileLimit + ' 个文件。');
-    uploading = true;
+    editingFiles++;
     try {
       for (const file of files) {
         const { token, name } = await window.workStudio.fileToken(file);
-        const saved = await call<{ id: string; name: string }>('uploadApplicationFile', { revision: draft.revision, field: field.name, inputToken: token, name });
+        const saved = await call<{ id: string; name: string }>('addApplicationFile', { revision: draft.revision, field: field.name, inputToken: token, name });
         selected.set(saved.id, saved.name);
         showFiles();
       }
     } finally {
-      uploading = false;
+      editingFiles--;
       input.value = '';
     }
   });
   showFiles();
   group.append(label('选择' + (field.input === 'image' ? '图片' : '附件'), input), add, list);
   return { element: group, read: () => {
-    if (uploading) throw new Error('请等「' + field.name + '」上传完成后再核对。');
+    if (editingFiles) throw new Error('请等「' + field.name + '」的文件调整完成后再核对。');
     return [...selected.keys()];
   } };
 }
@@ -452,6 +459,7 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     feedback.setAttribute('role', 'status');
     target.append(feedback);
     if (draft.phase === 'submitted' || draft.phase === 'uncertain' || draft.phase === 'submitting') {
+      if (draft.phase === 'submitting') feedback.textContent = '正在提交到钉钉…';
       if (draft.instance) target.append(node('p', '钉钉单号 · ' + draft.instance.id),
         button('打开钉钉原单', () => openResource(draft.instance!)));
       return;
@@ -516,7 +524,7 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
           const type = field.goout.options.find(({id}) => id === category);
           row.append(node('dt', '外出时间'), node('dd', [type?.name, `${start} 至 ${end}`, travelers.length ? '同行人 · ' + travelers.join('、') : ''].filter(Boolean).join(' · ')));
         } else if ((field?.input === 'image' || field?.input === 'attachment') && Array.isArray(value)) {
-          row.append(node('dt', name), node('dd', (value as string[]).map((id) => draft.uploadNames?.[id]).filter(Boolean).join('、')));
+          row.append(node('dt', name), node('dd', (value as string[]).map((id) => draft.fileNames?.[id]).filter(Boolean).join('、')));
         } else {
           const overtime = field?.input === 'overtime';
           row.append(node('dt', overtime ? '加班时间' : name), node('dd', overtime && Array.isArray(value) ? value.join(' 至 ') : formatValue(value)));
@@ -569,10 +577,18 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
         target.append(footer);
         return;
       }
+      const hasFiles = Object.values(draft.fileNames ?? {}).length > 0;
       const submit = button('确认提交到钉钉', async () => {
         cancel.disabled = back.disabled = true;
-        try { render(await call<ApplicationDraft>('confirmApplication', { revision })); }
-        finally { cancel.disabled = back.disabled = false; }
+        feedback.textContent = hasFiles ? '正在上传文件并核验审批路径…' : '正在提交到钉钉…';
+        try {
+          render(await call<ApplicationDraft>('confirmApplication', { revision }));
+          target.querySelector('h1')?.focus({ preventScroll: true });
+          window.scrollTo(0, 0);
+        } catch (error) {
+          feedback.textContent = '';
+          throw error;
+        } finally { cancel.disabled = back.disabled = false; }
       }, 'primary');
       footer.append(back, submit);
       target.append(footer);
@@ -586,7 +602,7 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     const fields = draft.fields.map((field) => {
       const value = draft.values[field.name];
       const control = field.input === 'image' || field.input === 'attachment'
-        ? uploadControl(field, Array.isArray(value) ? value as string[] : [], draft)
+        ? fileControl(field, Array.isArray(value) ? value as string[] : [], draft)
         : controlFor(field, value, draft.overtimeUnit, draft.leaveTypes, draft.attendanceReview);
       return [field.name, control, field] as const;
     });
