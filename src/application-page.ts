@@ -3,11 +3,20 @@ import { applicationPrefix, attendanceUnit, blockingFields, maxTripLegs, type Ap
 import { tripTimingReminders } from './application-trip-reminders.js';
 import { button, call, node, openResource } from './live-page.js';
 
+function fieldTitle<K extends 'span' | 'legend'>(tag: K, name: string, required: boolean) {
+  const title = node(tag, name);
+  if (required) {
+    const marker = node('span', ' *', 'application-required');
+    marker.setAttribute('aria-hidden', 'true');
+    title.append(marker);
+  }
+  return title;
+}
+
 function label(name: string, control: HTMLElement, required = false): HTMLLabelElement {
   const wrapper = node('label');
   wrapper.classList.add('application-field');
-  const title = node('span', name + (required ? ' *' : ''));
-  wrapper.append(title, control);
+  wrapper.append(fieldTitle('span', name, required), control);
   if (control instanceof HTMLInputElement || control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement) {
     control.name = name;
     if (required) control.setAttribute('aria-required', 'true');
@@ -107,37 +116,68 @@ function gooutControl(suite: GooutSuite, values: string[]): FieldControl {
   return { element: group, read: () => [choice.value, ...timing.read(), ...split(travelers.value)] };
 }
 
+function fileName(name: string) {
+  const item = node('span', undefined, 'application-file-name');
+  const icon = node('span', undefined, 'application-file-icon');
+  icon.setAttribute('aria-hidden', 'true');
+  item.append(icon, node('span', name));
+  return item;
+}
+
 function fileControl(field: ApplicationField, values: string[], draft: ApplicationDraft): FieldControl {
-  const group = node('fieldset', undefined, 'draft-form');
-  group.append(node('legend', field.name + (field.required ? ' *' : '')));
+  const group = node('fieldset', undefined, 'application-file-field');
+  const legend = fieldTitle('legend', field.name, field.required);
+  if (field.required) legend.setAttribute('aria-label', field.name + '（必填）');
+  const box = node('div', undefined, 'application-file-box');
+  const tools = node('div', undefined, 'application-file-tools');
+  const choose = node('label', undefined, 'application-file-picker');
   const input = node('input');
   input.type = 'file';
   input.multiple = true;
   if (field.input === 'image') input.accept = '.jpg,.jpeg,.png,.gif,.webp,.bmp';
+  choose.append(input, node('span', field.input === 'image' ? '选择图片' : '选择附件'));
   const selected = new Map(values.flatMap((id) => draft.fileNames?.[id] ? [[id, draft.fileNames[id]]] : []));
-  const list = node('ul');
+  const count = node('span', undefined, 'application-file-count');
+  const notice = node('p', undefined, 'application-file-notice');
+  notice.setAttribute('role', 'status');
+  const list = node('ul', undefined, 'application-file-list');
   let editingFiles = 0;
+
   function showFiles() {
+    count.textContent = selected.size ? `已添加 ${selected.size} / ${field.fileLimit} 个` : `最多 ${field.fileLimit} 个`;
+    list.hidden = !selected.size;
     list.replaceChildren(...Array.from(selected, ([id, name]) => {
       const row = node('li');
       const remove = button('移除', async () => {
         editingFiles++;
+        notice.textContent = '';
         try {
           await call('removeApplicationFile', { revision: draft.revision, id });
           selected.delete(id);
           showFiles();
+          input.focus();
+        } catch (error) {
+          notice.textContent = error instanceof Error ? error.message : '移除失败，请重试。';
         } finally { editingFiles--; }
-      });
+      }, 'application-file-remove');
       remove.setAttribute('aria-label', '移除 ' + name);
-      row.append(node('span', name + ' '), remove);
+      row.append(fileName(name), remove);
       return row;
     }));
   }
-  const add = button('添加到申请', async () => {
+
+  input.addEventListener('change', async () => {
     const files = Array.from(input.files ?? []);
-    if (!files.length) throw new Error('请先选择文件。');
-    if (selected.size + files.length > field.fileLimit!) throw new Error('「' + field.name + '」最多 ' + field.fileLimit + ' 个文件。');
+    if (!files.length) return;
+    input.value = '';
+    if (selected.size + files.length > field.fileLimit!) {
+      notice.textContent = '「' + field.name + '」最多可添加 ' + field.fileLimit + ' 个文件。';
+      return;
+    }
     editingFiles++;
+    const restoreFocus = document.activeElement === input;
+    input.disabled = true;
+    notice.textContent = '正在添加文件…';
     try {
       for (const file of files) {
         const { token, name } = await window.workStudio.fileToken(file);
@@ -145,13 +185,19 @@ function fileControl(field: ApplicationField, values: string[], draft: Applicati
         selected.set(saved.id, saved.name);
         showFiles();
       }
+      notice.textContent = '';
+    } catch (error) {
+      notice.textContent = error instanceof Error ? error.message : '添加失败，请重试。';
     } finally {
       editingFiles--;
-      input.value = '';
+      input.disabled = false;
+      if (restoreFocus && document.activeElement === document.body) input.focus({ preventScroll: true });
     }
   });
   showFiles();
-  group.append(label('选择' + (field.input === 'image' ? '图片' : '附件'), input), add, list);
+  tools.append(count, choose);
+  box.append(tools, list, notice);
+  group.append(legend, box);
   return { element: group, read: () => {
     if (editingFiles) throw new Error('请等「' + field.name + '」的文件调整完成后再核对。');
     return [...selected.keys()];
@@ -464,11 +510,11 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
         button('打开钉钉原单', () => openResource(draft.instance!)));
       return;
     }
-    const footer = node('div', undefined, 'actions application-actions');
+    const footer = node('footer', undefined, 'actions application-actions');
     const cancel = button('取消申请', async () => {
       await call('cancelApplication', { revision });
       target.replaceChildren(node('h1', '已取消'), node('p', '临时表单已丢弃。', 'muted'));
-    });
+    }, 'application-cancel');
     const preview = async (values: ApplicationValues, department: string, people: Record<string, string[]>, overtime?: unknown) => {
       feedback.textContent = '';
       try {
@@ -496,6 +542,7 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
       const card = applicationCard(heading);
       body.append(card);
       const checklist = node('dl', undefined, 'application-review-fields');
+      const fileChecklist = node('dl', undefined, 'application-review-files');
       const department = node('div');
       department.append(node('dt', '发起部门'), node('dd', draft.departments.find(({ id }) => id === draft.department)?.name ?? ''));
       checklist.append(department);
@@ -524,14 +571,33 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
           const type = field.goout.options.find(({id}) => id === category);
           row.append(node('dt', '外出时间'), node('dd', [type?.name, `${start} 至 ${end}`, travelers.length ? '同行人 · ' + travelers.join('、') : ''].filter(Boolean).join(' · ')));
         } else if ((field?.input === 'image' || field?.input === 'attachment') && Array.isArray(value)) {
-          row.append(node('dt', name), node('dd', (value as string[]).map((id) => draft.fileNames?.[id]).filter(Boolean).join('、')));
+          const names = (value as string[]).flatMap((id) => draft.fileNames?.[id] ?? []);
+          if (names.length) {
+            const list = node('ul', undefined, 'application-file-list');
+            list.append(...names.map((name) => {
+              const file = node('li');
+              file.append(fileName(name));
+              return file;
+            }));
+            const detail = node('dd');
+            detail.append(list);
+            row.append(node('dt', name), detail);
+            fileChecklist.append(row);
+          }
+          continue;
         } else {
           const overtime = field?.input === 'overtime';
+          if (field?.input === 'textarea' || field?.input === 'table') row.classList.add('application-review-wide');
           row.append(node('dt', overtime ? '加班时间' : name), node('dd', overtime && Array.isArray(value) ? value.join(' 至 ') : formatValue(value)));
         }
         checklist.append(row);
       }
       card.append(checklist);
+      if (fileChecklist.childElementCount) {
+        const attachments = applicationCard('随单文件');
+        attachments.append(fileChecklist);
+        body.append(attachments);
+      }
       if (tripCard) body.append(tripCard);
       if (draft.overtimePreview) showOvertime(card, draft.overtimePreview);
       showAttendanceReview(card, draft.attendanceReview);
@@ -580,6 +646,7 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
       const hasFiles = Object.values(draft.fileNames ?? {}).length > 0;
       const submit = button('确认提交到钉钉', async () => {
         cancel.disabled = back.disabled = true;
+        submit.textContent = '提交中…';
         feedback.textContent = hasFiles ? '正在上传文件并核验审批路径…' : '正在提交到钉钉…';
         try {
           render(await call<ApplicationDraft>('confirmApplication', { revision }));
@@ -588,7 +655,10 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
         } catch (error) {
           feedback.textContent = '';
           throw error;
-        } finally { cancel.disabled = back.disabled = false; }
+        } finally {
+          submit.textContent = '确认提交到钉钉';
+          cancel.disabled = back.disabled = false;
+        }
       }, 'primary');
       footer.append(back, submit);
       target.append(footer);
@@ -608,9 +678,19 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     });
     form.append(label('发起部门', department, true));
     let tripEditor: readonly [string, FieldControl, ApplicationField] | undefined;
+    let fileGroup: HTMLDivElement | undefined;
     for (const entry of fields) {
       const [, control, field] = entry;
       const element = control.element;
+      if (field.input === 'image' || field.input === 'attachment') {
+        if (!fileGroup) {
+          fileGroup = node('div', undefined, 'application-file-fields application-field-wide');
+          form.append(fileGroup);
+        }
+        fileGroup.append(element);
+        continue;
+      }
+      fileGroup = undefined;
       if (field.trip) {
         const leg = applicationCard('行程安排');
         leg.append(element);
@@ -647,11 +727,6 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     if (draft.attendanceReview?.type === 'goout') showAttendanceReview(body, draft.attendanceReview);
     const hasOvertime = draft.fields.some((field) => field.input === 'overtime');
     const route = draft.review ? appendRoute(aside, draft, editing) : [];
-    if (!draft.review && !blocked.length) {
-      const routeHint = applicationCard('审批路径', 'application-route-card');
-      routeHint.append(node('p', '核对申请时，钉钉按当前账号、发起部门和表单内容返回处理人。', 'muted'));
-      aside.append(routeHint);
-    }
     if (!blocked.length) {
       const readPeople = () => Object.fromEntries(route.map(({ key, input }) => [key, split(input.value)]));
       if (hasOvertime && confirmOvertime) {
