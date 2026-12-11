@@ -26,10 +26,12 @@ const objects = unzipSync(archive, { filter(file) {
 const pkg = JSON.parse(Buffer.from(objects['package.json']).toString('utf8'));
 assert.equal(pkg.workstudio.id, 'dingtalk-oa');
 assert.equal(pkg.version, version);
-assert.deepEqual(pkg.workstudio.skills, ['skills/dingtalk-oa']);
+assert.deepEqual(pkg.workstudio.skills, ['skills/dingtalk-oa', 'skills/ledger-today']);
 const skill = Buffer.from(objects['skills/dingtalk-oa/SKILL.md'] ?? []).toString('utf8');
 assert.match(skill, /^---\r?\nname: dingtalk-oa\r?\n/);
 assert.match(skill, /^## 提问建议\s*\n\s*### 1\. 判断规则/m);
+const ledgerSkill = Buffer.from(objects['skills/ledger-today/SKILL.md'] ?? []).toString('utf8');
+assert.match(ledgerSkill, /^---\r?\nname: ledger-today\r?\n/);
 const manifest = JSON.parse(Buffer.from(objects['dist/dws/runtimes.json']).toString('utf8'));
 assert.deepEqual(Object.keys(manifest.platforms).sort(), targets);
 assert(objects['dist/dws/runtimes.zst']?.length);
@@ -51,6 +53,9 @@ try {
   const agentCommands = new Set([
     'resolveApprovalLink', 'reviewPending', 'readAttachmentText', 'prepareBatchApproval', 'batchApprovalStatus',
     'listApplicationForms', 'applicationForm', 'prepareApplication',
+    'tasks.list', 'tasks.add', 'tasks.setStatus', 'tasks.setType', 'tasks.instruction', 'today',
+    'dws.status', 'dws.sync', 'note.today', 'note.add', 'note.toggleManual', 'note.write',
+    'sync', 'status', 'notify.test',
   ].map((action) => 'dingtalk-oa.' + action));
   for (const [name, command] of Object.entries(workstudio.commands)) {
     assert.equal(command.expose?.agent, agentCommands.delete(name), name);

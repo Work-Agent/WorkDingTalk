@@ -33,8 +33,14 @@ async function installRuntime(dataDir: string): Promise<string> {
     return undefined;
   });
   if (text === undefined) {
-    if (process.platform !== 'darwin' || process.arch !== 'arm64') {
-      throw new Error('该联调或只读插件包仅支持 Apple 芯片 Mac。');
+    // 单平台包：优先 dist/dws/<platform>/dws，回落旧布局 dist/dws/dws。
+    const platform = process.platform + '-' + process.arch;
+    const candidate = fileURLToPath(new URL(`./dws/${platform}/dws`, import.meta.url));
+    try {
+      await chmod(candidate, 0o700);
+      return candidate;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     const legacy = fileURLToPath(new URL('./dws/dws', import.meta.url));
     await chmod(legacy, 0o700);

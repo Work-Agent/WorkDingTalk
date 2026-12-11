@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; frame-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'"
+    />
+    <title>钉钉审批</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+        background: light-dark(#ffffff, #202122);
+        color: light-dark(#25262a, #edeef1);
+        font: 13px/1.5 -apple-system, BlinkMacSystemFont, "PingFang SC", sans-serif;
+      }
+      #page-status {
+        position: absolute;
+        inset: 0;
+        pointer-events: none;
+        display: grid;
+        place-items: center;
+        margin: 0;
+        color: light-dark(#60636c, #a7aab4);
+      }
+      #page-frame {
+        display: block;
+        width: 100%;
+        height: 100%;
+        border: 0;
+        background: transparent;
+      }
+    </style>
+  </head>
+  <body>
+    <p id="page-status">正在打开…</p>
+    <iframe id="page-frame" title="钉钉审批"></iframe>
+    <script type="module" src="./router.js"></script>
+  </body>
+</html>
