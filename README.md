@@ -1,6 +1,8 @@
-# WorkStudio 钉钉审批
+# WorkStudio 钉钉审批 + 日清工作台
 
-独立的钉钉审批插件。左侧待办和发起记录、中间表单、右侧 Agent 共用钉钉审批资源。演示包预置五张待办和一份配件报价单。本地演示状态随插件重新激活重置。
+一个 WorkStudio 插件提供两组工作台：钉钉审批（流程总览、我发起的、与我相关）与日清工作台（今日待办、邮件与钉钉里的待办/会议邀请/@我、每日便签与通知）。左侧「今日待办」一个分组里并列四项，两个工作台共用同一份钉钉授权和同一个插件数据目录。
+
+插件标识 `dingtalk-oa`，资源地址前缀 `dingtalk-oa://`，日清相关动作沿用 `ledger.*` 名称（构建时统一挂到 `dingtalk-oa.` 前缀下）。页面入口是 `src/router.html`：按资源地址里的 ref 分流到 `approval/` 或 `ledger/` 子页面，两个子页面在 iframe 内运行，由 `src/shim.ts` 把宿主桥接回主框架。
 
 ## 构建和安装
 
@@ -8,16 +10,22 @@
 
 ```sh
 npm ci
-npm run build
+npm run package:live
 ```
 
-在 WorkStudio 的插件面板选择手动安装，填入构建输出的 `build/dingtalk-oa` 绝对路径。分发演示版时执行 `npm run package`，将生成可直接安装的 `build/dingtalk-oa-0.2.5-demo.zip`。演示包包含引擎、页面和 SDK 生成的命令契约。
+产物是 `build/dingtalk-oa-<version>.zip`，在 WorkStudio 的插件面板选择手动安装即可。发布包从钉钉官方 DWS Release 下载四个平台的程序并分别校验 SHA-256，打包机需要 `tar`、`zip`、`unzip` 和 `zstd`。
 
-## 真实钉钉审批安装包
+开发调试时执行 `npm run build:merged`，再把 `build/dingtalk-oa-merged` 的绝对路径填入手动安装。该目录按当前平台从 `runtime/<platform>/` 读取钉钉程序（DWS）：`dws`、`licenses/` 与自带的动态库；`runtime/` 目录体积较大，不纳入版本库。请求命令与资源契约由 `@work-studio/sdk/build` 生成，不需要手工维护。
 
-执行 `npm run package:live` 生成 `build/dingtalk-oa-0.2.5.zip`。同一个 ZIP 支持 Apple 芯片 Mac、Intel Mac、Windows x64 和 Linux x64（glibc）。通过 WorkStudio「插件 → 手动安装」直接选择 ZIP。首次打开时，插件在自己的数据目录解出当前平台的钉钉程序并校验 SHA-256，其余平台的程序保留在包内的压缩文件。后续启动复用已校验的本地程序。请使用带 Zstandard 解压能力的 WorkStudio 版本。
+## 功能范围
 
-发布打包机需要 `tar`、`zip`、`unzip` 和 `zstd`。打包从固定版本的钉钉官方 GitHub Release 获取四个压缩包并分别校验 SHA-256。已有官方原包时，可用 `DINGTALK_OA_DWS_ASSETS_DIR` 指定存放这些原名文件的目录。使用 `npm run smoke:runtime` 检查 ZIP、当前平台的解包和缓存，再启动随包提供的钉钉程序。
+「今日待办」下并列四项：今日日清（邮件与钉钉里的待办、会议邀请和 @ 我，带每日便签与日清通知；开会前 15 分钟给除发起人外的参会人发钉钉单聊提醒，你自己是参会人时也会收到、是发起人则不收）、流程总览、我发起的、与我相关。日清设置在其「设置」页内维护，不进入插件设置面；每日日清与会议提醒通过钉钉单聊发给自己。
+
+## 安装包与钉钉程序
+
+发布 ZIP 由 `npm run package:live` 生成，同一个 ZIP 支持 Apple 芯片 Mac、Intel Mac、Windows x64 和 Linux x64（glibc）。通过 WorkStudio「插件 → 手动安装」直接选择 ZIP。首次打开时，插件在自己的数据目录解出当前平台的钉钉程序并校验 SHA-256，其余平台的程序保留在包内的压缩文件。后续启动复用已校验的本地程序。请使用带 Zstandard 解压能力的 WorkStudio 版本。
+
+发布打包机需要 `tar`、`zip`、`unzip` 和 `zstd`。通用包从固定版本的钉钉官方 GitHub Release 获取四个压缩包并分别校验 SHA-256。已有官方原包时，可用 `DINGTALK_OA_DWS_ASSETS_DIR` 指定存放这些原名文件的目录。使用 `npm run smoke:runtime` 检查 ZIP、当前平台的解包和缓存，再启动随包提供的钉钉程序。
 
 ## 使用介绍
 
@@ -64,13 +72,13 @@ npm run build
 - **查找历史或跟进抄送**。从「我发起的」回查自己提交的单据，或从「与我相关」切换到「我已处理」「抄送给我」查看原单。
 - **核对多段出差**。在「发起申请」中选择出差申请并添加行程。如果相邻两段共用同一时段或顺序有冲突，页面会提示核对对应的开始时间。核对页右侧可查看审批路径和提醒，点击提醒中的行程可返回修改。
 
-## GitHub 发布
+## 发布
 
-源码 PR 运行「Verify plugin」。同一个 ZIP 会交给四个平台的 runner，分别验证解包、缓存复用和钉钉程序启动。扫码、读取真实待办和打开审批确认页在 WorkStudio 内用测试账号验收。
+提交前运行 `npm ci && npm run check && npm test`。发布 ZIP 由 `npm run package:live` 生成；当前仓库不把各平台 DWS 程序纳入版本库。
 
-源码合并到 `main` 后，推送对应 `package.json` 版本的稳定标签，例如 `v0.2.5`。发布 Action 通过四平台检查后创建 GitHub Release，上传 ZIP 和 SHA-256 校验文件。首次上架在 [PluginRegistry](https://github.com/Work-Agent/PluginRegistry) 新增 `plugins/dingtalk-oa.json`，登记正式 Release 的下载地址和哈希，由项目组人工审核。登记后可由项目组接入 Registry GitHub App，为后续版本自动提交更新 PR。
+源码合并到 `main` 后，推送对应 `package.json` 版本的稳定标签，例如 `v0.3.6`。发布 Action 以 `npm run package:live` 构建通用包，通过四平台 smoke 后创建 GitHub Release，上传 `dingtalk-oa-<version>.zip` 与 `.sha256` 校验文件。上架 PluginRegistry 时，登记正式 Release 的下载地址和哈希，由项目组人工审核。
 
-`deploy/workstudio-approval-nodes.service` 用于维护依赖节点读取服务的 v0.2.6 安装。使用本机钉钉授权的总览直接从 DWS 读取。
+`deploy/workstudio-approval-nodes.service` 用于维护依赖节点读取服务的历史安装。使用本机钉钉授权的总览直接从 DWS 读取。
 
 ## 真实钉钉只读安装包
 

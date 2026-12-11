@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; font-src 'self'; base-uri 'none'; form-action 'none'"
+    />
+    <title>日清工作台</title>
+    <link rel="stylesheet" href="./page.css" />
+    <script type="module" src="./page.js"></script>
+  </head>
+  <body data-view="today">
+    <header class="topbar">
+      <div class="topbar-main">
+        <div class="brand">
+          <span class="brand-mark">日</span>
+          <div>
+            <h1 class="brand-title">待办任务清单</h1>
+            <p id="subtitle" class="subtitle">正在读取…</p>
+          </div>
+        </div>
+        <div id="chips" class="chips"></div>
+      </div>
+      <div class="topbar-actions">
+        <button
+          id="copy-today"
+          class="btn"
+          type="button"
+          title="复制今日清单文本"
+        >
+          复制清单
+        </button>
+        <button
+          id="send-today"
+          class="btn"
+          type="button"
+          title="发到自己的钉钉"
+        >
+          发到钉钉
+        </button>
+        <button id="sync-button" class="btn primary" type="button">同步</button>
+      </div>
+    </header>
+
+    <div class="views-row">
+      <nav id="views" class="views" aria-label="视图">
+        <button class="view" type="button" data-view="today">
+          今日<span class="count"></span>
+        </button>
+        <button class="view" type="button" data-view="inbox">
+          收件箱<span class="count"></span>
+        </button>
+        <button class="view" type="button" data-view="meetings">
+          会议<span class="count"></span>
+        </button>
+        <button class="view" type="button" data-view="done">
+          已完成<span class="count"></span>
+        </button>
+        <button class="view" type="button" data-view="note">便签</button>
+        <button class="view" type="button" data-view="settings">设置</button>
+      </nav>
+      <div id="search-wrap" class="search-wrap" hidden>
+        <input
+          id="search"
+          class="input search"
+          type="search"
+          placeholder="搜索标题、发件人、内容…"
+        />
+      </div>
+    </div>
+
+    <main class="workspace">
+      <section id="task-list" class="list" aria-live="polite"></section>
+      <div id="detail-mask" class="detail-mask" hidden>
+        <aside id="detail" class="detail" role="dialog" aria-modal="true" aria-label="任务详情"></aside>
+      </div>
+    </main>
+
+    <div id="toast" class="toast" hidden></div>
+  </body>
+</html>

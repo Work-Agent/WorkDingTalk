@@ -9,6 +9,12 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const test = process.argv.includes('--test');
 const approval = process.argv.includes('--live');
 const live = approval || test || process.argv.includes('--readonly');
+if (approval) {
+  // 真实包 = 合并插件：审批 + 日清工作台共用一个引擎与一份 DWS 运行时。
+  const { buildMerged } = await import('./build-merged.mjs');
+  await buildMerged(join(root, 'build', 'dingtalk-oa-live'), { universal: true });
+  process.exit(0);
+}
 const destination = join(root, 'build', approval ? 'dingtalk-oa-live' : test ? 'dingtalk-oa-test' : live ? 'dingtalk-oa-readonly' : 'dingtalk-oa');
 const dist = join(destination, 'dist');
 const { name, version, type, description, exports, workstudio } = JSON.parse(

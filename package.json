@@ -1,9 +1,9 @@
 {
   "name": "workstudio-dingtalk-oa",
-  "version": "0.2.10",
+  "version": "0.3.6",
   "private": true,
   "type": "module",
-  "description": "WorkStudio 钉钉审批插件",
+  "description": "WorkStudio 钉钉审批与日清工作台插件",
   "engines": {
     "node": ">=24"
   },
@@ -33,7 +33,8 @@
     "package:readonly": "npm run check && node scripts/build.mjs --readonly && node scripts/package.mjs --readonly",
     "package:live": "npm run check && node scripts/build.mjs --live && node scripts/package.mjs --live",
     "package:test": "npm run check && node scripts/build.mjs --test && node scripts/package.mjs --test",
-    "smoke:runtime": "node scripts/smoke-runtime.mjs"
+    "smoke:runtime": "node scripts/smoke-runtime.mjs",
+    "build:merged": "node scripts/build-merged.mjs"
   },
   "devDependencies": {
     "@types/node": "24.10.2",
