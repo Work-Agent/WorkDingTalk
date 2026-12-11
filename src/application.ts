@@ -14,7 +14,7 @@ import { leaveTemplateApprovers } from './application-leave-route.js';
 import { leaveChoices, leaveDuration, leaveRange } from './application-leave.js';
 import { checkValues, fieldDefaults, formFields, required } from './application-fields.js';
 import { gooutRequest, gooutReview, repairPlans, repairWire } from './application-attendance.js';
-import { conversationFiles, discardApplicationFile, fileDestination, isFileField, stageApplicationFile, uploadApplicationFile,
+import { compatibleFileFields, conversationFiles, discardApplicationFile, fileDestination, isFileField, stageApplicationFile, uploadApplicationFile,
   type ApplicationUpload, type FileField, type StagedFile, type UploadType } from './application-files.js';
 import { tripPreview } from './application-trip.js';
 
@@ -24,7 +24,7 @@ type WireValue = { name: string; value: string | number; id?: string; extValue?:
 type OvertimeReview = { key: string; rule: OvertimeRule; quote: OvertimeQuote; wire?: WireValue };
 type Submission = { processCode: string; deptId: number; formComponentValues: WireValue[];
   targetSelectActioners?: Array<{ actionerKey: string; actionerStaffIds: string[] }> };
-type DraftFile = StagedFile & { field: string; receipt?: ApplicationUpload };
+type DraftFile = StagedFile & { field?: string; receipt?: ApplicationUpload };
 type ApplicationFiles = {
   tempDir: string;
   resolveInput(token: string): string;
@@ -304,22 +304,34 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     });
   }
 
-  function checkFileLimit(entry: DraftEntry, field: FileField) {
-    if (entry.files.size >= 100) throw new Error('当前草稿最多可添加 100 个文件。');
+  function checkFieldFileLimit(entry: DraftEntry, field: FileField) {
     if (fileIds(entry.view.values, field.name).length >= field.fileLimit!) {
       throw new Error('「' + field.name + '」最多可添加 ' + field.fileLimit + ' 个文件。');
     }
   }
 
-  function addDraftFile(entry: DraftEntry, field: FileField, file: StagedFile) {
-    const id = 'file:' + randomUUID();
-    entry.files.set(id, { ...file, field: field.name });
+  function checkFileLimit(entry: DraftEntry, field?: FileField) {
+    if (entry.files.size >= 100) throw new Error('当前草稿最多可添加 100 个文件。');
+    if (field) checkFieldFileLimit(entry, field);
+  }
+
+  function updateDraftFiles(entry: DraftEntry, update: Partial<ApplicationDraft>) {
     entry.fileVersion++;
     entry.intent = undefined;
-    entry.view = { ...entry.view, phase: 'editing', values: {
-      ...entry.view.values, [field.name]: [...fileIds(entry.view.values, field.name), id],
-    }, fileNames: { ...entry.view.fileNames, [id]: file.name } };
-    return { id, name: file.name };
+    entry.view = { ...entry.view, ...update, phase: 'editing' };
+  }
+
+  function addDraftFile(entry: DraftEntry, field: FileField | undefined, file: StagedFile) {
+    const id = 'file:' + randomUUID();
+    const targets = compatibleFileFields(entry.view.fields.filter(isFileField), file.name, file.size).map(({ name }) => name);
+    entry.files.set(id, { ...file, field: field?.name });
+    updateDraftFiles(entry, {
+      ...(field ? { values: { ...entry.view.values, [field.name]: [...fileIds(entry.view.values, field.name), id] } }
+        : { pendingFileIds: [...(entry.view.pendingFileIds ?? []), id] }),
+      fileNames: { ...entry.view.fileNames, [id]: file.name },
+      fileTargets: { ...entry.view.fileTargets, [id]: targets },
+    });
+    return { id, name: file.name, targets };
   }
 
   async function resolvePerson(owner: Account, applicant: string, name: string): Promise<string> {
@@ -629,11 +641,17 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
         for (const { ref, name, field } of conversationFiles(attachments.refs)) {
           const target = fileDestination(fields, name, field);
           try {
-            if (!target) throw new Error('请选择表单中的图片或附件栏。');
+            if (!target && (field || !compatibleFileFields(fields, name).length)) {
+              throw new Error('请选择表单中的图片或附件栏。');
+            }
             checkFileLimit(entry, target);
-            const file = await stageApplicationFile(fileAccess.tempDir, target.input, name, await attachments.read(ref).catch(() => {
+            const bytes = await attachments.read(ref).catch(() => {
               throw new Error('无法读取对话原文件。');
-            }));
+            });
+            if (!target && !compatibleFileFields(fields, name, bytes.byteLength).length) {
+              throw new Error('图片超过 10 MB，当前表单没有可用的附件栏。');
+            }
+            const file = await stageApplicationFile(fileAccess.tempDir, target?.input ?? 'attachment', name, bytes);
             addDraftFile(entry, target, file);
           } catch (error) {
             skipped.push(name + '（' + (error instanceof Error ? error.message : '读取失败') + '）');
@@ -676,19 +694,38 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       const file = entry.files.get(id);
       if (!file) return;
       entry.files.delete(id);
-      entry.fileVersion++;
-      entry.intent = undefined;
       const fileNames = { ...entry.view.fileNames };
+      const fileTargets = { ...entry.view.fileTargets };
       delete fileNames[id];
-      entry.view = { ...entry.view, phase: 'editing', fileNames, values: {
-        ...entry.view.values, [file.field]: fileIds(entry.view.values, file.field).filter((fileId) => fileId !== id),
-      } };
+      delete fileTargets[id];
+      const values = { ...entry.view.values };
+      if (file.field) values[file.field] = fileIds(values, file.field).filter((fileId) => fileId !== id);
+      updateDraftFiles(entry, { fileNames, fileTargets, values, pendingFileIds: entry.view.pendingFileIds?.filter((fileId) => fileId !== id) });
       await discardApplicationFile(file);
+    },
+    async moveFile(ref: string, revision: unknown, id: string, fieldName: string) {
+      const entry = draftFor(ref, await account());
+      draftChange(entry, revision, ['editing', 'ready']);
+      const file = entry.files.get(id);
+      const fields = entry.view.fields.filter(isFileField);
+      const target = fields.find(({ name }) => name === fieldName);
+      if (!file || !target || !entry.view.fileTargets?.[id]?.includes(fieldName)) {
+        throw new Error('请选择此草稿中与文件兼容的图片或附件栏。');
+      }
+      if (file.field === fieldName) return;
+      checkFieldFileLimit(entry, target);
+      const values = { ...entry.view.values };
+      if (file.field) values[file.field] = fileIds(values, file.field).filter((fileId) => fileId !== id);
+      values[fieldName] = [...fileIds(values, fieldName), id];
+      if (fields.find(({ name }) => name === file.field)?.input !== target.input) delete file.receipt;
+      file.field = fieldName;
+      updateDraftFiles(entry, { values, pendingFileIds: entry.view.pendingFileIds?.filter((fileId) => fileId !== id) });
     },
     async preview(ref: string, revision: unknown, raw: unknown, department: string, people: unknown, selection?: unknown) {
       const owner = await account();
       const entry = draftFor(ref, owner);
       draftChange(entry, revision, ['editing', 'ready']);
+      if (entry.view.pendingFileIds?.length) throw new Error('请先为待分配的文件选择上传栏，或移除文件。');
       const fileVersion = entry.fileVersion;
       const changed = change(entry.view, entry.view, raw, department);
       fileSelections(changed.fields.filter(isFileField), changed.values, entry.files);

@@ -1416,6 +1416,89 @@ test('application files are staged locally and cleared when removed, cancelled, 
   assert.deepEqual(operations, ['attachment', 'image', 'image', 'create']);
 });
 
+test('ambiguous application files stay in the draft and can be assigned or moved', async () => {
+  const bundle = join(directory, 'application-file-routing.mjs');
+  await build({ stdin: { contents: `export { makeApplications } from './src/application.ts';
+    export { applicationCommands } from './src/application-commands.ts';`, resolveDir: process.cwd() },
+    outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { makeApplications, applicationCommands } = await import(pathToFileURL(bundle).href);
+  const tempDir = await mkdtemp(join(directory, 'routed-files-'));
+  const code = 'PROC-routing';
+  const operations = [];
+  let failUpload = true;
+  const attachment = (name) => ({ spaceId: 'space', fileId: name, fileName: name, fileSize: '10', fileType: 'pdf' });
+  const app = makeApplications({
+    async account() { return { authenticated: true, corp_id: 'org', user_id: 'employee' }; },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode: code, processName: '附件审批' }] } }; },
+    async self() { return [{ corpId: 'org', userId: 'employee', orgUserName: '员工', depts: [{ deptId: 42, deptName: '产品部' }] }]; },
+    async schema() { return { result: { processCode: code, content: [
+      { componentName: 'DDAttachment', props: { label: '材料甲', maxUpload: 1 } },
+      { componentName: 'DDAttachment', props: { label: '材料乙' } },
+      { componentName: 'DDPhotoField', props: { label: '图片' } },
+    ] } }; },
+    async forecast() {
+      return { result: { forecastSuccess: true, workflowActivityRuleVOs: [
+        { activityType: 'approver', activityName: '主管审批', activityActioners: [{ name: '主管', emplId: 'first' }] },
+      ] } };
+    },
+    async create(_, request) {
+      assert.deepEqual(request.formComponentValues.map(({ name, value }) => [name, JSON.parse(value)]), [
+        ['材料甲', [attachment('证明.pdf')]], ['材料乙', [attachment('补充.pdf')]], ['图片', ['image-receipt']],
+      ]);
+      operations.push('create');
+      return { success: true, result: 'created-instance' };
+    },
+    async instance() { return { result: { processInstanceId: 'created-instance', processCode: code } }; },
+  }, () => {}, {
+    tempDir,
+    async upload(_, type, path, name) {
+      assert.equal(await readFile(path, 'utf8'), name);
+      operations.push(type + ':' + name);
+      if (name === '补充.pdf' && failUpload) throw new Error('upload failed');
+      return type === 'image' ? { data: { mediaIdV2: 'image-receipt' } } : { data: attachment(name) };
+    },
+  });
+  const { ref } = await app.prepare(code, {}, '', undefined, {
+    refs: ['证明.pdf', '不随单.pdf', { ref: '截图.png', field: '材料乙' }, { ref: '补充.pdf', field: '材料乙' }],
+    async read(name) { return Buffer.from(name); },
+  });
+  const move = (revision, id, field) => applicationCommands(() => app)['dingtalk-oa.moveApplicationFile'].run({ ref, revision, id, field });
+  const draft = await app.view(ref);
+  const [pending, unwanted] = draft.pendingFileIds;
+  const [image, extra] = draft.values.材料乙;
+  assert.equal(draft.fileNames[pending], '证明.pdf');
+  assert.deepEqual(draft.fileTargets[pending], ['材料甲', '材料乙']);
+  assert.deepEqual(draft.fileTargets[image], ['材料甲', '材料乙', '图片']);
+  await assert.rejects(app.preview(ref, 0, draft.values, '42', {}), /待分配/);
+  await assert.rejects(move(0, pending, '图片'), /兼容/);
+  await move(0, pending, '材料甲');
+  await assert.rejects(move(0, image, '材料甲'), /最多可添加 1 个/);
+  await app.removeFile(ref, 0, unwanted);
+  const assigned = await app.view(ref);
+  assert.deepEqual(assigned.pendingFileIds, []);
+  assert.deepEqual(assigned.values.材料甲, [pending]);
+  assert.equal(assigned.fileNames[unwanted], undefined);
+  const ready = await app.preview(ref, 0, assigned.values, '42', {});
+  assert.equal(ready.phase, 'ready');
+  assert.deepEqual(operations, []);
+  const failed = await app.confirm(ref, ready.revision);
+  assert.equal(failed.phase, 'editing');
+  assert.match(failed.message, /补充\.pdf/);
+  await move(failed.revision, image, '图片');
+  const moved = await app.view(ref);
+  assert.deepEqual(moved.values.材料乙, [extra]);
+  assert.deepEqual(moved.values.图片, [image]);
+  assert.equal(moved.fileNames[image], '截图.png');
+  failUpload = false;
+  const retry = await app.preview(ref, moved.revision, moved.values, '42', {});
+  assert.equal((await app.confirm(ref, retry.revision)).phase, 'submitted');
+  assert.deepEqual(operations, [
+    'attachment:证明.pdf', 'attachment:截图.png', 'attachment:补充.pdf',
+    'attachment:补充.pdf', 'image:截图.png', 'create',
+  ]);
+  assert.deepEqual(await readdir(tempDir), []);
+});
+
 test('trip timing reminders follow the current neighboring periods and leave the draft untouched', async () => {
   const bundle = join(directory, 'application-trip-reminders.mjs');
   await build({ entryPoints: ['src/application-trip-reminders.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'browser' });

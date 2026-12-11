@@ -45,6 +45,13 @@ export function applicationCommands(active: () => ReturnType<typeof makeApplicat
       args: { revision: { type: 'number', required: true }, id: { type: 'string', required: true } },
       async run({ ref, revision, id }) { await active().removeFile(ref, revision, String(id)); },
     },
+    'dingtalk-oa.moveApplicationFile': {
+      expose: { agent: false },
+      summary: '为暂存文件选择或更换当前草稿的附件栏',
+      args: { revision: { type: 'number', required: true }, id: { type: 'string', required: true },
+        field: { type: 'string', required: true } },
+      async run({ ref, revision, id, field }) { await active().moveFile(ref, revision, String(id), String(field)); },
+    },
     'dingtalk-oa.previewApplication': {
       summary: '校验用户填写的字段并预测审批路径',
       args: { values: { type: 'string', required: true }, department: { type: 'string', required: true },

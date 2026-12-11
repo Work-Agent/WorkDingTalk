@@ -108,6 +108,8 @@ export type ApplicationDraft = ApplicationForm & {
   attendanceReview?: AttendanceReview;
   tripReview?: TripReview;
   fileNames?: Record<string, string>;
+  fileTargets?: Record<string, string[]>;
+  pendingFileIds?: string[];
   phase: 'editing' | 'ready' | 'submitting' | 'submitted' | 'uncertain';
   review?: { source?: 'template'; lines: string[]; nodes: ApplicationRouteNode[]; people: Record<string, string[]> };
   instance?: { ref: string; title: string; id: string };
