@@ -9,9 +9,10 @@ export type UploadType = 'image' | 'attachment';
 export type FileField = ApplicationField & { input: UploadType };
 type Attachment = { spaceId: string; fileName: string; fileSize: string; fileType: string; fileId: string };
 export type ApplicationUpload = string | Attachment;
-export type StagedFile = { name: string; path: string };
+export type StagedFile = { name: string; path: string; size: number };
 
 const imageName = /\.(jpg|jpeg|png|gif|webp|bmp)$/i;
+const imageLimit = 10 * 1024 * 1024;
 
 export function isFileField(field: ApplicationField): field is FileField {
   return field.input === 'image' || field.input === 'attachment';
@@ -36,11 +37,15 @@ export function conversationFiles(raw: unknown) {
   });
 }
 
+export function compatibleFileFields(fields: FileField[], name: string, size = 0) {
+  const image = imageName.test(name) && size <= imageLimit;
+  return fields.filter((field) => field.input === 'attachment' || image);
+}
+
 export function fileDestination(fields: FileField[], name: string, requested: string | undefined) {
-  const image = imageName.test(name);
-  const compatible = fields.filter((field) => image || field.input === 'attachment');
+  const compatible = compatibleFileFields(fields, name);
   if (requested) return compatible.find(({ name }) => name === requested);
-  const photoFields = image ? compatible.filter(({ input }) => input === 'image') : [];
+  const photoFields = compatible.filter(({ input }) => input === 'image');
   const preferred = photoFields.length ? photoFields : compatible;
   return preferred.length === 1 ? preferred[0] : undefined;
 }
@@ -51,7 +56,7 @@ export async function stageApplicationFile(tempDir: string, type: UploadType, na
   if (type === 'image' && !imageName.test(name)) throw new Error('请选择钉钉支持的图片格式。');
   const info = typeof source === 'string' ? await lstat(source) : undefined;
   const size = typeof source === 'string' ? (info?.isFile() ? info.size : 0) : source.byteLength;
-  if (!size || size > (type === 'image' ? 10 : 40) * 1024 * 1024) {
+  if (!size || size > (type === 'image' ? imageLimit : 40 * 1024 * 1024)) {
     throw new Error(type === 'image' ? '请选择非空且小于或等于 10 MB 的图片。' : '请选择非空且小于或等于 40 MB 的文件。');
   }
   await mkdir(tempDir, { recursive: true, mode: 0o700 });
@@ -60,7 +65,7 @@ export async function stageApplicationFile(tempDir: string, type: UploadType, na
   try {
     if (typeof source === 'string') await copyFile(source, path);
     else await writeFile(path, source, { mode: 0o600 });
-    return { name, path };
+    return { name, path, size };
   } catch (error) {
     await rm(folder, { recursive: true, force: true });
     throw error;

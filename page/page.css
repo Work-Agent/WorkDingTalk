@@ -426,6 +426,20 @@ main:has(.application-view) .oa-create button.primary:hover:not(:disabled) { bac
 .application-file-name { display: flex; align-items: center; min-width: 0; gap: 8px; font-size: 13px; overflow-wrap: anywhere; }
 .application-file-icon { flex: 0 0 11px; height: 14px; border: 1px solid currentColor; border-radius: 2px; color: var(--work-blue); }
 .application-file-icon::after { content: ""; display: block; margin: 5px 2px 0; height: 3px; border-block: 1px solid currentColor; }
+.application-file-actions { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.application-file-target {
+  width: auto;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 32px;
+  padding: 3px 6px;
+  border: 1px solid var(--work-border);
+  border-radius: 6px;
+  background: var(--work-card);
+  color: var(--ink);
+  font-size: 12px;
+}
+.application-file-target:focus-visible { outline: 2px solid var(--work-blue); outline-offset: 2px; }
 button.application-file-remove { border-color: transparent; background: transparent; color: var(--muted); font-size: 12px; min-height: 32px; white-space: nowrap; }
 .application-file-notice { padding: 0 10px 7px; font-size: 12px; color: var(--muted); }
 .application-file-notice:empty { padding: 0; }

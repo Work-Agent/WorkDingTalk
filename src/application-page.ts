@@ -1,5 +1,6 @@
 import { applicationPrefix, attendanceUnit, blockingFields, maxTripLegs, type ApplicationDraft, type ApplicationField, type ApplicationOption, type ApplicationTemplate,
   type ApplicationValue, type ApplicationValues, type AttendanceReview, type AttendanceUnit, type GooutSuite, type LeaveOption, type OvertimePreview, type OvertimeUnit } from './application-contract.js';
+import type { FileField } from './application-files.js';
 import { tripTimingReminders } from './application-trip-reminders.js';
 import { button, call, node, openResource } from './live-page.js';
 
@@ -124,84 +125,140 @@ function fileName(name: string) {
   return item;
 }
 
-function fileControl(field: ApplicationField, values: string[], draft: ApplicationDraft): FieldControl {
-  const group = node('fieldset', undefined, 'application-file-field');
-  const legend = fieldTitle('legend', field.name, field.required);
-  if (field.required) legend.setAttribute('aria-label', field.name + '（必填）');
-  const box = node('div', undefined, 'application-file-box');
-  const tools = node('div', undefined, 'application-file-tools');
-  const choose = node('label', undefined, 'application-file-picker');
-  const input = node('input');
-  input.type = 'file';
-  input.multiple = true;
-  if (field.input === 'image') input.accept = '.jpg,.jpeg,.png,.gif,.webp,.bmp';
-  choose.append(input, node('span', field.input === 'image' ? '选择图片' : '选择附件'));
-  const selected = new Map(values.flatMap((id) => draft.fileNames?.[id] ? [[id, draft.fileNames[id]]] : []));
-  const count = node('span', undefined, 'application-file-count');
-  const notice = node('p', undefined, 'application-file-notice');
-  notice.setAttribute('role', 'status');
-  const list = node('ul', undefined, 'application-file-list');
-  let editingFiles = 0;
+function editApplicationFiles(draft: ApplicationDraft) {
+  const files = new Map(Object.entries(draft.fileNames ?? {}).map(([id, name]) =>
+    [id, { name, targets: draft.fileTargets?.[id] ?? [] }]));
+  const controls = new Map<string, ReturnType<typeof fileControl>>();
+  let editing = false;
 
-  function showFiles() {
-    count.textContent = selected.size ? `已添加 ${selected.size} / ${field.fileLimit} 个` : `最多 ${field.fileLimit} 个`;
-    list.hidden = !selected.size;
-    list.replaceChildren(...Array.from(selected, ([id, name]) => {
-      const row = node('li');
-      const remove = button('移除', async () => {
-        editingFiles++;
-        notice.textContent = '';
-        try {
-          await call('removeApplicationFile', { revision: draft.revision, id });
-          selected.delete(id);
-          showFiles();
-          input.focus();
-        } catch (error) {
-          notice.textContent = error instanceof Error ? error.message : '移除失败，请重试。';
-        } finally { editingFiles--; }
-      }, 'application-file-remove');
-      remove.setAttribute('aria-label', '移除 ' + name);
-      row.append(fileName(name), remove);
-      return row;
-    }));
-  }
-
-  input.addEventListener('change', async () => {
-    const files = Array.from(input.files ?? []);
-    if (!files.length) return;
-    input.value = '';
-    if (selected.size + files.length > field.fileLimit!) {
-      notice.textContent = '「' + field.name + '」最多可添加 ' + field.fileLimit + ' 个文件。';
+  async function edit(notice: HTMLParagraphElement, fallback: string, action: () => Promise<void>) {
+    if (editing) {
+      notice.textContent = '请等当前文件调整完成。';
       return;
     }
-    editingFiles++;
-    const restoreFocus = document.activeElement === input;
-    input.disabled = true;
-    notice.textContent = '正在添加文件…';
+    editing = true;
+    notice.textContent = '';
     try {
-      for (const file of files) {
-        const { token, name } = await window.workStudio.fileToken(file);
-        const saved = await call<{ id: string; name: string }>('addApplicationFile', { revision: draft.revision, field: field.name, inputToken: token, name });
-        selected.set(saved.id, saved.name);
-        showFiles();
-      }
-      notice.textContent = '';
+      await action();
     } catch (error) {
-      notice.textContent = error instanceof Error ? error.message : '添加失败，请重试。';
+      notice.textContent = error instanceof Error ? error.message : fallback;
     } finally {
-      editingFiles--;
-      input.disabled = false;
-      if (restoreFocus && document.activeElement === document.body) input.focus({ preventScroll: true });
+      editing = false;
     }
-  });
-  showFiles();
-  tools.append(count, choose);
-  box.append(tools, list, notice);
-  group.append(legend, box);
-  return { element: group, read: () => {
-    if (editingFiles) throw new Error('请等「' + field.name + '」的文件调整完成后再核对。');
-    return [...selected.keys()];
-  } };
+  }
+
+  function fileControl(field: FileField | undefined, ids: string[]) {
+    const key = field?.name ?? '';
+    const selected = new Set(ids.filter((id) => files.has(id)));
+    const group = node('fieldset', undefined, 'application-file-field');
+    const legend = fieldTitle('legend', field?.name ?? '待选择上传栏的文件', field?.required ?? false);
+    if (field?.required) legend.setAttribute('aria-label', field.name + '（必填）');
+    const box = node('div', undefined, 'application-file-box');
+    const list = node('ul', undefined, 'application-file-list');
+    const notice = node('p', undefined, 'application-file-notice');
+    notice.setAttribute('role', 'status');
+    const count = node('span', undefined, 'application-file-count');
+    const input = field && node('input');
+
+    function showFiles(focusId?: string) {
+      group.hidden = !field && !selected.size;
+      if (field) count.textContent = selected.size ? `已添加 ${selected.size} / ${field.fileLimit} 个` : `最多 ${field.fileLimit} 个`;
+      list.hidden = !selected.size;
+      let focus: HTMLElement | undefined;
+      list.replaceChildren(...Array.from(selected, (id) => {
+        const { name, targets } = files.get(id)!;
+        const row = node('li');
+        const actions = node('div', undefined, 'application-file-actions');
+        const remove = button('移除', () => edit(notice, '移除失败，请重试。', async () => {
+          await call('removeApplicationFile', { revision: draft.revision, id });
+          selected.delete(id);
+          files.delete(id);
+          showFiles();
+          (input ?? list.querySelector<HTMLElement>('select, button') ?? controls.values().next().value?.input)?.focus();
+        }), 'application-file-remove');
+        remove.setAttribute('aria-label', '移除 ' + name);
+        let move: HTMLSelectElement | undefined;
+        if (targets.some((target) => target !== key)) {
+          move = selectOptions(targets.map((name) => ({ id: name, name })), key, '选择上传栏');
+          move.className = 'application-file-target';
+          move.options[0]!.disabled = true;
+          move.setAttribute('aria-label', '为「' + name + '」选择上传栏');
+          const select = move;
+          select.onchange = () => {
+            const destination = select.value;
+            select.value = key;
+            const target = controls.get(destination);
+            if (destination === key || !target) return;
+            void edit(notice, '换栏失败，请重试。', async () => {
+              await call('moveApplicationFile', { revision: draft.revision, id, field: destination });
+              selected.delete(id);
+              target.selected.add(id);
+              showFiles();
+              target.showFiles(id);
+            });
+          };
+          actions.append(move);
+        }
+        if (id === focusId) focus = move ?? remove;
+        actions.append(remove);
+        row.append(fileName(name), actions);
+        return row;
+      }));
+      focus?.focus();
+    }
+
+    if (field && input) {
+      const tools = node('div', undefined, 'application-file-tools');
+      const choose = node('label', undefined, 'application-file-picker');
+      input.type = 'file';
+      input.multiple = true;
+      if (field.input === 'image') input.accept = '.jpg,.jpeg,.png,.gif,.webp,.bmp';
+      choose.append(input, node('span', field.input === 'image' ? '选择图片' : '选择附件'));
+      tools.append(count, choose);
+      box.append(tools);
+      input.addEventListener('change', async () => {
+        const incoming = Array.from(input.files ?? []);
+        input.value = '';
+        if (!incoming.length) return;
+        if (selected.size + incoming.length > field.fileLimit!) {
+          notice.textContent = '「' + field.name + '」最多可添加 ' + field.fileLimit + ' 个文件。';
+          return;
+        }
+        const restoreFocus = document.activeElement === input;
+        input.disabled = true;
+        await edit(notice, '添加失败，请重试。', async () => {
+          notice.textContent = '正在添加文件…';
+          for (const file of incoming) {
+            const { token, name } = await window.workStudio.fileToken(file);
+            const saved = await call<{ id: string; name: string; targets: string[] }>('addApplicationFile', {
+              revision: draft.revision, field: key, inputToken: token, name,
+            });
+            files.set(saved.id, saved);
+            selected.add(saved.id);
+            showFiles();
+          }
+          notice.textContent = '';
+        });
+        input.disabled = false;
+        if (restoreFocus && document.activeElement === document.body) input.focus({ preventScroll: true });
+      });
+    }
+    box.append(list, notice);
+    group.append(legend, box);
+    showFiles();
+    return { element: group, input, selected, showFiles, read() {
+      if (editing) throw new Error('请等文件调整完成后再核对。');
+      return [...selected];
+    } };
+  }
+
+  for (const field of draft.fields) {
+    if (field.input !== 'image' && field.input !== 'attachment') continue;
+    const value = draft.values[field.name];
+    controls.set(field.name, fileControl(field as FileField, Array.isArray(value) ? value as string[] : []));
+  }
+  const pending = draft.pendingFileIds?.length ? fileControl(undefined, draft.pendingFileIds).element : undefined;
+  return { controls, pending };
 }
 
 function controlFor(field: ApplicationField, value?: ApplicationValue, unit?: OvertimeUnit, leaveTypes: LeaveOption[] = [], attendance?: AttendanceReview): FieldControl {
@@ -669,14 +726,18 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     card.append(form);
     body.append(card);
     const department = selectOptions(draft.departments, draft.department, '选择所属部门');
+    const files = editApplicationFiles(draft);
     const fields = draft.fields.map((field) => {
       const value = draft.values[field.name];
-      const control = field.input === 'image' || field.input === 'attachment'
-        ? fileControl(field, Array.isArray(value) ? value as string[] : [], draft)
-        : controlFor(field, value, draft.overtimeUnit, draft.leaveTypes, draft.attendanceReview);
+      const control = files.controls.get(field.name)
+        ?? controlFor(field, value, draft.overtimeUnit, draft.leaveTypes, draft.attendanceReview);
       return [field.name, control, field] as const;
     });
     form.append(label('发起部门', department, true));
+    if (files.pending) {
+      files.pending.classList.add('application-field-wide');
+      form.append(files.pending);
+    }
     let tripEditor: readonly [string, FieldControl, ApplicationField] | undefined;
     let fileGroup: HTMLDivElement | undefined;
     for (const entry of fields) {
