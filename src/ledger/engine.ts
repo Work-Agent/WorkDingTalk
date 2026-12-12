@@ -6,7 +6,7 @@
  * - 钉钉走随插件分发的 dws 运行时，使用插件自己的配置目录（一次设备授权），
  *   只读消息与日程；回复消息仍交给助手按执行指令完成。
  * - 判定是纯本地规则（噪音过滤 + 会议识别 + 业务标签关键词 + 动作词），离线可用。
- * - 通知走「与本人的钉钉单聊」，只发给授权用户自己，不进群。
+ * - 通知优先走企业内部应用机器人「工作通知」，未配置时退回钉钉待办/本人单聊。
  * - 后台轮询、消息监听与早报只在应用运行期间生效。
  */
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -41,11 +41,15 @@ import {
 } from './note.ts';
 import { syncMail } from './mail-source.ts';
 import {
-  attendeeMeetingNotice,
+  fmtWhen,
   meetingDetectedCard,
-  meetingSoonCard,
-  testCard,
+  meetingReminderMarkdown,
+  meetingReminderTitle,
 } from './notify.ts';
+import {
+  sendWorkNotify,
+  type WorkNotifyConfig,
+} from './work-notify.ts';
 import { LedgerStore } from './store.ts';
 import {
   labelOf,
@@ -192,9 +196,30 @@ function schedule(active: PluginScope): void {
 
 /** 通知只发到与本人的钉钉单聊，不进群、不打扰别人。 */
 async function notify(
-  _active: PluginScope,
+  active: PluginScope,
   message: { title: string; text: string },
 ): Promise<{ ok: boolean; error?: string }> {
+  const config = resolveConfig(rawSettingsFromScope(active));
+  const channel = workNotifyOf(config);
+  if (channel) {
+    const account = dws?.selfAccount();
+    if (account) {
+      const work = await sendWorkNotice(
+        active,
+        channel,
+        [account.userId],
+        message.title,
+        message.text,
+      );
+      if (work.ok) {
+        store?.setMeta('notifyLastOkAt', new Date().toISOString());
+        store?.setMeta('notifyLastError', '');
+        store?.setMeta('notifyTarget', `${account.userName}（工作通知）`);
+        return { ok: true };
+      }
+      store?.setMeta('notifyLastError', work.error ?? '发送工作通知失败');
+    }
+  }
   if (!dws) {
     store?.setMeta('notifyLastError', 'dws 尚未就绪');
     return { ok: false, error: 'dws 尚未就绪' };
@@ -208,6 +233,39 @@ async function notify(
   } else {
     store?.setMeta('notifyLastError', result.error ?? '发送失败');
   }
+  return result;
+}
+
+/** 工作通知通道：只有开关打开且三项凭据齐全才可用。 */
+function workNotifyOf(config: LedgerConfig): WorkNotifyConfig | null {
+  if (!config.workNotifyEnabled) return null;
+  if (
+    !config.workNotifyAppKey ||
+    !config.workNotifyAppSecret ||
+    !config.workNotifyAgentId
+  ) {
+    return null;
+  }
+  return {
+    appKey: config.workNotifyAppKey,
+    appSecret: config.workNotifyAppSecret,
+    agentId: config.workNotifyAgentId,
+    link: config.workNotifyLink,
+  };
+}
+
+async function sendWorkNotice(
+  active: PluginScope,
+  channel: WorkNotifyConfig,
+  userIds: string[],
+  title: string,
+  text: string,
+): Promise<{ ok: boolean; error?: string }> {
+  const result = await sendWorkNotify(channel, userIds, title, text);
+  if (!result.ok && result.unauthorized) {
+    store?.setMeta('notifyLastError', `${result.error ?? ''}（请检查 AppKey/AppSecret）`);
+  }
+  void active;
   return result;
 }
 
@@ -267,11 +325,54 @@ async function sendSoon(active: PluginScope, task: TaskRow): Promise<void> {
   if (store?.meta(marker) === task.dueAt) return;
   if (!task.dueAt) return;
   if (Date.parse(task.dueAt) <= Date.now()) return;
-  const result = await notify(active, meetingSoonCard(task));
-  if (result.ok) store?.setMeta(marker, task.dueAt);
+  if (!dws) {
+    store?.setMeta('notifyLastError', 'dws 尚未就绪');
+    return;
+  }
+  const account = dws.selfAccount();
+  if (!account) {
+    store?.setMeta('notifyLastError', '未找到当前钉钉账号');
+    return;
+  }
+  const config = resolveConfig(rawSettingsFromScope(active));
+  const title = meetingReminderTitle(task);
+  const markdown = meetingReminderMarkdown(task, {
+    leadMinutes: Math.round(config.reminderMinutes),
+  });
+  // 配置了工作通知就先发工作通知（有角标、像官方提醒）；失败再退回钉钉待办。
+  const channel = workNotifyOf(config);
+  if (channel) {
+    const work = await sendWorkNotice(
+      active,
+      channel,
+      [account.userId],
+      title,
+      markdown,
+    );
+    if (work.ok) {
+      store?.setMeta(marker, task.dueAt);
+      store?.setMeta('notifyLastOkAt', new Date().toISOString());
+      store?.setMeta('notifyLastError', '');
+      store?.setMeta('notifyTarget', `${account.userName}（工作通知）`);
+      active.log.info(`[reminder] ${task.id} 会前工作通知：成功`);
+      return;
+    }
+    store?.setMeta('notifyLastError', work.error ?? '发送工作通知失败');
+    active.log.warn(`[reminder] ${task.id} 工作通知失败，改发待办：${work.error ?? ''}`);
+  }
+  const result = dws.createTodo(account.userId, title, task.dueAt);
+  if (result.ok) {
+    store?.setMeta(marker, task.dueAt);
+    store?.setMeta('notifyLastOkAt', new Date().toISOString());
+    store?.setMeta('notifyLastError', '');
+    store?.setMeta('notifyTarget', account.userName);
+  } else {
+    store?.setMeta('notifyLastError', result.error ?? '创建待办失败');
+  }
+  active.log.info(`[reminder] ${task.id} 会前待办：${result.ok ? '成功' : result.error ?? '失败'}`);
 }
 
-/** 会前给参会人（不含发起人；本人是参会人时也发）排单聊提醒。 */
+/** 会前给参会人（不含发起人与本人）排钉钉待办提醒。 */
 function scheduleAttendees(active: PluginScope, task: TaskRow): void {
   const config = resolveConfig(rawSettingsFromScope(active));
   if (!config.attendeeNotifyEnabled) return;
@@ -296,7 +397,7 @@ function scheduleAttendees(active: PluginScope, task: TaskRow): void {
   attendeeTimers.set(key, handle);
 }
 
-/** 以本人钉钉单聊把会前提醒发给参会人：排除发起人，本人是参会人时照发。 */
+/** 以本人身份给参会人建钉钉待办：排除发起人和本人（本人走自己的会前待办）。 */
 async function sendAttendees(active: PluginScope, task: TaskRow): Promise<void> {
   if (!dws || !task.eventId || !task.dueAt) return;
   const config = resolveConfig(rawSettingsFromScope(active));
@@ -316,8 +417,10 @@ async function sendAttendees(active: PluginScope, task: TaskRow): Promise<void> 
     if (attendee.status === 'declined' || attendee.status === 'refused') {
       return false;
     }
-    // 发起人不通知；本人若只是参会人，照常通知。
-    if (organizer?.self === true) return attendee.self !== true;
+    // 本人已经由 sendSoon 给自己建待办，这里跳过，避免重复。
+    if (attendee.self === true) return false;
+    // 发起人不通知。
+    if (organizer?.self === true) return true;
     if (organizer?.userId && attendee.userId === organizer.userId) return false;
     if (organizer?.name && attendee.name === organizer.name) return false;
     return true;
@@ -326,23 +429,49 @@ async function sendAttendees(active: PluginScope, task: TaskRow): Promise<void> 
     store?.setMeta(marker, task.dueAt);
     return;
   }
-  const minutes = Math.max(0, Math.round((start - Date.now()) / 60_000));
-  const message = attendeeMeetingNotice(task, minutes);
+  const title = meetingReminderTitle(task);
+  const markdown = meetingReminderMarkdown(task, {
+    leadMinutes: Math.round(config.attendeeNotifyMinutes),
+  });
+  const channel = workNotifyOf(config);
+  if (channel) {
+    const work = await sendWorkNotice(
+      active,
+      channel,
+      recipients.map((attendee) => attendee.userId),
+      title,
+      markdown,
+    );
+    if (work.ok) {
+      for (const attendee of recipients) {
+        store?.setMeta(`attendeeTodo:${task.eventId}:${attendee.userId}:${start}`, '1');
+      }
+      store?.setMeta('attendeeLastOkAt', new Date().toISOString());
+      store?.setMeta(marker, task.dueAt);
+      store?.setMeta('attendeeLastError', '');
+      active.log.info(`[attendee] ${task.id} 工作通知：成功 ${recipients.length}`);
+      return;
+    }
+    store?.setMeta('attendeeLastError', work.error ?? '发送工作通知失败');
+    active.log.warn(`[attendee] ${task.id} 工作通知失败，改发待办：${work.error ?? ''}`);
+  }
   let failed = 0;
   let sent = 0;
   for (const attendee of recipients) {
-    const result = dws.sendUser(
-      attendee.userId,
-      message.text,
-      `attendee:${task.eventId}:${attendee.userId}:${start}`,
-    );
+    const doneMarker = `attendeeTodo:${task.eventId}:${attendee.userId}:${start}`;
+    if (store?.meta(doneMarker) === '1') {
+      sent += 1;
+      continue;
+    }
+    const result = dws.createTodo(attendee.userId, title, task.dueAt);
     if (result.ok) {
       sent += 1;
+      store?.setMeta(doneMarker, '1');
     } else {
       failed += 1;
       store?.setMeta('attendeeLastError', result.error ?? '发送失败');
       active.log.warn(
-        `[attendee] 通知 ${attendee.name || attendee.userId} 失败：${result.error ?? '未知错误'}`,
+        `[attendee] 给 ${attendee.name || attendee.userId} 建待办失败：${result.error ?? '未知错误'}`,
       );
     }
   }
@@ -1115,9 +1244,34 @@ const plugin = definePlugin({
         access = ctx.access;
         const active = scope;
         if (!active) throw new Error('插件尚未激活');
-        const result = await notify(active, testCard());
+        if (!dws) throw new Error('dws 尚未就绪');
+        const account = dws.selfAccount();
+        if (!account) throw new Error('未找到当前钉钉账号');
+        const config = resolveConfig(rawSettingsFromScope(active));
+        const channel = workNotifyOf(config);
+        if (channel) {
+          const sample = {
+            id: 'sample',
+            title: '产品周会',
+            dueAt: new Date(Date.now() + 90 * 60_000).toISOString(),
+            channel: '钉钉日历',
+          } as TaskRow;
+          const work = await sendWorkNotice(
+            active,
+            channel,
+            [account.userId],
+            meetingReminderTitle(sample),
+            meetingReminderMarkdown(sample, { leadMinutes: 15 }),
+          );
+          if (!work.ok) throw new Error(work.error ?? '发送工作通知失败');
+          return { channel: 'work', ok: true };
+        }
+        const result = dws.createTodo(
+          account.userId,
+          '【测试】WorkStudio 日清工作台已接通',
+        );
         if (!result.ok) throw new Error(result.error ?? '发送失败');
-        return result;
+        return { ...result, channel: 'todo' };
       },
     },
   },

@@ -361,6 +361,44 @@ export class DwsClient {
     };
   }
 
+  /**
+   * 给指定 userId 建一条钉钉待办：以官方「待办」提醒对方（creator 是当前登录用户）。
+   * 返回稳定 taskId；失败时给出错误文案。
+   */
+  createTodo(
+    userId: string,
+    title: string,
+    dueAt?: string,
+  ): { ok: boolean; taskId?: string; error?: string } {
+    const args = [
+      'todo',
+      '+create',
+      '--title',
+      title,
+      '--executors',
+      userId,
+      '-y',
+      '-f',
+      'json',
+    ];
+    if (dueAt) args.splice(6, 0, '--due', dueAt);
+    const result = this.run(args, 30_000);
+    const data = asRecord(parseJsonOutput(result.stdout));
+    const taskId = pickString(asRecord(data?.['data']), ['taskId']);
+    const outcome = pickString(data, ['outcome']);
+    const accepted =
+      data?.['ok'] === true &&
+      (outcome === 'success' || outcome === 'pending') &&
+      taskId !== '';
+    if (accepted) return { ok: true, taskId };
+    const errorRecord = asRecord(data?.['error']) ?? asRecord(data?.['errors']);
+    const error =
+      pickString(errorRecord, ['message']) ||
+      result.stderr.trim().slice(-300) ||
+      `dws 退出码 ${result.code ?? '未知'}`;
+    return { ok: false, error };
+  }
+
   /** 以本人身份给指定 userId 发钉钉单聊 Markdown。 */
   sendUser(
     userId: string,

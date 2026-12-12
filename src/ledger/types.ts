@@ -217,6 +217,16 @@ export interface LedgerConfig {
   briefTime: string;
   /** dws 可执行文件路径；留空用插件数据目录里的副本。 */
   dwsPath: string;
+  /** 用企业内部应用机器人发「工作通知」；默认关闭。 */
+  workNotifyEnabled: boolean;
+  /** 企业内部应用 AppKey。 */
+  workNotifyAppKey: string;
+  /** 企业内部应用 AppSecret。 */
+  workNotifyAppSecret: string;
+  /** 企业内部应用 AgentId。 */
+  workNotifyAgentId: string;
+  /** 工作通知卡片里「打开日清工作台」的链接，可留空。 */
+  workNotifyLink: string;
 }
 
 export const DEFAULT_CONFIG: LedgerConfig = {
@@ -235,6 +245,11 @@ export const DEFAULT_CONFIG: LedgerConfig = {
   briefEnabled: true,
   briefTime: '08:45',
   dwsPath: '',
+  workNotifyEnabled: false,
+  workNotifyAppKey: '',
+  workNotifyAppSecret: '',
+  workNotifyAgentId: '',
+  workNotifyLink: '',
 };
 
 /** HH:MM 归一化；非法输入退回默认值。 */
@@ -305,6 +320,11 @@ export function resolveConfig(raw: Record<string, unknown>): LedgerConfig {
     briefEnabled: raw['briefEnabled'] !== false,
     briefTime: resolveBriefTime(raw['briefTime']),
     dwsPath: String(raw['dwsPath'] ?? '').trim(),
+    workNotifyEnabled: raw['workNotifyEnabled'] === true,
+    workNotifyAppKey: String(raw['workNotifyAppKey'] ?? '').trim(),
+    workNotifyAppSecret: String(raw['workNotifyAppSecret'] ?? '').trim(),
+    workNotifyAgentId: String(raw['workNotifyAgentId'] ?? '').trim(),
+    workNotifyLink: String(raw['workNotifyLink'] ?? '').trim(),
   };
 }
 
@@ -325,6 +345,11 @@ export const WRITABLE_SETTING_KEYS = [
   'briefEnabled',
   'briefTime',
   'dwsPath',
+  'workNotifyEnabled',
+  'workNotifyAppKey',
+  'workNotifyAppSecret',
+  'workNotifyAgentId',
+  'workNotifyLink',
 ] as const;
 
 export function pickWritableSettings(
