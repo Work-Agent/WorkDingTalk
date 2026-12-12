@@ -236,39 +236,19 @@ export class DwsClient {
     };
   }
 
-  /** 以本人身份给指定 userId 发钉钉单聊 Markdown。 */
-  async sendUser(
-    userId: string,
-    markdown: string,
-    idempotencyKey: string,
-  ): Promise<{ ok: boolean; error?: string }> {
-    const result = await this.run(
-      [
-        'chat',
-        '+messages-send',
-        '--as',
-        'user',
-        '--user',
-        userId,
-        '--markdown',
-        markdown,
-        '--idempotency-key',
-        idempotencyKey,
-        '-f',
-        'json',
-      ],
-      30_000,
-    );
+  /** 钉钉待办只能指定单个执行人，所有写入固定在当前审批账号下。 */
+  async createTodo(userId: string, title: string, dueAt?: string) {
+    if (!userId || /[,\s]/.test(userId)) return { ok: false, error: '无效的待办执行人' };
+    const args = ['todo', '+create', '--title', title, '--executors', userId, '-y', '-f', 'json'];
+    if (dueAt) args.push('--due', dueAt);
+    const result = await this.run(args);
     const data = asRecord(parseJsonOutput(result.stdout));
+    const taskId = pickString(asRecord(data?.['data']), ['taskId']);
     const outcome = pickString(data, ['outcome']);
-    const accepted =
-      data?.['ok'] === true &&
-      (outcome === 'success' ||
-        outcome === 'pending' ||
-        data?.['failedCount'] === 0);
-    if (accepted) return { ok: true };
-    const error = result.stderr || commandError(result.stdout);
-    return { ok: false, error };
+    if (data?.['ok'] === true && ['success', 'pending'].includes(outcome) && taskId) {
+      return { ok: true, taskId };
+    }
+    return { ok: false, error: result.stderr || commandError(result.stdout) };
   }
 
   /** 监听「@我」的消息；事件以 NDJSON 逐行返回。 */

@@ -201,7 +201,7 @@ export interface LedgerConfig {
   labels: LabelDef[];
   /** 会议开始前多少分钟提醒；0 表示只在检测到邀请时提醒。 */
   reminderMinutes: number;
-  /** 会前用本人钉钉单聊通知其他参会人。 */
+  /** 会前通过钉钉待办或工作通知提醒其他参会人。 */
   attendeeNotifyEnabled: boolean;
   /** 会前多少分钟通知参会人。 */
   attendeeNotifyMinutes: number;

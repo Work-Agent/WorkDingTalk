@@ -32,6 +32,11 @@ interface LedgerConfig {
   briefEnabled: boolean;
   briefTime: string;
   attendeeNotifyProfile: string;
+  workNotifyEnabled: boolean;
+  workNotifyAppKey: string;
+  workNotifyHasSecret: boolean;
+  workNotifyAgentId: string;
+  workNotifyLink: string;
 }
 
 interface TaskRow {
@@ -585,12 +590,12 @@ function renderSettings(): void {
       ${configField(
         '会前提醒（分钟）',
         `<input id="config-reminder-minutes" class="input narrow" type="number" min="0" max="1440" value="${config.reminderMinutes}" />`,
-        '提前多少分钟提醒下一场会',
+        '提前多少分钟给自己建会前待办',
       )}
       ${toggleField(
         'config-attendee-enabled',
         '会前通知参会人',
-        '仅对当前账号生效。开启后以你的身份给其他参会人发单聊，排除发起人',
+        '仅对当前账号生效。开启后给其他参会人建钉钉待办或发工作通知，排除发起人和已拒绝者',
         config.attendeeNotifyEnabled,
       )}
       ${configField(
@@ -599,7 +604,7 @@ function renderSettings(): void {
         '1–60 分钟，排除发起人和本人',
       )}
       <div class="config-actions">
-        <button class="btn" id="notify-test" type="button">发一条测试消息</button>
+        <button class="btn" id="notify-test" type="button">发送测试通知</button>
         <span class="muted">${esc(
           notify.lastError
             ? `上次失败：${notify.lastError}`
@@ -608,6 +613,30 @@ function renderSettings(): void {
               : '尚未发送',
         )}</span>
       </div>
+    </section>
+
+    <section class="settings-section">
+      <h2 class="section-head">钉钉工作通知<span class="section-hint">仅当前组织和账号，默认只提醒本人</span></h2>
+      ${toggleField('config-wn-enabled', '启用工作通知', '优先发送工作通知。失败时会前提醒改建待办，日清全文改发本人单聊', config.workNotifyEnabled)}
+      ${configField(
+        'AppKey',
+        `<input id="config-wn-appkey" class="input" type="text" value="${esc(config.workNotifyAppKey)}" placeholder="企业内部应用 AppKey" />`,
+      )}
+      ${configField(
+        'AppSecret',
+        `<input id="config-wn-secret" class="input" type="password" value="" autocomplete="off" placeholder="${config.workNotifyHasSecret ? '已保存（留空则不修改）' : '企业内部应用 AppSecret'}" />`,
+        '由 WorkStudio 加密保存，按当前组织和账号隔离',
+      )}
+      ${configField(
+        'AgentId',
+        `<input id="config-wn-agentid" class="input" type="text" value="${esc(config.workNotifyAgentId)}" placeholder="企业内部应用 AgentId" />`,
+      )}
+      ${configField(
+        '打开链接（可选）',
+        `<input id="config-wn-link" class="input" type="text" value="${esc(config.workNotifyLink)}" placeholder="https://…" />`,
+        '卡片底部「打开日清工作台」指向的地址；留空不带链接',
+      )}
+      <p class="muted">钉钉开放平台 → 企业内部应用 → 机器人：开通「工作通知」权限，可见范围包含你（及要通知的参会人），发布后把 AppKey / AppSecret / AgentId 填到这里。</p>
     </section>
 
     <section class="settings-section">
@@ -1003,7 +1032,7 @@ async function copyToday(): Promise<void> {
 async function sendToday(): Promise<void> {
   try {
     const result = await call<{ sent: boolean }>('brief.send', {});
-    if (result.sent) toastMessage('已发到你的钉钉单聊');
+    if (result.sent) toastMessage('已发到你的钉钉');
     else toastMessage('没发出去：检查钉钉授权与上方的错误信息', 'err');
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
@@ -1082,7 +1111,23 @@ async function saveConfig(): Promise<void> {
     attendeeNotifyProfile: state.status?.config.attendeeNotifyProfile ?? '',
     labels,
   };
+  const secret = must<HTMLInputElement>('config-wn-secret').value.trim();
+  const current = state.status?.config;
+  const robot = {
+    enabled: must<HTMLInputElement>('config-wn-enabled').checked,
+    appKey: must<HTMLInputElement>('config-wn-appkey').value.trim(),
+    appSecret: secret,
+    agentId: must<HTMLInputElement>('config-wn-agentid').value.trim(),
+    link: must<HTMLInputElement>('config-wn-link').value.trim(),
+  };
   try {
+    if (secret || robot.enabled !== !!current?.workNotifyEnabled ||
+        robot.appKey !== (current?.workNotifyAppKey ?? '') ||
+        robot.agentId !== (current?.workNotifyAgentId ?? '') ||
+        robot.link !== (current?.workNotifyLink ?? '')) {
+      await call('notify.configure', { ...robot, profile: patch.attendeeNotifyProfile });
+      must<HTMLInputElement>('config-wn-secret').value = '';
+    }
     await writeSettings(patch);
     await loadStatus();
     renderAll();
@@ -1110,11 +1155,18 @@ async function testNotify(): Promise<void> {
   const error = document.getElementById('config-error');
   if (error) error.hidden = true;
   try {
-    const result = await call<{ ok: boolean; error?: string }>(
-      'notify.test',
-      {},
-    );
-    if (result.ok) toastMessage('测试消息已发到你的钉钉单聊');
+    const result = await call<{
+      ok: boolean;
+      channel?: 'work' | 'todo';
+      error?: string;
+    }>('notify.test', {});
+    if (result.ok)
+      toastMessage(
+        result.channel === 'work'
+          ? '测试工作通知已发送，去钉钉「工作通知」里看看'
+          : '测试待办已创建，去钉钉待办里看看',
+        'ok',
+      );
     else if (error) {
       error.textContent = `发送失败：${result.error ?? '未知原因'}`;
       error.hidden = false;

@@ -1641,7 +1641,14 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   };
   DwsClient.prototype.calendarWeek = async () => calendar ?? { ok: true, events: [], error: '' };
   DwsClient.prototype.sendSelf = async function () { sent.push(this.account.profile); return { ok: true }; };
-  DwsClient.prototype.sendUser = async () => assert.fail('unexpected message to attendee');
+  const todos = [];
+  DwsClient.prototype.createTodo = async function (id, title, due) {
+    todos.push([this.account.profile, id, title, due]);
+    return { ok: true };
+  };
+  const vault = new Map();
+  runtime.secrets = { availability: () => ({ available: true }),
+    get: async key => vault.get(key), set: async (key, value) => vault.set(key, value) };
   await workstudio.lifecycle.activate(runtime);
   t.after(() => workstudio.lifecycle.deactivate(runtime));
   const status = await run('status');
@@ -1683,12 +1690,48 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   event(1, '组织二');
   assert.equal((await run('tasks.list')).tasks[0].title, '组织二');
   assert.doesNotMatch((await run('note.today')).markdown, /组织一|旧会议/);
-  await run('notify.test');
+  assert.equal((await run('notify.test')).channel, 'todo');
+  assert.deepEqual(todos.shift().slice(0, 2), ['second:same', 'same']);
+  const robot = { profile: 'second:same', enabled: true, appKey: 'demo', agentId: '32', appSecret: 'test-only-secret' };
+  await assert.rejects(run('notify.configure', { ...robot, profile: 'first:same' }), /当前钉钉账号/);
+  await run('notify.configure', robot);
+  const saved = await run('status');
+  assert.equal(saved.config.workNotifyHasSecret, true);
+  assert.doesNotMatch(JSON.stringify([saved, settings]), /test-only-secret/);
+  await assert.rejects(run('notify.configure', { ...robot, appKey: 'other', appSecret: '' }), /重新填写/);
+  const cards = [];
+  let rejectCard = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.includes('/gettoken?')) return Response.json({ errcode: 0, access_token: 'mock' });
+    cards.push(JSON.parse(options.body));
+    return Response.json({ errcode: rejectCard ? 40014 : 0, task_id: 23 });
+  });
+  assert.equal((await run('notify.test')).channel, 'work');
+  assert.equal(cards[0].userid_list, 'same');
+  assert.equal(todos.length, 0);
+  rejectCard = true;
+  settings.attendeeNotifyProfile = 'second:same';
+  const due = new Date(Date.now() + 120000).toISOString();
+  calendar = { ok: true, events: [{ eventId: 'meeting', title: '测试会议', startAt: due }], error: '' };
+  DwsClient.prototype.attendees = async () => ({ ok: true, list: [
+    { userId: 'same' }, { userId: 'host' }, { userId: 'skip', status: 'DECLINED' },
+    { userId: 'invitee' }, { userId: 'invitee' },
+  ] });
+  DwsClient.prototype.eventOrganizer = async () => ({ userId: 'host' });
+  await run('dws.sync');
+  await setImmediate();
+  assert.deepEqual(todos.map(item => item[1]).sort(), ['invitee', 'same']);
+  assert.ok(todos.every(item => item[0] === 'second:same' && item[3] === due));
+  assert.deepEqual(cards.slice(1).map(item => item.userid_list).sort(), ['invitee', 'same', 'same']);
   assert.deepEqual(sent, ['second:same']);
+  calendar = null;
   await run('switchProfile', { profile: 'first:same' });
   await run('dws.status');
   assert.equal((await run('tasks.list')).tasks[0].id, original);
 
+  assert.equal((await run('status')).config.workNotifyEnabled, false);
+  assert.equal((await run('notify.test')).channel, 'todo');
+  assert.equal(todos.at(-1)[0], 'first:same');
   // 真实过期场景中，本地快照仍会报告 authenticated=true。
   const { reauthorizationRequired } = await import('../src/dingtalk-read-status.ts');
   const originalJson = DingTalkReader.prototype.json;
