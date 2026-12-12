@@ -12,6 +12,7 @@ import { approvalFolderBadge, guardApprovalCommands, onApprovalAccountReset, ref
   withApprovalAccount, workstudio as base } from './live-engine.js';
 import { join } from 'node:path';
 import { DingTalkReader } from './dws.js';
+import { reminderJournal } from './approval-followup.js';
 import { makeApprovalOverview } from './approval-overview.js';
 import { overviewPageLimit, overviewRecordsView } from './overview-contract.js';
 
@@ -62,7 +63,7 @@ export const workstudio = definePlugin({
         const roots = declared ? ('root' in declared ? [declared] : declared) : [];
         return roots.map((root) => root.root === pendingRef ? {
           ...root, label: '钉钉 · 待我审批',
-          summary: '用户要求整类待办通过时，用 prepareBatchApproval 生成一张确认单。单类传 template，多类用 templates 一次传所有明确指定的真实钉钉模板名（JSON 字符串数组），接着用 open 打开返回的 ref。实际提交由用户在中间确认。问结果时用 batchApprovalStatus。查具体申请人用 find 钉钉待办，查询结果独立于界面筛选。单笔通过、拒绝或转交时使用 open 打开原单，由用户在中间选择并确认。有钉钉审批链接时用 resolveApprovalLink。查看附件先 read 原单取得附件 locator，再用 readAttachmentText 读取正文。要给出并定位依据时，把已经读到的一段逐字原文作为 quote、用相同页或工作表段再次调用 readAttachmentText，再用 open 工具把返回的 openTarget.ref 和 openTarget.locator 原样传入。回复时标明文件名和页码或工作表行号。分类和注意事项可用 reviewPending。',
+          summary: '用户要求整类待办通过时，用 prepareBatchApproval 生成一张确认单。单类传 template，多类用 templates 一次传所有明确指定的真实钉钉模板名（JSON 字符串数组），接着用 open 打开返回的 ref。实际提交由用户在中间确认。问结果时用 batchApprovalStatus。查具体申请人用 find 钉钉待办，查询结果独立于界面筛选。通过、拒绝、转交、退回、加签、撤销、评论、追加抄送和催办均用 open 打开原单，由用户按当前权限选择并确认。有钉钉审批链接时用 resolveApprovalLink。查看附件先 read 原单取得附件 locator，再用 readAttachmentText 读取正文。要给出并定位依据时，把已经读到的一段逐字原文作为 quote、用相同页或工作表段再次调用 readAttachmentText，再用 open 工具把返回的 openTarget.ref 和 openTarget.locator 原样传入。回复时标明文件名和页码或工作表行号。分类和注意事项可用 reviewPending。',
           examples: [
             'ws dingtalk-oa/dingtalk-oa prepareBatchApproval dingtalk-oa://pending --template 补卡申请',
             `ws dingtalk-oa/dingtalk-oa prepareBatchApproval dingtalk-oa://pending --templates '["请假申请","外出","出差申请","加班"]'`,
@@ -98,7 +99,7 @@ export const workstudio = definePlugin({
   lifecycle: {
     async activate(scope) {
       await base.lifecycle?.activate?.(scope);
-      overview = makeApprovalOverview(new DingTalkReader(join(scope.dataDir, 'dws')));
+      overview = makeApprovalOverview(new DingTalkReader(join(scope.dataDir, 'dws')), reminderJournal(scope.dataDir));
       function refreshPending() {
         overview?.invalidate();
         refreshFolderTotals(true);
@@ -111,7 +112,7 @@ export const workstudio = definePlugin({
         refreshFolderTotals(true);
         scope.events.emit('overviewChanged');
       });
-      singleReview = activateSingleReview(scope.dataDir, refreshPending);
+      singleReview = activateSingleReview(scope, refreshPending);
       const backend = activateLiveBatch(scope.dataDir);
       const newBatch = () => makeApprovalBatch({
         async collect(templates) {
@@ -128,6 +129,7 @@ export const workstudio = definePlugin({
       });
       batch = newBatch();
       onApprovalAccountReset(() => {
+        singleReview?.clear();
         void applications?.clearDrafts();
         overview?.invalidate();
         batch = newBatch();
@@ -157,6 +159,14 @@ export const workstudio = definePlugin({
         summary: '读取本人发起、待处理和已处理的流程',
         args: { refresh: { type: 'string' } },
         async run({ refresh }) { return activeOverview().overview(refresh === 'true'); },
+      },
+      'dingtalk-oa.approvalDurations': {
+        expose: { agent: false }, summary: '按办结日期统计本人发起的申请从提交到办结的耗时',
+        args: { period: { type: 'number', required: true } },
+        async run({ period }) {
+          if (period !== 7 && period !== 30) throw new Error('请选择近 7 天或近 30 天。');
+          return activeOverview().durations(period);
+        },
       },
       'dingtalk-oa.overviewRecords': {
         expose: { agent: false },

@@ -18,7 +18,7 @@ export type LoginState = {
 };
 const profileId = /^[A-Za-z0-9_-]{1,160}:[A-Za-z0-9_-]{1,160}$/;
 type ApprovalListOptions = { profile?: string; status?: 'RUNNING' | 'COMPLETED'; finishedFrom?: string; unread?: boolean;
-  createdFrom?: string; originatorId?: string };
+  createdFrom?: string; processCode?: string; originatorId?: string };
 class TemporaryDingTalkReadError extends Error {}
 
 function responseProfile(response: Record<string, unknown>): DingTalkProfile | undefined {
@@ -213,6 +213,7 @@ export class DingTalkReader {
       ...(options.status ? ['--process-instance-status', options.status] : []),
       ...(options.finishedFrom ? ['--finish-time-from', options.finishedFrom] : []),
       ...(options.createdFrom ? ['--create-time-from', options.createdFrom] : []),
+      ...(options.processCode ? ['--process-code', options.processCode] : []),
       ...(options.originatorId ? ['--originator-user-id', options.originatorId] : []),
       ...(options.unread ? ['--unread-only'] : [])];
     try {
@@ -226,6 +227,10 @@ export class DingTalkReader {
 
   detail(id: string, profile?: string): Promise<Record<string, unknown>> {
     return this.json(['oa', 'approval', 'detail', '--instance-id', id, ...(profile ? ['--profile', profile] : [])]);
+  }
+
+  operationRecords(profile: string, id: string) {
+    return this.json(['oa', 'approval', 'records', '--instance-id', id, '--profile', profile]);
   }
 
   approvalTemplate(profile: string, code: string): Promise<Record<string, unknown>> {

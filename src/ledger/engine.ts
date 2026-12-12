@@ -1233,6 +1233,7 @@ const plugin = definePlugin({
             workNotifyHasSecret: !!robot?.appSecret,
             workNotifyAppKey: robot?.appKey ?? '',
             workNotifyAgentId: robot?.agentId ?? '',
+            dingRobotCode: robot?.dingRobotCode ?? '',
             workNotifyLink: robot?.link ?? '',
           },
         };
@@ -1243,7 +1244,7 @@ const plugin = definePlugin({
       args: {
         profile: { type: 'string', required: true }, enabled: { type: 'boolean', required: true },
         appKey: { type: 'string' }, appSecret: { type: 'string' },
-        agentId: { type: 'string' }, link: { type: 'string' },
+        agentId: { type: 'string' }, link: { type: 'string' }, dingRobotCode: { type: 'string' },
       },
       expose: { agent: false },
       run: async (input) => {
@@ -1252,6 +1253,7 @@ const plugin = definePlugin({
         await saveWorkNotify(scope, dws.account.profile, {
           enabled: input.enabled === true, appKey: asString(input.appKey), appSecret: asString(input.appSecret),
           agentId: asString(input.agentId), link: asString(input.link),
+          dingRobotCode: input.dingRobotCode === undefined ? undefined : asString(input.dingRobotCode),
         });
         return { ok: true };
       },

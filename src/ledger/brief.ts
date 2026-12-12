@@ -23,6 +23,8 @@ export interface BriefTask {
 export type TodayApproval = { ref: string; title: string; detail: string };
 export type TodayFlows = { pending: TodayApproval[]; followUp: TodayApproval[]; warning: string };
 
+const reminderDate = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour:'2-digit', minute:'2-digit' });
+
 export function todayFlows(data: ApprovalOverview): TodayFlows {
   const pending = data.pending?.rows ?? [];
   const mine = new Set(pending.map((row) => row.ref));
@@ -34,7 +36,9 @@ export function todayFlows(data: ApprovalOverview): TodayFlows {
     const detail = [mine.has(row.ref) ? row.applicant : assignees, row.progress?.steps[0]?.node,
       wait === undefined ? '' : wait < 3600000 ? '本节点不足 1 小时' : `本节点已等 ${Math.floor(wait / 3600000)} 小时`]
       .filter(Boolean).join(' · ');
-    return { ref: row.ref, title: row.subject || row.title, detail };
+    const last = row.lastReminder;
+    const reminder = last ? '本机催办 ' + reminderDate.format(last.at) + (last.accepted ? ' 已受理' : ' 待核对') : '';
+    return { ref: row.ref, title: row.subject || row.title, detail: [detail, reminder].filter(Boolean).join(' · ') };
   }
   const warning = [
     !data.pending ? '待审批读取失败' : data.pending.partial ? '待审批只读取了部分记录' : '',

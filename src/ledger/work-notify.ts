@@ -14,6 +14,7 @@ export interface WorkNotifyConfig {
   appKey: string;
   appSecret: string;
   agentId: string;
+  dingRobotCode?: string;
   /** 卡片底部「打开」按钮的链接，可不填。 */
   link: string;
 }
@@ -140,7 +141,9 @@ export async function saveWorkNotify(active: PluginScope, profile: string, confi
   if (config.link && (!/^https:\/\/[^\s()]+$/i.test(config.link) || !URL.canParse(config.link))) {
     throw new Error('请填写有效的 HTTPS 链接');
   }
-  const remove = !config.enabled && !config.appKey && !config.agentId;
+  config.dingRobotCode ??= previous?.dingRobotCode ?? '';
+  if (config.dingRobotCode && !/^[A-Za-z0-9_-]{1,160}$/.test(config.dingRobotCode)) throw new Error('请核对催办机器人编码。');
+  const remove = !config.enabled && !config.appKey && !config.agentId && !config.dingRobotCode;
   await active.secrets.set(`workNotify:${profile}`, remove ? null : JSON.stringify(config));
   tokenCache = null;
 }

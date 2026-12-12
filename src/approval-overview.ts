@@ -1,13 +1,14 @@
+import type { reminderJournal } from './approval-followup.js';
 import { type DingTalkReader, object } from './dws.js';
 import { needsDingTalkReauthorization } from './dingtalk-read-status.js';
 import { currentApprovalAccount, pendingRows, readEmployeeApproval, records } from './live-data.js';
-import { longestFlowWait, overviewPageLimit, timingDay, type ApprovalOverview, type ApprovalProgress, type ApprovalStep,
+import { summarizeDurations, type DurationSample, longestFlowWait, overviewPageLimit, timingDay, type ApprovalOverview, type ApprovalProgress, type ApprovalStep,
   type ApprovalTimingRow, type FlowQueue, type OverviewKind, type OverviewPeriod, type OverviewRecords,
   type TrackedFlowQueue } from './overview-contract.js';
 
 type ReadClient = Pick<DingTalkReader, 'account' | 'list' | 'detail' | 'approvalTemplate' | 'contacts'>;
 type Kind = OverviewKind | 'pending' | 'submitted' | 'handled-active';
-type Entry = ApprovalTimingRow & { id: string; activity?: string; taskId?: string; applicantId?: string };
+type Entry = ApprovalTimingRow & { id: string; corpId?: string; activity?: string; taskId?: string; applicantId?: string };
 type Account = { profile: string; id: string };
 type Task = ApprovalStep & { activity?: string; user?: string };
 const validId = /^[A-Za-z0-9_-]{1,160}$/;
@@ -32,6 +33,7 @@ function elapsed(start?: number, end?: number): number | undefined {
 
 function listEntries(payload: unknown, kind: Kind) {
   const response = object(payload);
+  if (response?.success === false || response?.ok === false) throw new Error('钉钉未确认列表。');
   const envelope = object(response?.result);
   if (response?.success === true && Array.isArray(envelope?.values) && !envelope.values.length && envelope.hasMore === undefined) {
     return { entries: [], hasMore: false };
@@ -49,7 +51,8 @@ function listEntries(payload: unknown, kind: Kind) {
     const timeField = fields.find(({ label }) => /^(开始时间|开始日期|出发时间)$/.test(label));
     const subject = fields.find(({ label }) => /^(项目名称|申请内容|申请事项|目的地|出差地点)$/.test(label))?.value
       ?? (timeField ? timeField.label + ' ' + timeField.value : undefined);
-    entries.push({ id: parsed.id, ref: instancePrefix + parsed.id, title: parsed.title, template: parsed.template,
+    if (kind === 'finished' && row.processInstanceId !== parsed.id) throw new Error('审批单号无法核实。');
+    entries.push({ id: parsed.id, corpId: text(row.corpId), ref: instancePrefix + parsed.id, title: parsed.title, template: parsed.template,
       subject: subject?.replace(/\s+/g, ' ').slice(0, 110),
       status: parsed.status, applicant: parsed.applicant, submittedAt: timestamp(row.processCreateTime ?? row.createTime),
       finishedAt: timestamp(row.processEndTime ?? row.finishTime), activity: text(row.activityId), taskId: text(row.taskId),
@@ -122,7 +125,7 @@ function publicRow(entry: Entry, progress?: ApprovalProgress): ApprovalTimingRow
   return { ref, title, subject, status, applicant, template, submittedAt, finishedAt, progress };
 }
 
-export function makeApprovalOverview(client: ReadClient) {
+export function makeApprovalOverview(client: ReadClient, journal?: ReturnType<typeof reminderJournal>) {
   type CachedOverview = { profile: string; until?: number; request: Promise<ApprovalOverview> };
   let last: CachedOverview | undefined;
 
@@ -243,6 +246,9 @@ export function makeApprovalOverview(client: ReadClient) {
           return undefined;
         });
         const row = publicRow(entry, progress);
+        if (journal && kind === 'active' && entry.applicantId === owner.id) {
+          row.lastReminder = (await journal.read(owner.profile, entry.id).catch(() => []))[0];
+        }
         return { row, wait: longestFlowWait(row) };
       });
       const measured = rows.filter(({ wait }) => wait !== undefined).length;
@@ -295,6 +301,49 @@ export function makeApprovalOverview(client: ReadClient) {
         if (last === entry) last = undefined;
         throw error;
       }
+    },
+    async durations(period: OverviewPeriod) {
+      if (period !== 7 && period !== 30) throw new Error('请选择近 7 天或近 30 天。');
+      const owner = await currentApprovalAccount(client);
+      const readAt = Date.now();
+      const from = windowStart(period, readAt);
+      const beginning = Date.parse(from + 'T00:00:00+08:00');
+      const samples = new Map<string, DurationSample>();
+      const invalid = new Set<string>();
+      let partial = false;
+      for (let index = 1; index <= overviewPageLimit; index++) {
+        let result;
+        try {
+          const payload = await client.list('list-submitted', '', index, undefined, {
+            profile: owner.profile, originatorId: owner.id, status: 'COMPLETED', finishedFrom: from,
+          });
+          result = listEntries(payload, 'finished');
+        } catch (error) {
+          if (index === 1 || needsDingTalkReauthorization(error)) throw error;
+          partial = true;
+          break;
+        }
+        for (const entry of result.entries) {
+          if (entry.applicantId !== owner.id || (entry.corpId !== undefined && entry.corpId !== owner.profile.split(':')[0])) {
+            partial = true;
+            continue;
+          }
+          if (samples.has(entry.id)) continue;
+          const { submittedAt, finishedAt } = entry;
+          if (finishedAt !== undefined && finishedAt < beginning) continue;
+          if (!submittedAt || !finishedAt || submittedAt > finishedAt || finishedAt > readAt) {
+            invalid.add(entry.id);
+            continue;
+          }
+          invalid.delete(entry.id);
+          samples.set(entry.id, { ref: entry.ref, title: entry.title, template: entry.template || '未识别类型',
+            elapsed: finishedAt - submittedAt, finishedAt });
+        }
+        if (!result.hasMore) break;
+        if (index === overviewPageLimit || result.entries.length === 0) { partial = true; break; }
+      }
+      if ((await currentApprovalAccount(client)).profile !== owner.profile) throw new Error('钉钉账号已切换，请刷新。');
+      return summarizeDurations([...samples.values()], from, readAt, partial, invalid.size);
     },
     async list(kind: OverviewKind, index: number, period?: OverviewPeriod): Promise<OverviewRecords> {
       const owner = await currentApprovalAccount(client);

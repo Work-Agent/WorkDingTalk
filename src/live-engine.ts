@@ -9,12 +9,14 @@ import { definePlugin, type Item, type PluginCommand, type PluginResourceGroup, 
 import { copiedRef, domain, pendingRef, reviewRef, submittedRef } from './approval.js';
 import { DingTalkReader, object } from './dws.js';
 import { approvalDetail, approvalIdFromLink, approvalPageAfterLimit, approvalRecords, attachmentUrl, currentApprovalAccount,
-  pendingRows, readEmployeeApproval, type Pending } from './live-data.js';
+  pendingRows, readEmployeeApproval, type Field, type Pending } from './live-data.js';
+import { originalForEdit, reminderJournal, returnedApplication } from './approval-followup.js';
+import { readHistory } from './approval-history.js';
 import { reviewReport, reviewRow, type ReviewReport, type ReviewRow, type ReviewRules } from './review.js';
 import { attachmentPosition, attachmentPrefix, attachmentViewRef, findQuotedPassage, parseAttachmentPosition, splitAttachmentView } from './attachment-position.js';
 
 type Root = Item & { type: 'list'; items: Array<Pending & { ref: string }>; page: number; query: string; hasMore: boolean };
-type Document = Item & { type: 'document'; title: string; status: string; fields: Array<{ label: string; value: string }> };
+type Document = Item & { returned?: ReturnType<typeof returnedApplication>; type: 'document'; title: string; status: string; fields: Field[] };
 type File = Item & { type: 'file'; id: string; name: string; size?: number };
 
 const instancePrefix = 'dingtalk-oa://instances/';
@@ -221,11 +223,13 @@ async function snapshot(ref: string): Promise<Array<Root | Document | File | Rev
   if (isFolder(ref) || !ref) return [list(ref || pendingRef)];
   const entry = findInstance(ref);
   const client = reader();
-  const { profile } = await currentApprovalAccount(client);
-  const { payload, row } = await readEmployeeApproval(client, profile, entry.id);
+  const { profile, id: user } = await currentApprovalAccount(client);
+  const { payload, row, detail: record } = await readEmployeeApproval(client, profile, entry.id);
+  if ((await currentApprovalAccount(client)).profile !== profile) throw new Error('账号已切换，请重新打开原单。');
+  const returned = returnedApplication(record, user, row);
   const detail = approvalDetail(payload, pendingRows(row)[0] ?? entry);
   return [
-    { type: 'document', locator: 'dingtalk-oa:document', title: detail.title, status: detail.status, fields: detail.fields },
+    { type: 'document', locator: 'dingtalk-oa:document', title: detail.title, status: detail.status, fields: detail.fields, ...(returned ? { returned } : {}) },
     ...detail.attachments.map((file): File => ({
       type: 'file', locator: attachmentPrefix + encodeURIComponent(file.id),
       ...file,
@@ -524,6 +528,18 @@ export const workstudio = definePlugin({
         if (detail?.type !== 'document') throw new Error('钉钉没有返回审批详情。');
         return { ref, title: detail.title };
       },
+    },
+    'dingtalk-oa.originalForEdit': {
+      summary: '核对本人被退回的申请，打开钉钉原单修改', args: { taskId: { type: 'string', required: true } },
+      expose: { agent: false },
+      async run({ ref, taskId }) {
+        return originalForEdit(reader(), findInstance(splitAttachmentView(ref).ref).id, String(taskId));
+      },
+    },
+    'dingtalk-oa.approvalHistory': {
+      summary: '读取当前账号可见的流转历史、评论和审批意见', args: {},
+      expose: { agent: false },
+      async run({ ref }) { return readHistory(reader(), findInstance(splitAttachmentView(ref).ref).id, scope && reminderJournal(scope.dataDir)); },
     },
     'dingtalk-oa.snapshot': {
       summary: '读取审批资源', args: {},

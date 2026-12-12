@@ -25,6 +25,34 @@ export function applicationCommands(active: () => ReturnType<typeof makeApplicat
           attachments === undefined ? undefined : { refs: json(attachments), read: (ref) => ctx.fs.read(ref) });
       },
     },
+    'dingtalk-oa.lookupApplication': {
+      expose: { agent: false },
+      summary: '在当前员工可见范围内查找人员或关联审批',
+      args: { type: { type: 'string', required: true }, query: { type: 'string', required: true } },
+      async run({ ref, type, query }) { return active().lookup(ref, String(type), String(query ?? '').trim()); },
+    },
+    'dingtalk-oa.resumeApplication': {
+      expose: { agent: false },
+      summary: '用户确认未在钉钉提交后恢复编辑', args: { revision: { type: 'number', required: true } },
+      async run({ ref, revision }) { return active().resume(ref, revision); },
+    },
+    'dingtalk-oa.checkNativeApplication': {
+      expose: { agent: false },
+      summary: '查询本人在钉钉原表单发起的申请，按用户选择核验并关联原单',
+      args: { revision: { type: 'number', required: true }, selected: { type: 'string' } },
+      async run({ ref, revision, selected }) {
+        return active().checkNative(ref, revision, selected === undefined ? undefined : String(selected));
+      },
+    },
+    'dingtalk-oa.nativeApplicationForm': {
+      expose: { agent: false },
+      summary: '核验当前员工的原生钉钉表单入口',
+      args: { revision: { type: 'number', required: true }, values: { type: 'string' }, department: { type: 'string' } },
+      async run({ ref, revision, values, department }) {
+        return active().nativeForm(ref, revision, values === undefined ? undefined : json(values),
+          department === undefined ? undefined : String(department));
+      },
+    },
     'dingtalk-oa.applicationDraft': {
       expose: { agent: false },
       summary: '读取要显示的临时申请', args: {},
