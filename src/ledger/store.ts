@@ -48,7 +48,8 @@ interface TaskRecord {
 function toTask(record: TaskRecord): TaskRow {
   return {
     id: record.id,
-    externalRef: record.external_ref,
+    externalRef: record.source_type === 'dingtalk' && record.external_ref?.startsWith('[')
+      ? JSON.parse(record.external_ref)[1] : record.external_ref,
     sourceType: sourceOf(record.source_type),
     sourceName:
       record.source_name || defaultSourceName(sourceOf(record.source_type)),
@@ -166,6 +167,18 @@ export interface NewTask {
 
 export class LedgerStore {
   private closed = false;
+  private profile: string | null = null;
+
+  // 邮件和个人事项属于本地工作台。无法确认归属的旧钉钉记录保留在原库，不自动认领。
+  selectProfile(profile: string | null) {
+    this.profile = profile;
+  }
+
+  private metaKey(key: string) {
+    return /^(listener|calendar|brief|notify|attendee|soon:|detected:)/.test(key)
+      ? JSON.stringify([this.profile, key]) : key;
+  }
+
   private readonly db: DatabaseSync;
 
   constructor(file: string) {
@@ -216,8 +229,8 @@ export class LedgerStore {
   }
 
   list(filter: TaskFilter = {}): TaskRow[] {
-    const where: string[] = [];
-    const params: Array<string | number> = [];
+    const where = ["(source_type != 'dingtalk' OR account = ?)"];
+    const params: Array<string | number | null> = [this.profile];
     if (filter.status && filter.status !== 'all') {
       where.push('status = ?');
       params.push(filter.status);
@@ -248,22 +261,27 @@ export class LedgerStore {
   }
 
   get(id: string): TaskRow | null {
-    const row = this.db.prepare('SELECT * FROM tasks WHERE id = ?').get(id) as
+    const row = this.db.prepare("SELECT * FROM tasks WHERE id = ? AND (source_type != 'dingtalk' OR account = ?)").get(id, this.profile) as
       | TaskRecord
       | undefined;
     return row ? toTask(row) : null;
   }
 
+  private scopedRef(ref: string) {
+    return ref.startsWith('dingtalk:') ? JSON.stringify([this.profile, ref]) : ref;
+  }
+
   findByRef(externalRef: string): TaskRow | null {
     const row = this.db
       .prepare('SELECT * FROM tasks WHERE external_ref = ?')
-      .get(externalRef) as TaskRecord | undefined;
+      .get(this.scopedRef(externalRef)) as TaskRecord | undefined;
     return row ? toTask(row) : null;
   }
 
   /** 幂等写入：同一封邮件只保留一条任务。返回新建的 id，冲突返回 null。 */
   insert(task: NewTask): string | null {
     const now = new Date().toISOString();
+    if (task.sourceType === 'dingtalk' && !this.profile) return null;
     const id = nextTaskId();
     const result = this.db
       .prepare(
@@ -276,13 +294,13 @@ export class LedgerStore {
       )
       .run(
         id,
-        task.externalRef,
+        task.externalRef ? this.scopedRef(task.externalRef) : null,
         task.sourceType,
         task.sourceName ?? defaultSourceName(task.sourceType),
         task.channel ?? null,
         task.deepLink ?? null,
         task.eventId ?? null,
-        task.account ?? null,
+        task.sourceType === 'dingtalk' ? this.profile : task.account ?? null,
         task.folder ?? null,
         task.uid ?? null,
         task.fromName ?? '',
@@ -325,13 +343,14 @@ export class LedgerStore {
         patch.summary ?? null,
         patch.dueAt ?? null,
         now,
-        externalRef,
+        this.scopedRef(externalRef),
       ) as { changes: number };
     return Number(result.changes) > 0 ? this.findByRef(externalRef) : null;
   }
 
   /** 人工改类型：同时更新展示标签。 */
   setType(id: string, taskType: string, typeLabel: string): TaskRow | null {
+    if (!this.get(id)) return null;
     const now = new Date().toISOString();
     const result = this.db
       .prepare(
@@ -343,6 +362,7 @@ export class LedgerStore {
   }
 
   setStatus(id: string, status: TaskStatus): TaskRow | null {
+    if (!this.get(id)) return null;
     const now = new Date().toISOString();
     const result = this.db
       .prepare('UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?')
@@ -351,6 +371,7 @@ export class LedgerStore {
   }
 
   remove(id: string): boolean {
+    if (!this.get(id)) return false;
     const result = this.db
       .prepare('DELETE FROM tasks WHERE id = ?')
       .run(id) as {
@@ -361,8 +382,8 @@ export class LedgerStore {
 
   counts(): Record<TaskStatus, number> {
     const rows = this.db
-      .prepare('SELECT status, COUNT(*) AS count FROM tasks GROUP BY status')
-      .all() as unknown as Array<{ status: string; count: number }>;
+      .prepare("SELECT status, COUNT(*) AS count FROM tasks WHERE source_type != 'dingtalk' OR account = ? GROUP BY status")
+      .all(this.profile) as unknown as Array<{ status: string; count: number }>;
     const counts: Record<TaskStatus, number> = {
       open: 0,
       doing: 0,
@@ -384,11 +405,11 @@ export class LedgerStore {
     const rows = this.db
       .prepare(
         `SELECT * FROM tasks
-         WHERE kind = 'meeting' AND due_at IS NOT NULL
+         WHERE kind = 'meeting' AND due_at IS NOT NULL AND (source_type != 'dingtalk' OR account = ?)
            AND status IN ('open', 'doing') AND due_at >= ?
          ORDER BY due_at ASC LIMIT 200`,
       )
-      .all(floor) as unknown as TaskRecord[];
+      .all(this.profile, floor) as unknown as TaskRecord[];
     return rows.map(toTask);
   }
 
@@ -448,7 +469,7 @@ export class LedgerStore {
     if (this.closed) return null;
     const row = this.db
       .prepare('SELECT value FROM meta WHERE key = ?')
-      .get(key) as { value: string } | undefined;
+      .get(this.metaKey(key)) as { value: string } | undefined;
     return row?.value ?? null;
   }
 
@@ -459,6 +480,6 @@ export class LedgerStore {
         `INSERT INTO meta (key, value) VALUES (?, ?)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
       )
-      .run(key, value);
+      .run(this.metaKey(key), value);
   }
 }

@@ -898,55 +898,38 @@ textarea.input {
   background: var(--accent);
 }
 
-.dws-actions {
-  display: flex;
+.account {
+  cursor: pointer;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.account:hover, .oa-row:hover { border-color: var(--accent); }
+
+.oa-row {
+  color: inherit;
+  font: inherit;
+  text-align: left;
   align-items: center;
-  gap: 8px;
-  margin-top: 8px;
+  overflow-wrap: anywhere;
 }
 
-.auth-box {
-  margin-top: 12px;
-  padding: 12px;
-  border: 1px dashed var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
-}
+.oa-row .task-title { display: block; }
+.oa-row .task-meta { color: var(--text-2); }
 
-.auth-title {
-  margin: 0 0 8px;
-  font-weight: 600;
-  font-size: 13px;
-}
-
-.auth-code-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-}
-
-.auth-code-row code {
-  font-family: var(--mono);
-  font-size: 20px;
-  letter-spacing: 3px;
-  padding: 4px 12px;
-  border-radius: var(--radius-sm);
-  background: var(--accent-soft);
+.oa-open {
   color: var(--accent-ink);
-}
-
-.auth-link {
-  margin: 8px 0;
-  display: flex;
-  align-items: center;
-  gap: 8px;
   font-size: 12px;
-  word-break: break-all;
+  white-space: nowrap;
 }
 
-.auth-link a {
-  color: var(--accent-ink);
-  text-decoration: underline;
+.oa-warning { color: var(--warn); }
+.today-stats, .today-head, .topbar, .views-row, .views { flex-wrap: wrap; }
+.today-stats { gap: 6px 16px; }
+@media (max-width: 660px) {
+  body { padding: 14px; }
+  .today-head, .topbar { gap: 10px; }
+  .section-head { flex-wrap: wrap; }
 }
 
 /* —— toast —— */
@@ -963,6 +946,8 @@ textarea.input {
   font-size: 12.5px;
   box-shadow: var(--shadow);
   z-index: 40;
+  width: max-content;
+  overflow-wrap: anywhere;
   max-width: 80vw;
 }
 

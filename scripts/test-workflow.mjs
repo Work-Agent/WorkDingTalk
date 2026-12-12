@@ -1596,3 +1596,169 @@ test('merchant trip forecasts use the employee’s template and cannot submit an
   assert.match(mismatched.message, /审批路径尚未核对/);
   await app.cancel(draft.ref, mismatched.revision);
 });
+
+test('daily workbench shares OA identity, isolates events and refreshes approvals even without mail', async (t) => {
+  const bundle = join(directory, 'daily.mjs');
+  await build({ stdin: { contents: `export { workstudio } from './src/merge-engine.ts';
+    export { DingTalkReader } from './src/dws.ts';
+    export { DwsClient } from './src/ledger/dws.ts';
+    export { todayFlows } from './src/ledger/brief.ts';
+    export { resolveConfig } from './src/ledger/types.ts';`, resolveDir: process.cwd() },
+    outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { workstudio, DingTalkReader, DwsClient, todayFlows, resolveConfig } = await import(pathToFileURL(bundle).href);
+  const dataDir = join(directory, 'daily');
+  const settings = { briefEnabled: false, dingtalkCalendar: false, attendeeNotifyEnabled: true };
+  const runtime = { dataDir, events: { emit() {} }, log: { info() {}, warn() {}, error() {} },
+    settings: { get: (key, fallback) => settings[key] ?? fallback, watch() {} } };
+  const ctx = { log: runtime.log, settings: { get: () => settings }, access: { async ls() { throw Error('offline'); } } };
+  const run = (name, args = {}) => workstudio.commands['dingtalk-oa.' + name].run(args, ctx);
+  for (const name of ['dws.login', 'dws.cancelLogin', 'dws.setPath']) assert.ok(!workstudio.commands['dingtalk-oa.' + name]);
+  const listeners = [];
+  const sent = [];
+  let corp = 'first';
+  let pending = true;
+  let calendar;
+  const order = { processInstanceId: 'order', title: '采购申请', status: 'RUNNING', taskId: '1' };
+  DingTalkReader.prototype.runtime = async () => 'shared-runtime';
+  DingTalkReader.prototype.json = async ([group, action, name]) => {
+    if (group === 'auth') {
+      assert.equal(action, 'status');
+      return { authenticated: true, corp_id: corp, user_id: 'same', user_name: '员工', corp_name: corp };
+    }
+    if (group === 'profile' && action === 'list') return { profiles: [{ profile: 'first:same' }, { profile: 'second:same' }] };
+    if (group === 'profile' && action === 'switch') { corp = name.split(':')[0]; return {}; }
+    if (name === 'detail') return { result: { ...order, tasks: [] } };
+    return { result: { values: name === 'list-pending' && pending ? [order] : [], hasMore: false } };
+  };
+  DwsClient.prototype.startListener = function (handlers) {
+    assert.equal(this.binary, 'shared-runtime');
+    for (const dir of ['config', 'cache', 'keychain']) {
+      assert.equal(this.env['DWS_' + dir.toUpperCase() + '_DIR'], join(dataDir, 'dws', dir));
+    }
+    const handle = { handlers, profile: this.account.profile, stop() { this.stopped = true; } };
+    listeners.push(handle);
+    return handle;
+  };
+  DwsClient.prototype.calendarWeek = async () => calendar ?? { ok: true, events: [], error: '' };
+  DwsClient.prototype.sendSelf = async function () { sent.push(this.account.profile); return { ok: true }; };
+  const todos = [];
+  DwsClient.prototype.createTodo = async function (id, title, due) {
+    todos.push([this.account.profile, id, title, due]);
+    return { ok: true };
+  };
+  const vault = new Map();
+  runtime.secrets = { availability: () => ({ available: true }),
+    get: async key => vault.get(key), set: async (key, value) => vault.set(key, value) };
+  await workstudio.lifecycle.activate(runtime);
+  t.after(() => workstudio.lifecycle.deactivate(runtime));
+  const status = await run('status');
+  assert.equal(status.dingtalk.profile, '员工 · first');
+  assert.equal(status.config.attendeeNotifyEnabled, false);
+  assert.equal(resolveConfig({ ...settings, attendeeNotifyProfile: 'first:same' }, 'first:same').attendeeNotifyEnabled, true);
+  assert.equal(resolveConfig({ ...settings, attendeeNotifyProfile: 'first:same' }, 'second:same').attendeeNotifyEnabled, false);
+  const event = (index, content) => listeners[index].handlers.event({ message_id: 'shared', content });
+  event(0, '组织一');
+  await run('note.add', { text: '本地便签' });
+  assert.deepEqual((await run('today', { localOnly: true })).notes, [{ text: '本地便签', done: false }]);
+  await run('note.toggleManual', { text: '本地便签', done: true });
+  assert.equal((await run('today', { localOnly: true })).notes[0].done, true);
+  const initial = await run('today');
+  assert.doesNotMatch(initial.text, /本地便签/);
+  assert.equal(initial.brief.flows.pending[0].ref, ref('order'));
+  assert.match(initial.text, /采购申请/);
+  assert.equal(initial.brief.mentions[0].title, '组织一');
+  const original = initial.brief.mentions[0].id;
+  pending = false;
+  const synced = await run('sync');
+  assert.match(synced.errors[0], /offline/);
+  assert.equal(synced.calendar.ok, true);
+  assert.deepEqual(synced.flows.pending, []);
+  let finish;
+  calendar = new Promise((resolve) => { finish = resolve; });
+  const oldSync = run('dws.sync');
+  await setImmediate();
+  await run('switchProfile', { profile: 'second:same' });
+  assert.equal((await run('dws.status')).profile, '员工 · second');
+  assert.equal(listeners[0].stopped, true);
+  event(0, '延迟的消息');
+  listeners[0].handlers.exit(1, 'old');
+  finish({ ok: true, events: [{ eventId: 'old', title: '旧会议', startAt: new Date().toISOString() }] });
+  assert.equal((await oldSync).ok, false);
+  assert.equal((await run('tasks.list')).tasks.length, 0);
+  assert.equal((await run('tasks.list')).counts.open, 0);
+  await assert.rejects(run('tasks.setStatus', { id: original, status: 'done' }), /任务不存在/);
+  event(1, '组织二');
+  assert.equal((await run('tasks.list')).tasks[0].title, '组织二');
+  assert.doesNotMatch((await run('note.today')).markdown, /组织一|旧会议/);
+  assert.equal((await run('notify.test')).channel, 'todo');
+  assert.deepEqual(todos.shift().slice(0, 2), ['second:same', 'same']);
+  const robot = { profile: 'second:same', enabled: true, appKey: 'demo', agentId: '32', appSecret: 'test-only-secret' };
+  await assert.rejects(run('notify.configure', { ...robot, profile: 'first:same' }), /当前钉钉账号/);
+  await run('notify.configure', robot);
+  const saved = await run('status');
+  assert.equal(saved.config.workNotifyHasSecret, true);
+  assert.doesNotMatch(JSON.stringify([saved, settings]), /test-only-secret/);
+  await assert.rejects(run('notify.configure', { ...robot, appKey: 'other', appSecret: '' }), /重新填写/);
+  const cards = [];
+  let rejectCard = false;
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url.includes('/gettoken?')) return Response.json({ errcode: 0, access_token: 'mock' });
+    cards.push(JSON.parse(options.body));
+    return Response.json({ errcode: rejectCard ? 40014 : 0, task_id: 23 });
+  });
+  assert.equal((await run('notify.test')).channel, 'work');
+  assert.equal(cards[0].userid_list, 'same');
+  assert.equal(todos.length, 0);
+  rejectCard = true;
+  settings.attendeeNotifyProfile = 'second:same';
+  const due = new Date(Date.now() + 120000).toISOString();
+  calendar = { ok: true, events: [{ eventId: 'meeting', title: '测试会议', startAt: due }], error: '' };
+  DwsClient.prototype.attendees = async () => ({ ok: true, list: [
+    { userId: 'same' }, { userId: 'host' }, { userId: 'skip', status: 'DECLINED' },
+    { userId: 'invitee' }, { userId: 'invitee' },
+  ] });
+  DwsClient.prototype.eventOrganizer = async () => ({ userId: 'host' });
+  await run('dws.sync');
+  await setImmediate();
+  assert.deepEqual(todos.map(item => item[1]).sort(), ['invitee', 'same']);
+  assert.ok(todos.every(item => item[0] === 'second:same' && item[3] === due));
+  assert.deepEqual(cards.slice(1).map(item => item.userid_list).sort(), ['invitee', 'same', 'same']);
+  assert.deepEqual(sent, ['second:same']);
+  calendar = null;
+  await run('switchProfile', { profile: 'first:same' });
+  await run('dws.status');
+  assert.equal((await run('tasks.list')).tasks[0].id, original);
+
+  assert.equal((await run('status')).config.workNotifyEnabled, false);
+  assert.equal((await run('notify.test')).channel, 'todo');
+  assert.equal(todos.at(-1)[0], 'first:same');
+  // 真实过期场景中，本地快照仍会报告 authenticated=true。
+  const { reauthorizationRequired } = await import('../src/dingtalk-read-status.ts');
+  const originalJson = DingTalkReader.prototype.json;
+  DingTalkReader.prototype.json = async (args) => {
+    if (args[2] === 'list-pending') throw Error(reauthorizationRequired);
+    return originalJson(args);
+  };
+  calendar = { ok: true, events: [], error: '' };
+  const expired = await run('sync');
+  assert.equal(expired.flows.warning, reauthorizationRequired);
+  assert.equal((await run('status')).dingtalk.authorized, false);
+  assert.equal((await run('dws.status')).message, reauthorizationRequired);
+  assert.equal(listeners.at(-1).stopped, true);
+  assert.equal((await run('brief.send')).sent, false);
+  assert.deepEqual(sent, ['second:same']);
+  DingTalkReader.prototype.json = originalJson;
+  await run('switchProfile', { profile: 'first:same' });
+  assert.equal((await run('status')).dingtalk.authorized, true);
+  assert.equal((await run('tasks.list')).tasks[0].id, original);
+
+  const day = 86400000;
+  const row = (id, wait, status = 'RUNNING') => ({ ref: ref(id), title: id, status,
+    progress: { readAt: 3 * day, steps: [{ beganAt: 3 * day - wait }] } });
+  const flows = todayFlows({ pending: { rows: [row('mine', 2 * day)] }, started: { rows: [
+    row('mine', 2 * day), row('waiting', day + 1), row('boundary', day), row('done', 2 * day, 'COMPLETED'),
+    { title: 'unknown', status: 'RUNNING', submittedAt: 1 },
+  ], unmeasured: 1 } });
+  assert.deepEqual(flows.followUp.map((item) => item.title), ['waiting']);
+  assert.match(flows.warning, /等待时间/);
+});

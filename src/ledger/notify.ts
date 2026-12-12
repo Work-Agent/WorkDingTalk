@@ -1,9 +1,9 @@
 /**
  * 通知文案与发送通道。
  *
- * 通道只有一条：把 Markdown 消息发到「与本人的钉钉单聊」——只有授权用户
- * 自己能看见，不进群、不打扰别人。发送由引擎里的 DwsClient 完成
- * （dws chat message send），这里负责把任务/会议渲染成文案。
+ * 会议提醒走钉钉「待办」：给参会人建一条官方待办，到点由钉钉自己弹提醒，
+ * 对方能在待办里查看、完成。Markdown 单聊只保留给「检测到会议邀请」这类
+ * 信息性卡片和每日日清摘要，不再承载会前提醒。
  */
 import type { TaskRow } from './types.ts';
 
@@ -29,11 +29,30 @@ function footer(note: string): string {
   return `\n\n---\n> WorkStudio 日清工作台 · ${stamp()}${note ? ` · ${note}` : ''}`;
 }
 
-function shortId(): string {
-  return Math.random().toString(36).slice(2, 7);
-}
-
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+/** 会前提醒用的口语化时间：今天/明天 + 时段，其余带星期。 */
+export function fmtWhenLong(iso: string | null): string {
+  if (!iso) return '未识别到时间';
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const now = new Date();
+  const startOf = (value: Date) =>
+    new Date(value.getFullYear(), value.getMonth(), value.getDate()).getTime();
+  const dayDiff = Math.round(
+    (startOf(date) - startOf(now)) / 86_400_000,
+  );
+  const day =
+    dayDiff === 0
+      ? '今天'
+      : dayDiff === 1
+        ? '明天'
+        : dayDiff === 2
+          ? '后天'
+          : `${pad(date.getMonth() + 1)}月${pad(date.getDate())}日（${WEEKDAYS[date.getDay()]}）`;
+  return `${day} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
 
 export function fmtWhen(iso: string | null): string {
   if (!iso) return '未识别到时间';
@@ -41,10 +60,6 @@ export function fmtWhen(iso: string | null): string {
   if (Number.isNaN(date.getTime())) return iso;
   const pad = (value: number) => String(value).padStart(2, '0');
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${WEEKDAYS[date.getDay()]} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
-}
-
-function minutesUntil(iso: string): number {
-  return Math.max(0, Math.round((Date.parse(iso) - Date.now()) / 60_000));
 }
 
 /** 检测到会议邀请时的卡片。 */
@@ -69,57 +84,29 @@ export function meetingDetectedCard(task: TaskRow): MarkdownMessage {
   };
 }
 
-/** 会前提醒卡片。 */
-export function meetingSoonCard(task: TaskRow): MarkdownMessage {
-  const minutes = task.dueAt ? minutesUntil(task.dueAt) : 0;
+/** 会前待办的标题：钉钉待办卡片上显示的就是这一行。 */
+export function meetingReminderTitle(task: TaskRow): string {
+  return `会议提醒：${task.title}`;
+}
+
+/** 会前提醒的工作通知正文（markdown 卡片）。 */
+export function meetingReminderMarkdown(
+  task: Pick<TaskRow, 'id' | 'title' | 'dueAt' | 'channel'>,
+  options: { leadMinutes?: number } = {},
+): string {
+  const lead = options.leadMinutes ?? 15;
   const lines = [
-    `### ⏰ 会议${minutes > 0 ? ` ${minutes} 分钟后开始` : '即将开始'}`,
+    '### ⏰ 会前提醒',
     '',
     `**${task.title}**`,
     '',
-    `时间：${fmtWhen(task.dueAt)}  `,
-    `来源：${task.fromName || task.fromAddr || '未知发件人'}  `,
+    `🕒 时间：${fmtWhenLong(task.dueAt)}`,
   ];
-  if (task.summary) {
-    lines.push('', `内容简介：${task.summary}`);
-  }
+  if (task.channel) lines.push(`📌 来源：${task.channel}`);
+  lines.push(
+    '',
+    `> 距会议开始约 ${lead} 分钟。`,
+  );
   lines.push(footer(`任务 ${task.id}`));
-  return {
-    title: `会议提醒：${task.title}`,
-    text: lines.join('\n'),
-  };
-}
-
-/** 测试消息：设置页「发测试消息」用。 */
-export function testCard(): MarkdownMessage {
-  return {
-    title: '钉钉通知测试',
-    text:
-      '### 🔔 通知通道测试\n\n**WorkStudio 日清工作台** 已接通。\n\n' +
-      '发送方式：钉钉单聊  \n' +
-      '接收人：你自己（其他人看不到）\n\n' +
-      '这是一条手动测试消息，重复点击会再发一条；每日日清与会议提醒会按设置自动发送。' +
-      footer(`测试 ${shortId()}`),
-  };
-}
-
-/** 发给其他参会人的会前提醒：以本人身份私聊，不经群。 */
-export function attendeeMeetingNotice(
-  task: TaskRow,
-  minutes: number,
-): MarkdownMessage {
-  const when = fmtWhen(task.dueAt);
-  const lines = [
-    `### ⏰ ${minutes > 0 ? `${minutes} 分钟后开会` : '会议即将开始'}`,
-    '',
-    `**${task.title}**`,
-    '',
-    `时间：${when}  `,
-  ];
-  if (task.summary) lines.push('', `内容：${task.summary}`);
-  lines.push(footer('会前提醒 · 参会人'));
-  return {
-    title: `会议提醒：${task.title}`,
-    text: lines.join('\n'),
-  };
+  return lines.join('\n');
 }

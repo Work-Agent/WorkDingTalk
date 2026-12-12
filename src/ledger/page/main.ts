@@ -5,6 +5,11 @@
  * 不直接访问宿主、也不内联脚本（CSP 无 unsafe-inline）。
  */
 
+import { reauthorizationRequired } from '../../dingtalk-read-status.js';
+import type { ManualItem } from '../note.js';
+import type { TodayFlows } from '../brief.js';
+import { overviewRef, pendingRef } from '../../approval.js';
+
 interface LabelDef {
   key: string;
   label: string;
@@ -26,7 +31,12 @@ interface LedgerConfig {
   calendarMinutes: number;
   briefEnabled: boolean;
   briefTime: string;
-  dwsPath: string;
+  attendeeNotifyProfile: string;
+  workNotifyEnabled: boolean;
+  workNotifyAppKey: string;
+  workNotifyHasSecret: boolean;
+  workNotifyAgentId: string;
+  workNotifyLink: string;
 }
 
 interface TaskRow {
@@ -58,26 +68,15 @@ interface TaskRow {
   updatedAt: string;
 }
 
-interface DwsAuth {
-  running: boolean;
-  lines: string[];
-  url: string;
-  code: string;
-  error: string;
-}
-
 interface DingTalkState {
-  installed: boolean;
   authorized: boolean;
   profile: string;
   message: string;
-  runtime: string;
   listenerReadyAt: string;
   listenerLastError: string;
   calendarLastAt: string;
   calendarLastError: string;
   calendarLastCount: string;
-  auth: DwsAuth;
 }
 
 interface NotifyState {
@@ -97,6 +96,7 @@ interface StatusPayload {
 
 interface Brief {
   day: string;
+  flows?: TodayFlows;
   meetings: TaskRow[];
   mentions: TaskRow[];
   tasks: TaskRow[];
@@ -105,6 +105,7 @@ interface Brief {
 }
 
 interface TodayPayload {
+  notes?: ManualItem[];
   brief: Brief;
   text: string;
 }
@@ -126,7 +127,6 @@ const state = {
   query: '',
   tasks: [] as TaskRow[],
   brief: null as Brief | null,
-  todayText: '',
   counts: { open: 0, doing: 0, done: 0, ignored: 0, total: 0 } as Record<
     string,
     number
@@ -138,6 +138,7 @@ const state = {
   busy: false,
   noteDate: '',
   noteMarkdown: '',
+  notes: [] as ManualItem[],
 };
 
 function must<T extends HTMLElement>(id: string): T {
@@ -261,9 +262,11 @@ function renderViews(): void {
   const counts = state.counts;
   const open = (counts.open ?? 0) + (counts.doing ?? 0);
   const done = (counts.done ?? 0) + (counts.ignored ?? 0);
-  const todayMeetings = state.brief?.meetings.length ?? 0;
+  const brief = state.brief;
+  const todayTasks = new Set([...(brief?.meetings ?? []), ...(brief?.mentions ?? []),
+    ...(brief?.tasks ?? []), ...(brief?.overdue ?? [])].map((task) => task.id));
   const bucket: Record<View, number> = {
-    today: todayMeetings,
+    today: todayTasks.size + state.notes.filter((item) => !item.done).length + (state.brief?.flows?.pending.length ?? 0) + (state.brief?.flows?.followUp.length ?? 0),
     inbox: open,
     meetings: openMeetings().length,
     done,
@@ -282,24 +285,11 @@ function renderViews(): void {
 }
 
 function renderChips(): void {
-  const counts = state.counts;
-  const status = state.status;
-  const dws = status?.dingtalk;
+  const dws = state.status?.dingtalk;
   const chipsHtml: string[] = [];
   chipsHtml.push(
-    `<span class="chip">待办 <b>${(counts.open ?? 0) + (counts.doing ?? 0)}</b></span>`,
-  );
-  chipsHtml.push(
-    `<span class="chip">会议 <b>${openMeetings().length}</b></span>`,
-  );
-  if (state.brief)
-    chipsHtml.push(
-      `<span class="chip">@我 <b>${state.brief.mentions.length}</b></span>`,
-    );
-  chipsHtml.push(
-    `<span class="chip ${dws?.authorized ? 'ok' : 'warn'}"><i class="dot"></i>钉钉 ${
-      dws?.authorized ? '已连接' : '未授权'
-    }</span>`,
+    `<button type="button" class="chip account ${dws?.authorized ? 'ok' : 'warn'}" data-oa="${overviewRef}"
+        title="在流程总览管理钉钉账号"><i class="dot"></i>${esc(dws?.profile || dws?.message || '正在检查钉钉连接')}</button>`,
   );
   if (state.lastSyncAt) {
     chipsHtml.push(
@@ -346,6 +336,19 @@ function sectionHead(title: string, count: number, hint = ''): string {
   }</h2>`;
 }
 
+function approvalSection(title: string, rows: TodayFlows['pending'], more: string): string {
+  if (!rows.length) return '';
+  const cards = rows.slice(0, 4).map((row) =>
+    `<button class="task oa-row" type="button" data-oa="${esc(row.ref)}">
+       <span class="body"><span class="task-title">${esc(row.title)}</span>
+       ${row.detail ? `<span class="task-meta">${esc(row.detail)}</span>` : ''}</span>
+       <span class="oa-open">查看原单 ›</span>
+     </button>`).join('');
+  return sectionHead(title, rows.length, more === overviewRef ? '我发起的 · 当前节点超过 24 小时' : '') +
+    `<div class="today-list">${cards}</div>` +
+    (rows.length > 4 ? `<button class="btn small" type="button" data-oa="${more}">查看全部 ${rows.length} 项</button>` : '');
+}
+
 function renderToday(): void {
   const brief = state.brief;
   if (!state.loaded) {
@@ -354,19 +357,31 @@ function renderToday(): void {
   }
   if (!brief) {
     list.innerHTML =
-      '<p class="empty">还没有今日清单，点右上角「同步」或先完成钉钉授权。</p>';
+      '<p class="empty">还没有今日清单，点右上角「同步」获取。</p>';
     return;
   }
   const parts: string[] = [];
   parts.push(
     `<div class="today-head"><div><p class="today-day">${esc(brief.day)}</p><h1 class="today-title">今日日清</h1></div>
      <div class="today-stats">
+       ${brief.flows && !brief.flows.warning ? `<span><b>${brief.flows.pending.length}</b> 待审批</span>` : ''}
        <span><b>${brief.meetings.length}</b> 场会议</span>
        <span><b>${brief.mentions.length}</b> 条@我</span>
        <span><b>${brief.tasks.length}</b> 件待办</span>
        <span class="warn"><b>${brief.overdue.length}</b> 件逾期</span>
      </div></div>`,
   );
+  const flows = brief.flows;
+  const connection = state.status?.dingtalk;
+  const issues = [connection?.calendarLastError, connection?.listenerLastError].filter(Boolean);
+  if (issues.length) parts.push(`<p class="oa-warning" role="status">${esc([...new Set(issues)].join(' · '))}。请查看日清设置。</p>`);
+  if (!flows) parts.push('<p class="muted" role="status">正在读取钉钉审批…</p>');
+  if (flows?.warning) {
+    parts.push(`<p class="oa-warning" role="status">${esc(flows.warning)}
+      <button class="btn small" type="button" data-oa="${overviewRef}">打开流程总览</button></p>`);
+  }
+  if (flows?.pending.length) parts.push(approvalSection('待我审批', flows.pending, pendingRef));
+  if (flows?.followUp.length) parts.push(approvalSection('需要我跟进', flows.followUp, overviewRef));
   if (brief.meetings.length > 0) {
     parts.push(sectionHead('今日日程', brief.meetings.length, '会前会提醒'));
     parts.push(
@@ -390,6 +405,13 @@ function renderToday(): void {
     parts.push(
       `<div class="today-list">${brief.tasks.map((task) => taskCard(task)).join('')}</div>`,
     );
+  }
+  if (state.notes.length) {
+    parts.push(sectionHead('个人便签', state.notes.length, '仅本地显示'));
+    parts.push(`<div class="note-box">${state.notes.map((item) =>
+      `<label class="note-item ${item.done ? 'done' : ''}">
+        <input type="checkbox" data-manual="${esc(item.text)}" ${item.done ? 'checked' : ''}>
+        <span>${esc(item.text)}</span></label>`).join('')}</div>`);
   }
   if (brief.done.length > 0) {
     parts.push(sectionHead('今天已完成', brief.done.length, ''));
@@ -443,7 +465,7 @@ function renderInbox(): void {
     list.innerHTML = `${filter}<p class="empty">${
       state.query
         ? '没有匹配的待办。'
-        : '收件箱是空的。点「同步」从邮件里抽取，或授权钉钉接收@我消息。'
+        : '收件箱是空的。点「同步」从邮件里抽取，或在流程总览连接钉钉接收@我消息。'
     }</p>`;
     return;
   }
@@ -475,7 +497,7 @@ function renderMeetings(): void {
   if (tasks.length === 0) {
     const authorized = state.status?.dingtalk?.authorized;
     list.innerHTML = `<p class="empty">未来一周没有会议。${
-      authorized ? '' : '授权钉钉后会自动同步日程。'
+      authorized ? '' : '在流程总览连接钉钉后可同步日程。'
     }</p>`;
     return;
   }
@@ -539,43 +561,17 @@ function renderSettings(): void {
     return;
   }
   const notify = status.notify;
-  const auth = dws?.auth;
-  const authBox = auth?.running
-    ? `<div class="auth-box">
-        <p class="auth-title">在钉钉里完成授权</p>
-        <div class="auth-code-row"><code>${esc(auth.code || '等待授权码…')}</code>
-          <button class="btn small" id="auth-copy-code" type="button">复制授权码</button></div>
-        ${
-          auth.url
-            ? `<p class="auth-link"><a href="${esc(auth.url)}" target="_blank" rel="noreferrer">打开授权页面</a>
-               <button class="btn small" id="auth-copy-link" type="button">复制链接</button></p>`
-            : '<p class="muted">正在向钉钉申请授权码…</p>'
-        }
-        <p class="muted">完成授权后请回此页，状态会自动刷新。</p>
-        <button class="btn" id="dws-cancel-login" type="button">取消授权</button>
-      </div>`
-    : '';
-
   list.innerHTML = `<div class="settings">
     <section class="settings-section">
-      <h2 class="section-head">钉钉接入<span class="section-hint">一次授权，之后自动监听与同步日程</span></h2>
+      <h2 class="section-head">钉钉同步<span class="section-hint">与审批共用当前账号</span></h2>
       <div class="dws-card ${dws?.authorized ? 'ok' : 'warn'}">
-        <div class="dws-line"><i class="dot"></i><b>${dws?.authorized ? '已授权' : '未授权'}</b>
-          <span class="muted">${esc(dws?.profile ? `账号 ${dws.profile}` : (dws?.message ?? ''))}</span></div>
-        <div class="dws-line muted">运行时：${esc(dws?.runtime ? dws.runtime.split('/').slice(-1)[0] : '未找到')}
-          · 消息监听：${esc(dws?.listenerReadyAt ? `运行中（${fmtShort(dws.listenerReadyAt)} 启动）` : dws?.listenerLastError || '未启动')}
-          · 日程：${esc(dws?.calendarLastAt ? `${fmtShort(dws.calendarLastAt)} 同步${dws.calendarLastCount ? `，${dws.calendarLastCount} 条` : ''}` : dws?.calendarLastError || '未同步')}</div>
-        <div class="dws-actions">
-          <button class="btn primary" id="dws-login" type="button" ${auth?.running ? 'disabled' : ''}>
-            ${dws?.authorized ? '重新授权' : '授权钉钉'}
-          </button>
-          <button class="btn" id="dws-sync" type="button" ${dws?.authorized ? '' : 'disabled'}>立即同步日程</button>
-          <span class="muted">${esc(auth?.error ?? '')}</span>
-        </div>
-        ${authBox}
+        <div class="dws-line"><i class="dot"></i><b>${esc(dws?.profile || dws?.message)}</b>
+          <button class="btn small" type="button" data-oa="${overviewRef}">在流程总览管理账号</button></div>
+        <div class="dws-line muted">消息监听 · ${esc(!config.dingtalkListen ? '已关闭' : dws?.listenerLastError || (dws?.listenerReadyAt ? '运行中' : '未就绪'))}
+          <br>日程同步 · ${esc(dws?.calendarLastError || (dws?.calendarLastAt ? `${fmtShort(dws.calendarLastAt)} · ${dws.calendarLastCount} 条` : '未同步'))}</div>
       </div>
-      ${toggleField('config-dingtalk-listen', '监听@我的消息', '需要钉钉授权；只读消息，回复仍由助手完成', config.dingtalkListen)}
-      ${toggleField('config-dingtalk-calendar', '自动同步日程', '从钉钉日历拉取未来一周的会议并提醒', config.dingtalkCalendar)}
+      ${toggleField('config-dingtalk-listen', '监听@我的消息', '只接收 @我的消息，不自动回复', config.dingtalkListen)}
+      ${toggleField('config-dingtalk-calendar', '自动同步日程', '从钉钉主日历读取本周会议并提醒', config.dingtalkCalendar)}
       ${configField(
         '日程同步间隔（分钟）',
         `<input id="config-calendar-minutes" class="input narrow" type="number" min="5" max="240" value="${config.calendarMinutes}" />`,
@@ -584,8 +580,8 @@ function renderSettings(): void {
     </section>
 
     <section class="settings-section">
-      <h2 class="section-head">每日日清与提醒<span class="section-hint">发到我的钉钉单聊，只有自己可见</span></h2>
-      ${toggleField('config-brief-enabled', '每日推送日清', '到点后把今日日程、@我、待办发给你自己', config.briefEnabled)}
+      <h2 class="section-head">每日日清与提醒<span class="section-hint">默认只提醒本人</span></h2>
+      ${toggleField('config-brief-enabled', '每日推送日清', '到点后把审批、跟进、日程、@我和待办发给本人', config.briefEnabled)}
       ${configField(
         '推送时间',
         `<input id="config-brief-time" class="input narrow" type="time" value="${esc(config.briefTime)}" />`,
@@ -594,21 +590,21 @@ function renderSettings(): void {
       ${configField(
         '会前提醒（分钟）',
         `<input id="config-reminder-minutes" class="input narrow" type="number" min="0" max="1440" value="${config.reminderMinutes}" />`,
-        '提前多少分钟提醒下一场会',
+        '提前多少分钟给自己建会前待办',
       )}
       ${toggleField(
         'config-attendee-enabled',
         '会前通知参会人',
-        '用你的钉钉单聊发给除发起人外的参会人；本人只是参会人时也会收到',
+        '仅对当前账号生效。开启后给其他参会人建钉钉待办或发工作通知，排除发起人和已拒绝者',
         config.attendeeNotifyEnabled,
       )}
       ${configField(
         '通知提前（分钟）',
         `<input id="config-attendee-minutes" class="input narrow" type="number" min="1" max="60" value="${config.attendeeNotifyMinutes}" />`,
-        '1–60；发起人不发，参会人含你本人',
+        '1–60 分钟，排除发起人和本人',
       )}
       <div class="config-actions">
-        <button class="btn" id="notify-test" type="button">发一条测试消息</button>
+        <button class="btn" id="notify-test" type="button">发送测试通知</button>
         <span class="muted">${esc(
           notify.lastError
             ? `上次失败：${notify.lastError}`
@@ -617,6 +613,30 @@ function renderSettings(): void {
               : '尚未发送',
         )}</span>
       </div>
+    </section>
+
+    <section class="settings-section">
+      <h2 class="section-head">钉钉工作通知<span class="section-hint">仅当前组织和账号，默认只提醒本人</span></h2>
+      ${toggleField('config-wn-enabled', '启用工作通知', '优先发送工作通知。失败时会前提醒改建待办，日清全文改发本人单聊', config.workNotifyEnabled)}
+      ${configField(
+        'AppKey',
+        `<input id="config-wn-appkey" class="input" type="text" value="${esc(config.workNotifyAppKey)}" placeholder="企业内部应用 AppKey" />`,
+      )}
+      ${configField(
+        'AppSecret',
+        `<input id="config-wn-secret" class="input" type="password" value="" autocomplete="off" placeholder="${config.workNotifyHasSecret ? '已保存（留空则不修改）' : '企业内部应用 AppSecret'}" />`,
+        '由 WorkStudio 加密保存，按当前组织和账号隔离',
+      )}
+      ${configField(
+        'AgentId',
+        `<input id="config-wn-agentid" class="input" type="text" value="${esc(config.workNotifyAgentId)}" placeholder="企业内部应用 AgentId" />`,
+      )}
+      ${configField(
+        '打开链接（可选）',
+        `<input id="config-wn-link" class="input" type="text" value="${esc(config.workNotifyLink)}" placeholder="https://…" />`,
+        '卡片底部「打开日清工作台」指向的地址；留空不带链接',
+      )}
+      <p class="muted">钉钉开放平台 → 企业内部应用 → 机器人：开通「工作通知」权限，可见范围包含你（及要通知的参会人），发布后把 AppKey / AppSecret / AgentId 填到这里。</p>
     </section>
 
     <section class="settings-section">
@@ -644,11 +664,6 @@ function renderSettings(): void {
         )}</textarea>`,
         '每行一条：名称|关键词,关键词',
       )}
-      ${configField(
-        'dws 路径（可选）',
-        `<input id="config-dws-path" class="input" type="text" value="${esc(config.dwsPath)}" placeholder="留空使用插件自带的 dws" />`,
-        '开发调试用，留空即可',
-      )}
       <div class="config-actions">
         <button class="btn primary" id="config-save" type="button">保存设置</button>
         <span id="config-error" class="error" hidden></span>
@@ -656,6 +671,7 @@ function renderSettings(): void {
       <p class="muted">邮件内容不落在本插件里：列表只保存任务摘要，原文通过宿主资源面按需读取。</p>
     </section>
   </div>`;
+  must<HTMLInputElement>('config-attendee-enabled').disabled = !dws?.authorized;
 }
 
 function closeDetail(): void {
@@ -765,15 +781,18 @@ function configTypeOptions(current: string): string {
 
 async function loadNote(force = false): Promise<void> {
   if (!force && state.noteDate === todayKey() && state.noteMarkdown) return;
+  const version = refreshVersion;
   const payload = await call<{ date: string; markdown: string }>(
     'note.today',
     {},
   );
+  if (version !== refreshVersion) return;
   state.noteDate = payload.date;
   state.noteMarkdown = payload.markdown;
 }
 
 function renderNote(): void {
+  const version = refreshVersion;
   void (async () => {
     try {
       await loadNote();
@@ -783,6 +802,7 @@ function renderNote(): void {
       )}</p>`;
       return;
     }
+    if (version !== refreshVersion || state.view !== 'note') return;
     const markdown = state.noteMarkdown;
     if (!markdown.trim()) {
       list.innerHTML =
@@ -817,9 +837,7 @@ function renderNote(): void {
         <button class="btn small primary" id="note-add" type="button">添加</button>
         <button class="btn small" id="note-refresh" type="button">重新生成</button>
       </div>
-      <p class="note-hint">db 是真相源，便签是 ${esc(
-        state.noteDate,
-      )}.md 的投影；任务勾选回写 db，手动加的行只留在这份便签里。</p>
+      <p class="note-hint">${esc(state.noteDate)} · 勾选任务会同步更新清单。手动便签保存在本地，不随日清推送。</p>
       ${html}
     </div>`;
   })();
@@ -843,7 +861,8 @@ async function toggleManualNote(text: string, done: boolean): Promise<void> {
   try {
     await call('note.toggleManual', { text, done });
     state.noteMarkdown = '';
-    renderNote();
+    if (state.view === 'today') await refresh(true, state.brief?.flows);
+    else if (state.view === 'note') renderNote();
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
   }
@@ -898,35 +917,20 @@ function renderAll(): void {
   } else if (state.view === 'note') {
     subtitle.textContent = '写下今天的手记，勾选即回写任务';
   } else {
-    subtitle.textContent = `更新于 ${hm} · ${
-      state.status?.dingtalk?.authorized ? '钉钉已连接' : '钉钉待授权'
-    }`;
+    subtitle.textContent = `更新于 ${hm} · 审批 · 日程 · @我 · 邮件`;
   }
 }
 
 /* ---------- 加载 ---------- */
 
-async function loadTasks(): Promise<void> {
-  const payload = await call<TasksPayload>('tasks.list', {
-    status: 'all',
-    limit: 300,
-  });
-  state.tasks = payload.tasks;
-  state.counts = payload.counts as Record<string, number>;
-  state.lastSyncAt = payload.lastSyncAt;
-  if (
-    state.selectedId &&
-    !state.tasks.some((task) => task.id === state.selectedId)
-  ) {
-    state.selectedId = '';
-  }
-  state.loaded = true;
-}
+let refreshVersion = 0;
 
-async function loadToday(): Promise<void> {
-  const payload = await call<TodayPayload>('today', {});
-  state.brief = payload.brief;
-  state.todayText = payload.text;
+function applyTasks(payload: TasksPayload): void {
+  state.tasks = payload.tasks;
+  state.counts = payload.counts;
+  state.lastSyncAt = payload.lastSyncAt;
+  if (!state.tasks.some((task) => task.id === state.selectedId)) state.selectedId = '';
+  state.loaded = true;
 }
 
 async function loadStatus(): Promise<void> {
@@ -944,28 +948,46 @@ function visibleTasks(): TaskRow[] {
   return [];
 }
 
-async function refresh(quiet = true): Promise<void> {
+async function refresh(quiet = true, syncedFlows?: TodayFlows): Promise<void> {
+  const version = ++refreshVersion;
   try {
-    await Promise.all([loadStatus(), loadTasks(), loadToday()]);
+    const [status, tasks, today] = await Promise.all([
+      call<StatusPayload>('status'), call<TasksPayload>('tasks.list', { status: 'all', limit: 200 }),
+      call<TodayPayload>('today', { localOnly: true }),
+    ]);
+    if (version !== refreshVersion) return;
+    state.status = status;
+    applyTasks(tasks);
+    today.brief.flows = status.dingtalk?.message === reauthorizationRequired
+      ? { pending: [], followUp: [], warning: reauthorizationRequired }
+      : syncedFlows ?? state.brief?.flows;
+    state.brief = today.brief;
+    state.notes = today.notes ?? [];
+    state.noteMarkdown = '';
     renderAll();
-  } catch (error) {
-    if (!quiet)
-      toastMessage(
-        error instanceof Error ? error.message : String(error),
-        'err',
-      );
-    else {
-      list.innerHTML = `<p class="empty">读取失败：${esc(
-        error instanceof Error ? error.message : String(error),
-      )}</p>`;
+    if (syncedFlows || state.view !== 'today') return;
+    const full = await call<TodayPayload>('today');
+    if (version !== refreshVersion) return;
+    state.brief = full.brief;
+    if (full.brief.flows?.warning === reauthorizationRequired && state.status?.dingtalk) {
+      Object.assign(state.status.dingtalk, { authorized: false, profile: '', message: reauthorizationRequired });
     }
+    if (state.view === 'today') renderAll();
+  } catch (error) {
+    if (version !== refreshVersion) return;
+    const message = error instanceof Error ? error.message : String(error);
+    if (state.brief) {
+      state.brief.flows = { pending: [], followUp: [], warning: message };
+      if (state.view === 'today') renderToday();
+    }
+    if (!quiet || state.loaded) toastMessage(message, 'err');
+    else list.innerHTML = `<p class="empty">读取失败：${esc(message)}</p>`;
   }
 }
 
-/* ---------- 操作 ---------- */
-
 async function syncNow(): Promise<void> {
   if (state.busy) return;
+  const version = refreshVersion;
   state.busy = true;
   const button = must<HTMLButtonElement>('sync-button');
   button.disabled = true;
@@ -973,18 +995,19 @@ async function syncNow(): Promise<void> {
   try {
     const result = await call<{
       added: number;
-      scanned: number;
       errors: string[];
+      flows: TodayFlows;
+      calendar: { ok: boolean; error: string; events: number };
     }>('sync', {});
-    await refresh();
-    toastMessage(
-      result.errors.length > 0
-        ? `同步完成，新增 ${result.added} 条；${result.errors[0]}`
-        : result.added > 0
-          ? `同步完成，新增 ${result.added} 条`
-          : `同步完成，没有新内容（扫描 ${result.scanned} 封）`,
-      result.errors.length > 0 ? 'err' : 'ok',
-    );
+    if (version !== refreshVersion) return;
+    await refresh(true, result.flows);
+    const sources = [
+      result.flows.warning || `待审批 ${result.flows.pending.length} 项`,
+      result.calendar.ok ? `日程 ${result.calendar.events} 条` : result.calendar.error,
+      result.errors[0] || `邮件新增 ${result.added} 项`,
+    ];
+    toastMessage([...new Set(sources)].join(' · '),
+      result.errors.length || result.flows.warning || !result.calendar.ok ? 'err' : 'ok');
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
   } finally {
@@ -996,8 +1019,10 @@ async function syncNow(): Promise<void> {
 
 async function copyToday(): Promise<void> {
   try {
-    await loadToday();
-    const copied = await copyText(state.todayText);
+    const version = refreshVersion;
+    const today = await call<TodayPayload>('today');
+    if (version !== refreshVersion) return;
+    const copied = await copyText(today.text);
     toastMessage(copied ? '今日清单已复制，可直接粘贴' : '已生成今日清单');
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
@@ -1007,51 +1032,21 @@ async function copyToday(): Promise<void> {
 async function sendToday(): Promise<void> {
   try {
     const result = await call<{ sent: boolean }>('brief.send', {});
-    if (result.sent) toastMessage('已发到你的钉钉单聊');
+    if (result.sent) toastMessage('已发到你的钉钉');
     else toastMessage('没发出去：检查钉钉授权与上方的错误信息', 'err');
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
   }
 }
 
-async function startLogin(): Promise<void> {
+async function openApproval(ref: string, title: string) {
   try {
-    await call('dws.login', {});
-    await loadStatus();
-    renderAll();
-    toastMessage('请按页面提示在钉钉完成授权');
+    const result = await bridge.command('workspace', `${bridge.workspaceId}/resources`, 'action', {
+      action: 'open', node: { key: ref, type: 'item', title, meta: { ref } },
+    });
+    if (!result.ok) throw new Error(result.error.message);
   } catch (error) {
-    toastMessage(error instanceof Error ? error.message : String(error), 'err');
-  }
-}
-
-async function cancelLogin(): Promise<void> {
-  try {
-    await call('dws.cancelLogin', {});
-    await loadStatus();
-    renderAll();
-  } catch (error) {
-    toastMessage(error instanceof Error ? error.message : String(error), 'err');
-  }
-}
-
-async function syncCalendar(): Promise<void> {
-  try {
-    const result = await call<{
-      ok: boolean;
-      added: number;
-      updated: number;
-      error: string;
-    }>('dws.sync', {});
-    await refresh();
-    toastMessage(
-      result.ok
-        ? `日程已同步：新增 ${result.added} 条`
-        : `同步失败：${result.error}`,
-      result.ok ? 'ok' : 'err',
-    );
-  } catch (error) {
-    toastMessage(error instanceof Error ? error.message : String(error), 'err');
+    toastMessage(error instanceof Error ? error.message : '打开审批失败', 'err');
   }
 }
 
@@ -1113,10 +1108,26 @@ async function saveConfig(): Promise<void> {
     dingtalkCalendar: must<HTMLInputElement>('config-dingtalk-calendar')
       .checked,
     briefEnabled: must<HTMLInputElement>('config-brief-enabled').checked,
-    dwsPath: must<HTMLInputElement>('config-dws-path').value.trim(),
+    attendeeNotifyProfile: state.status?.config.attendeeNotifyProfile ?? '',
     labels,
   };
+  const secret = must<HTMLInputElement>('config-wn-secret').value.trim();
+  const current = state.status?.config;
+  const robot = {
+    enabled: must<HTMLInputElement>('config-wn-enabled').checked,
+    appKey: must<HTMLInputElement>('config-wn-appkey').value.trim(),
+    appSecret: secret,
+    agentId: must<HTMLInputElement>('config-wn-agentid').value.trim(),
+    link: must<HTMLInputElement>('config-wn-link').value.trim(),
+  };
   try {
+    if (secret || robot.enabled !== !!current?.workNotifyEnabled ||
+        robot.appKey !== (current?.workNotifyAppKey ?? '') ||
+        robot.agentId !== (current?.workNotifyAgentId ?? '') ||
+        robot.link !== (current?.workNotifyLink ?? '')) {
+      await call('notify.configure', { ...robot, profile: patch.attendeeNotifyProfile });
+      must<HTMLInputElement>('config-wn-secret').value = '';
+    }
     await writeSettings(patch);
     await loadStatus();
     renderAll();
@@ -1144,11 +1155,18 @@ async function testNotify(): Promise<void> {
   const error = document.getElementById('config-error');
   if (error) error.hidden = true;
   try {
-    const result = await call<{ ok: boolean; error?: string }>(
-      'notify.test',
-      {},
-    );
-    if (result.ok) toastMessage('测试消息已发到你的钉钉单聊');
+    const result = await call<{
+      ok: boolean;
+      channel?: 'work' | 'todo';
+      error?: string;
+    }>('notify.test', {});
+    if (result.ok)
+      toastMessage(
+        result.channel === 'work'
+          ? '测试工作通知已发送，去钉钉「工作通知」里看看'
+          : '测试待办已创建，去钉钉待办里看看',
+        'ok',
+      );
     else if (error) {
       error.textContent = `发送失败：${result.error ?? '未知原因'}`;
       error.hidden = false;
@@ -1249,6 +1267,14 @@ async function setType(taskType: string): Promise<void> {
 /* ---------- 事件绑定 ---------- */
 
 function bindEvents(): void {
+  document.addEventListener('click', (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLElement>('[data-oa]');
+    const ref = button?.dataset.oa;
+    if (!ref) return;
+    const title = ref === overviewRef ? '流程总览' : ref === pendingRef ? '待我审批'
+      : button.querySelector('.task-title')?.textContent || '审批原单';
+    void openApproval(ref, title);
+  });
   must('sync-button').addEventListener('click', () => void syncNow());
   must('copy-today').addEventListener('click', () => void copyToday());
   must('send-today').addEventListener('click', () => void sendToday());
@@ -1260,17 +1286,7 @@ function bindEvents(): void {
       state.view = (button.dataset.view as View) ?? 'today';
       state.selectedId = '';
       renderAll();
-      void (async () => {
-        try {
-          await Promise.all([loadTasks(), loadToday()]);
-          renderAll();
-        } catch (error) {
-          toastMessage(
-            error instanceof Error ? error.message : String(error),
-            'err',
-          );
-        }
-      })();
+      if (state.view !== 'settings' || !state.status) void refresh();
     });
   }
 
@@ -1325,30 +1341,6 @@ function bindEvents(): void {
       renderInbox();
       return;
     }
-    const authCopyCode = target.closest<HTMLElement>('#auth-copy-code');
-    if (authCopyCode) {
-      const code = state.status?.dingtalk?.auth.code ?? '';
-      void copyText(code).then(() => toastMessage('授权码已复制'));
-      return;
-    }
-    const authCopyLink = target.closest<HTMLElement>('#auth-copy-link');
-    if (authCopyLink) {
-      const url = state.status?.dingtalk?.auth.url ?? '';
-      void copyText(url).then(() => toastMessage('授权链接已复制'));
-      return;
-    }
-    if (target.closest('#dws-login')) {
-      void startLogin();
-      return;
-    }
-    if (target.closest('#dws-cancel-login')) {
-      void cancelLogin();
-      return;
-    }
-    if (target.closest('#dws-sync')) {
-      void syncCalendar();
-      return;
-    }
     if (target.closest('#config-save')) {
       void saveConfig();
       return;
@@ -1401,26 +1393,9 @@ function bindEvents(): void {
       void setType((target as HTMLSelectElement).value);
   });
 
-  // 授权期间轮询状态，直到用户完成或取消。
   window.setInterval(() => {
-    if (!state.status?.dingtalk?.auth.running) return;
-    void (async () => {
-      await loadStatus();
-      renderAll();
-    })();
-  }, 3000);
-
-  // 列表刷新：30 秒一次，避免与后台同步互相等待。
-  window.setInterval(() => {
-    if (document.hidden) return;
-    void (async () => {
-      try {
-        await Promise.all([loadTasks(), loadToday(), loadStatus()]);
-        renderAll();
-      } catch {
-        /* 轮询失败静默，保留上一屏 */
-      }
-    })();
+    if (document.hidden || state.busy || state.view === 'settings' || state.view === 'note') return;
+    void refresh();
   }, 30_000);
 }
 
@@ -1428,17 +1403,34 @@ async function boot(): Promise<void> {
   bindEvents();
   list.innerHTML = '<p class="empty">正在读取今日清单…</p>';
   try {
-    await refresh(false);
     if (bridge) {
-      void bridge.subscribe('dingtalk-oa', 'events').catch(() => undefined);
       bridge.onUpdate?.((update) => {
-        if (update.type === 'event' || update.type === 'snapshot') {
-          void (async () => {
-            await refresh();
-          })();
+        if (update.type !== 'event' || update.domain !== 'dingtalk-oa' || update.resource !== 'events') return;
+        if (update.event === 'accountChanging') {
+          refreshVersion++;
+          state.tasks = [];
+          state.notes = [];
+          state.counts = {};
+          state.lastSyncAt = null;
+          state.selectedId = '';
+          state.brief = null;
+          renderViews();
+          state.status = null;
+          state.loaded = false;
+          state.noteMarkdown = '';
+          chips.replaceChildren();
+          closeDetail();
+          list.innerHTML = '<p class="empty">正在切换钉钉账号…</p>';
+        } else if (update.event === 'accountChanged') {
+          void refresh();
+        } else if (['changed', 'overviewChanged', 'synced'].includes(update.event) &&
+                   !state.busy && state.view !== 'settings' && state.view !== 'note') {
+          void refresh();
         }
       });
+      await bridge.subscribe('dingtalk-oa', 'events').catch(() => undefined);
     }
+    await refresh(false);
   } catch (error) {
     list.innerHTML = `<p class="empty">读取失败：${esc(
       error instanceof Error ? error.message : String(error),

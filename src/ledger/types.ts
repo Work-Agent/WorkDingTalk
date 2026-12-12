@@ -201,7 +201,7 @@ export interface LedgerConfig {
   labels: LabelDef[];
   /** 会议开始前多少分钟提醒；0 表示只在检测到邀请时提醒。 */
   reminderMinutes: number;
-  /** 会前用本人钉钉单聊通知其他参会人。 */
+  /** 会前通过钉钉待办或工作通知提醒其他参会人。 */
   attendeeNotifyEnabled: boolean;
   /** 会前多少分钟通知参会人。 */
   attendeeNotifyMinutes: number;
@@ -215,8 +215,7 @@ export interface LedgerConfig {
   briefEnabled: boolean;
   /** 早报时间 HH:MM。 */
   briefTime: string;
-  /** dws 可执行文件路径；留空用插件数据目录里的副本。 */
-  dwsPath: string;
+  attendeeNotifyProfile: string;
 }
 
 export const DEFAULT_CONFIG: LedgerConfig = {
@@ -227,14 +226,14 @@ export const DEFAULT_CONFIG: LedgerConfig = {
   maxNewPerSync: 30,
   labels: DEFAULT_LABELS,
   reminderMinutes: 10,
-  attendeeNotifyEnabled: true,
+  attendeeNotifyEnabled: false,
   attendeeNotifyMinutes: 15,
   dingtalkListen: true,
   dingtalkCalendar: true,
   calendarMinutes: 15,
   briefEnabled: true,
   briefTime: '08:45',
-  dwsPath: '',
+  attendeeNotifyProfile: '',
 };
 
 /** HH:MM 归一化；非法输入退回默认值。 */
@@ -259,7 +258,7 @@ function int(
   return Math.min(max, Math.max(min, Math.round(parsed)));
 }
 
-export function resolveConfig(raw: Record<string, unknown>): LedgerConfig {
+export function resolveConfig(raw: Record<string, unknown>, profile?: string): LedgerConfig {
   const folders = String(raw['folders'] ?? '')
     .split(/[,，;；\s]+/)
     .map((name) => name.trim())
@@ -287,7 +286,7 @@ export function resolveConfig(raw: Record<string, unknown>): LedgerConfig {
       0,
       120,
     ),
-    attendeeNotifyEnabled: raw['attendeeNotifyEnabled'] !== false,
+    attendeeNotifyEnabled: !!profile && raw['attendeeNotifyProfile'] === profile && raw['attendeeNotifyEnabled'] === true,
     attendeeNotifyMinutes: int(
       raw['attendeeNotifyMinutes'],
       DEFAULT_CONFIG.attendeeNotifyMinutes,
@@ -304,7 +303,7 @@ export function resolveConfig(raw: Record<string, unknown>): LedgerConfig {
     ),
     briefEnabled: raw['briefEnabled'] !== false,
     briefTime: resolveBriefTime(raw['briefTime']),
-    dwsPath: String(raw['dwsPath'] ?? '').trim(),
+    attendeeNotifyProfile: profile ?? '',
   };
 }
 
@@ -324,7 +323,7 @@ export const WRITABLE_SETTING_KEYS = [
   'calendarMinutes',
   'briefEnabled',
   'briefTime',
-  'dwsPath',
+  'attendeeNotifyProfile',
 ] as const;
 
 export function pickWritableSettings(

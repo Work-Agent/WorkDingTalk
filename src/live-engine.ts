@@ -43,7 +43,13 @@ let resetAccountState: (() => void) | undefined;
 const accountRequests = new Set<Promise<unknown>>();
 const pendingWrites = new Set<Promise<unknown>>();
 
-function reader(): DingTalkReader {
+let accountTransition: ((changing: boolean) => void) | undefined;
+
+export function onAccountTransition(listener?: (changing: boolean) => void) {
+  accountTransition = listener;
+}
+
+export function reader(): DingTalkReader {
   if (!access) throw new Error('钉钉插件尚未启动。');
   return access;
 }
@@ -82,6 +88,7 @@ async function changeAccount<T>(run: () => Promise<T>): Promise<T> {
   if (switching || reader().authorizing) throw new Error('正在切换钉钉账号，请稍候。');
   if (pendingWrites.size) throw new Error('请等当前审批操作返回结果后再切换账号。');
   switching = true;
+  accountTransition?.(true);
   scope?.events.emit('accountChanging');
   try {
     await Promise.allSettled(accountRequests);
@@ -89,6 +96,7 @@ async function changeAccount<T>(run: () => Promise<T>): Promise<T> {
     return await run();
   } finally {
     switching = false;
+    accountTransition?.(false);
     scope?.events.emit('accountChanged');
     refreshFolderTotals();
   }
@@ -454,6 +462,7 @@ export const workstudio = definePlugin({
         if (current === true && !profile) throw new Error('未找到当前钉钉账号，请重新连接钉钉。');
         return client.authorize(() => {
           clearAccountData();
+          accountTransition?.(false);
           scope?.events.emit('accountChanged');
           refreshFolderTotals();
         }, profile);
