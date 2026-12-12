@@ -278,8 +278,9 @@ export function makeApprovalOverview(client: ReadClient) {
 
   return {
     invalidate() { last = undefined; },
-    async overview(force = false): Promise<ApprovalOverview> {
+    async overview(force = false, expectedProfile?: string): Promise<ApprovalOverview> {
       const owner = await currentApprovalAccount(client);
+      if (expectedProfile && owner.profile !== expectedProfile) throw new Error('钉钉账号已切换，请刷新');
       const now = Date.now();
       if (last?.profile === owner.profile && (last.until === undefined || (!force && last.until > now))) return last.request;
       const entry: CachedOverview = { profile: owner.profile, request: readOverview(owner, now) };

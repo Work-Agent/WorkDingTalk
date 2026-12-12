@@ -1,35 +1,35 @@
 ---
 name: ledger-today
-description: 汇总今天的日程、钉钉@我消息、邮件待办，生成日清清单并跟进任务状态。
+description: 汇总待我审批、需跟进申请、今天的日程、钉钉@我消息、邮件待办，生成日清清单并跟进任务状态。
 ---
 
 # 日清工作台
 
-用 `ledger.*` 命令读取本机日清工作台的数据：邮件待办、钉钉「@我」消息、钉钉日程都在同一张任务表里。插件只做只读聚合与本地整理，发消息、回邮件等写操作仍走对应产品的能力。
+日清与审批共用当前钉钉账号。页面和助手使用 `dingtalk-oa` 插件命令。首次登录、重新授权或切换组织在流程总览操作。邮件与个人事项属于本地工作台。
 
 ## 生成今天的日清
 
-1. 运行 `ledger.today`：返回 `brief`（meetings/mentions/tasks/overdue/done）和可直接粘贴的 `text`。
-2. 用户没有额外要求时，按 `text` 的结构回答：先今日日程，再逾期待办、@我、待办，最后今天已完成。
-3. 需要重新拉取时：`ledger.sync`（邮件）与 `ledger.dws.sync`（钉钉日程）。`ledger.dws.status` 可看授权、监听与最近同步状态。
+1. 运行 `ws dingtalk-oa/dingtalk-oa today` 读取 `brief` 和 `text`。先说明 `flows.pending` 待审批和 `flows.followUp` 本人发起且当前节点等待超过 24 小时的进行中申请，再汇总日程、@我、邮件、个人待办和已完成。若有 `flows.warning`，说明数据缺口。
+2. 查看审批原单使用 `open` 打开条目的 `ref`。审批状态以钉钉为准，不使用日清任务命令修改。
+3. 需要最新数据时，`dingtalk-oa.sync` 会同时更新审批、日程与邮件。`dingtalk-oa.dws.status` 返回钉钉连接、监听与日程同步状态。
 
 ## 跟进任务
 
-- 列表：`ledger.tasks.list`，参数 `status`（open/doing/done/ignored/all）、`source`（email/dingtalk/manual）、`kind`（meeting/todo）、`q`、`limit`。
-- 新增：`ledger.tasks.add`，至少给 `title`；可给 `dueAt`（ISO 时间）、`taskType`、`priority`、`kind`。
-- 状态：`ledger.tasks.setStatus`（`id` + `status`）；类型修正：`ledger.tasks.setType`。
-- 准备执行：`ledger.tasks.instruction` 返回交回给当前助手的执行指令文本；把它作为下一步任务的上下文。
+- 列表：`dingtalk-oa.tasks.list`，参数 `status`（open/doing/done/ignored/all）、`source`（email/dingtalk/manual）、`kind`（meeting/todo）、`q`、`limit`。
+- 新增：`dingtalk-oa.tasks.add`，至少给 `title`；可给 `dueAt`（ISO 时间）、`taskType`、`priority`、`kind`。
+- 状态：`dingtalk-oa.tasks.setStatus`（`id` + `status`）；类型修正：`dingtalk-oa.tasks.setType`。
+- 准备执行：`dingtalk-oa.tasks.instruction` 返回交回给当前助手的执行指令文本；把它作为下一步任务的上下文。
 
 
 ## 每日便签
 
 - 插件把 db 里的任务投影成 markdown：`<dataDir>/notes/YYYY-MM-DD.md`；db 是真相源，便签只是投影，页面上的「便签」页签读的就是它。
-- `ledger.note.today`：读取今天的便签（会自动按最新任务重生成）；`ledger.note.write`：强制重写今天的文件。
-- 手动便签：`ledger.note.add`（`text`）往「便签」区加一行；`ledger.note.toggleManual`（`text` + `done`）勾选/取消。手动行只写在 markdown 里，不进任务库，重生成会原样保留。
+- `dingtalk-oa.note.today`：读取今天的便签（会自动按最新任务重生成）；`dingtalk-oa.note.write`：强制重写今天的文件。
+- 手动便签：`dingtalk-oa.note.add`（`text`）往「便签」区加一行；`dingtalk-oa.note.toggleManual`（`text` + `done`）勾选/取消。手动行只写在 markdown 里，不进任务库，重生成会原样保留。
 - 每行任务带 `^t-<id>` 锚点，页面上勾选复选框会回写任务状态；你写回答或做整理时不要删锚点。
 - 用户在「手记」区手写、不带锚点的行会被原样保留，重写不会丢；不要把手写内容改写成任务行。
 - 跨天不搬运任务：新一天只把昨天未完成且有截止时间的标成「逾期」，任务归属仍以 db 为准。
-- 需要发日报、贴文档时，直接引用 `ledger.note.today` 返回的 markdown。
+- 需要发日报、贴文档时，直接引用 `dingtalk-oa.note.today` 返回的 markdown。
 
 ## 口径
 

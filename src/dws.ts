@@ -71,9 +71,13 @@ export class DingTalkReader {
     return this.env;
   }
 
+  async runtime(): Promise<string> {
+    return this.serverBinary ?? prepareDwsRuntime(this.directory);
+  }
+
   protected async json(args: string[], write = false, readDenial?: (response: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> {
     const env = await this.initialize();
-    const binary = this.serverBinary ?? await prepareDwsRuntime(this.directory);
+    const binary = await this.runtime();
     const { stdout } = await execute(binary, [...args, '--format', 'json'], {
       env,
       windowsHide: true,
@@ -159,7 +163,7 @@ export class DingTalkReader {
 
   async authorize(onFinished?: () => void, profile?: DingTalkProfile): Promise<LoginState> {
     const env = await this.initialize();
-    const binary = this.serverBinary ?? await prepareDwsRuntime(this.directory);
+    const binary = await this.runtime();
     if (this.login) return { ...this.state };
     const process = spawn(binary, ['auth', 'login', '--device', '--no-browser', '--format', 'json',
       ...(profile ? ['--profile', profile.profile] : [])], {

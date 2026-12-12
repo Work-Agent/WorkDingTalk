@@ -21,7 +21,7 @@ let singleReview: ReturnType<typeof activateSingleReview> | undefined;
 let applications: ReturnType<typeof activateApplications> | undefined;
 let overview: ReturnType<typeof makeApprovalOverview> | undefined;
 
-function activeOverview() {
+export function activeOverview() {
   if (!overview) throw new Error('钉钉插件尚未启动。');
   return overview;
 }

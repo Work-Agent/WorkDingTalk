@@ -4,6 +4,7 @@
  * 页面「今日」页签、助手命令 `ledger.today`、钉钉早报共用同一份结构，
  * 保证三处看到的是同一天、同一批任务。
  */
+import { longestFlowWait, timingDay, type ApprovalOverview, type ApprovalTimingRow } from '../overview-contract.js';
 import type { TaskRow } from './types.ts';
 
 export interface BriefTask {
@@ -19,7 +20,32 @@ export interface BriefTask {
   summary: string;
 }
 
+export type TodayApproval = { ref: string; title: string; detail: string };
+export type TodayFlows = { pending: TodayApproval[]; followUp: TodayApproval[]; warning: string };
+
+export function todayFlows(data: ApprovalOverview): TodayFlows {
+  const pending = data.pending?.rows ?? [];
+  const mine = new Set(pending.map((row) => row.ref));
+  const followUp = (data.started?.rows ?? []).filter((row) =>
+    row.status === 'RUNNING' && !mine.has(row.ref) && (longestFlowWait(row) ?? 0) > timingDay);
+  function item(row: ApprovalTimingRow): TodayApproval {
+    const wait = longestFlowWait(row);
+    const assignees = row.progress?.steps.map((step) => step.approver).filter(Boolean).join('、');
+    const detail = [mine.has(row.ref) ? row.applicant : assignees, row.progress?.steps[0]?.node,
+      wait === undefined ? '' : wait < 3600000 ? '本节点不足 1 小时' : `本节点已等 ${Math.floor(wait / 3600000)} 小时`]
+      .filter(Boolean).join(' · ');
+    return { ref: row.ref, title: row.subject || row.title, detail };
+  }
+  const warning = [
+    !data.pending ? '待审批读取失败' : data.pending.partial ? '待审批只读取了部分记录' : '',
+    !data.started ? '发起记录读取失败' : data.started.partial || data.started.unmeasured
+      ? '部分申请未能核实等待时间' : '',
+  ].filter(Boolean).join('，');
+  return { pending: pending.map(item), followUp: followUp.map(item), warning };
+}
+
 export interface Brief {
+  flows?: TodayFlows;
   day: string;
   generatedAt: string;
   meetings: BriefTask[];
@@ -165,6 +191,14 @@ export function briefMarkdown(brief: Brief): string {
     lines.push('', `**${title}**`);
     for (const item of items) lines.push(`- ${item}`);
   };
+  if (brief.flows) {
+    const { pending, followUp, warning } = brief.flows;
+    const line = (item: TodayApproval) => [item.title, item.detail].filter(Boolean).join(' · ');
+    if (warning) lines.push('', '审批提示 ' + warning);
+    push(`待我审批（${pending.length}）`, pending.slice(0, 8).map(line));
+    push(`需要我跟进（${followUp.length}）`, followUp.slice(0, 5).map(line));
+    if (pending.length > 8 || followUp.length > 5) lines.push('更多单据请在流程总览查看。');
+  }
   push(
     `日程（${brief.meetings.length}）`,
     brief.meetings.map((task) => `${hhmm(task.dueAt)} ${task.title}`),
