@@ -960,7 +960,7 @@ test('single approval actions remain bound to the current owner, task and confir
     return true;
   }, () => {});
   const original = ref('original');
-  assert.deepEqual(await review.options(original), { available: true });
+  assert.deepEqual(await review.options(original), { available: true, operations: ['revert', 'append', 'comment', 'cc'] });
   await assert.rejects(review.prepare(original, 'reject', '', ''), /需要填写理由/);
   const transfer = await review.prepare(original, 'transfer', '', '测试同事');
   assert.equal(transfer.recipient, '测试同事');
@@ -1017,7 +1017,7 @@ test('an employee confirms overtime duration and the approval route before any w
     async attendanceForms() {
       return { data: { templates: [{ processCode, formName: '加班' }, { processCode: 'PROC-holiday', formName: '法定节假日加班' }] } };
     },
-    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode, processName: '加班' }] } }; },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode, processName: '加班' }, { processCode: 'PROC-holiday', processName: '法定节假日加班' }] } }; },
     async self() {
       return [{ corpId: 'org', userId: user, orgUserName: '测试员工', depts: [{ deptId: 42, deptName: '测试部门' }] }];
     },
@@ -1544,12 +1544,20 @@ test('merchant trip forecasts use the employee’s template and cannot submit an
     },
   ];
   let responseUser = 'employee';
+  const target = 'https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?appUuid=org&corpid=org#/custom?pcredirect=self&processCode=' + code;
+  const link = (url) => 'dingtalk://dingtalkclient/action/openapp?corpid=org&redirect_url=' + encodeURIComponent(url);
+  let submitUrl = link(target);
   const durations = [];
   const app = makeApplications({
     async account() { return { authenticated: true, corp_id: 'org', user_id: 'employee' }; },
     async forms() { return { result: { hasMore: false, processCodeList: [{ processCode: code, processName: '出差申请' }] } }; },
     async self() { return [{ corpId: 'org', userId: 'employee', orgUserName: '员工', depts: [{ deptId: 42, deptName: '产品部' }] }]; },
     async schema() { return { result: { processCode: code, content: schema } }; },
+    async attendanceForms(profile, type) {
+      assert.equal(profile, 'org:employee');
+      assert.equal(type, 'out');
+      return { data: { templates: [{ processCode: code, formName: '出差申请', submitUrl }] } };
+    },
     async calculateAttendanceDuration(profile, args) {
       assert.equal(profile, 'org:employee');
       assert.deepEqual(args.slice(0, 6), ['--biz-type', '2', '--approve-biz-type', 'alitrip.business', '--duration-mode', '2']);
@@ -1587,11 +1595,24 @@ test('merchant trip forecasts use the employee’s template and cannot submit an
   assert.equal(durations.length, 0);
   const checked = await app.preview(draft.ref, 0, values, '42', {});
   assert.deepEqual(checked.tripReview, { field: '行程', days: 2, durations: [2, 1] });
+  for (const bad of [target.replace('appUuid=org', 'appUuid=other'), target.replace('corpid=org','corpid=other'),
+      target.replace(code,'PROC-other'), target.replace('aflow.dingtalk.com','example.org'), target + '&processCode=' + code]) {
+    submitUrl = link(bad);
+    await assert.rejects(app.nativeForm(draft.ref, checked.revision), /商旅模板/);
+  }
+  submitUrl = link(target);
+  const opened = await app.nativeForm(draft.ref, checked.revision);
+  assert.equal(opened.url, 'https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?corpid=org#/custom/?processCode=PROC-trip&selectKey=');
+  assert.equal(opened.paused.phase, 'external');
+  assert.deepEqual(opened.paused.tripReview, checked.tripReview);
+  await assert.rejects(app.preview(draft.ref, opened.paused.revision, values, '42', {}), /申请状态/);
   assert.deepEqual(checked.review.lines, ['部门主管审批 · 审批人甲']);
   assert.deepEqual(durations, [2, 1]);
   await assert.rejects(app.confirm(draft.ref, checked.revision), /申请状态/);
   responseUser = 'another-employee';
-  const mismatched = await app.preview(draft.ref, checked.revision, values, '42', {});
+  const resumed = await app.resume(draft.ref, opened.paused.revision);
+  assert.equal(resumed.tripReview, undefined);
+  const mismatched = await app.preview(draft.ref, resumed.revision, values, '42', {});
   assert.equal(mismatched.review, undefined);
   assert.match(mismatched.message, /审批路径尚未核对/);
   await app.cancel(draft.ref, mismatched.revision);
@@ -1694,9 +1715,12 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.deepEqual(todos.shift().slice(0, 2), ['second:same', 'same']);
   const robot = { profile: 'second:same', enabled: true, appKey: 'demo', agentId: '32', appSecret: 'test-only-secret' };
   await assert.rejects(run('notify.configure', { ...robot, profile: 'first:same' }), /当前钉钉账号/);
+  await assert.rejects(run('notify.configure', { ...robot, dingRobotCode:'invalid code' }), /催办机器人/);
+  await run('notify.configure', { ...robot, dingRobotCode:'test-robot' });
   await run('notify.configure', robot);
   const saved = await run('status');
   assert.equal(saved.config.workNotifyHasSecret, true);
+  assert.equal(saved.config.dingRobotCode, 'test-robot');
   assert.doesNotMatch(JSON.stringify([saved, settings]), /test-only-secret/);
   await assert.rejects(run('notify.configure', { ...robot, appKey: 'other', appSecret: '' }), /重新填写/);
   const cards = [];
@@ -1730,6 +1754,7 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.equal((await run('tasks.list')).tasks[0].id, original);
 
   assert.equal((await run('status')).config.workNotifyEnabled, false);
+  assert.equal((await run('status')).config.dingRobotCode, '');
   assert.equal((await run('notify.test')).channel, 'todo');
   assert.equal(todos.at(-1)[0], 'first:same');
   // 真实过期场景中，本地快照仍会报告 authenticated=true。
@@ -1761,4 +1786,864 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   ], unmeasured: 1 } });
   assert.deepEqual(flows.followUp.map((item) => item.title), ['waiting']);
   assert.match(flows.warning, /等待时间/);
+});
+
+function applicationFixture(items) {
+  const code = 'PROC-check';
+  const writes = [];
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'org', user_id: 'employee' }; },
+    async forms() { return { result: { hasMore: false, processCodeList: [{ processCode: code, processName: '核验申请' }] } }; },
+    async self() { return [{ corpId: 'org', userId: 'employee', orgUserName: '员工', depts: [{ deptId: 42, deptName: '产品部' }] }]; },
+    async schema() { return { result: { processCode: code, content: items } }; },
+    async forecast(profile, request) {
+      assert.equal(profile, 'org:employee');
+      return { result: { userId: 'employee', processCode: request.processCode, forecastSuccess: true,
+        workflowActivityRuleVOs: [{ activityName: '主管', activityType: 'approver', activityActioners: [{ userId: 'manager', name: '主管' }] }] } };
+    },
+    async instance(_, id) { return { result: { processInstanceId: id, processCode: code } }; },
+    async create(profile, request) { writes.push({ profile, request }); return { success: true, result: 'submitted' }; },
+  };
+  return { client, code, writes };
+}
+
+test('related approvals require employee visibility in every row before forecast and again before submission', async () => {
+  const relation = { componentName: 'RelateField', props: { label: '原单', required: true } };
+  const { client, code, writes } = applicationFixture([relation,
+    { componentName: 'TableField', props: { label: '明细', required: true }, children: [relation] }]);
+  let allowed = ['own'];
+  let forecasts = 0;
+  const forecast = client.forecast;
+  client.forecast = (...args) => { forecasts++; return forecast(...args); };
+  client.detail = (id, profile) => client.instance(profile, id);
+  client.list = async (source, query, page, until, options) => {
+    assert.equal(options.profile, 'org:employee');
+    if (source === 'list-cc' && allowed === null) throw Error('offline');
+    return { result: { values: source === 'list-cc' ? allowed.map(processInstanceId => ({ processInstanceId })) : [], hasMore: false } };
+  };
+  const app = makeApplications(client, () => {});
+  const values = { 原单: 'own', 明细: [{ 原单: 'other' }] };
+  const draft = await app.prepare(code, values, '');
+  await assert.rejects(app.preview(draft.ref, 0, values, '42', {}), /无权查看/);
+  allowed = null;
+  await assert.rejects(app.preview(draft.ref, 0, values, '42', {}), /无法核验/);
+  assert.equal(forecasts, 0);
+  allowed = ['own', 'other'];
+  const ready = await app.preview(draft.ref, 0, values, '42', {});
+  assert.equal(ready.phase, 'ready');
+  allowed = ['own'];
+  const denied = await app.confirm(draft.ref, ready.revision);
+  assert.equal(denied.phase, 'editing');
+  assert.match(denied.message, /无权查看/);
+  assert.equal(forecasts, 1);
+  assert.equal(writes.length, 0);
+  await app.cancel(draft.ref, denied.revision);
+});
+
+test('approval submission rejects revoked template access and changed forecast identity', async () => {
+  const { client, code, writes } = applicationFixture([{ componentName: 'TextField', props: { label: '事由' } }]);
+  const app = makeApplications(client, () => {});
+  const draft = await app.prepare(code, {}, '');
+  const forecast = client.forecast;
+  client.forecast = async (...args) => {
+    const response = await forecast(...args);
+    response.result.userId = 'someone-else';
+    return response;
+  };
+  await assert.rejects(app.preview(draft.ref, 0, {}, '42', {}), /账号|发起人/);
+  client.forecast = forecast;
+  const ready = await app.preview(draft.ref, 0, {}, '42', {});
+  client.forms = async () => ({ result: { processCodeList: [], hasMore: false } });
+  const denied = await app.confirm(draft.ref, ready.revision);
+  assert.equal(denied.phase, 'editing');
+  assert.match(denied.message, /发起列表|无权发起/);
+  assert.deepEqual(writes, []);
+  await app.cancel(draft.ref, denied.revision);
+});
+
+test('repeated money and upload labels keep separate control IDs through confirmation', async () => {
+  const items = ['cash1', 'cash2', 'file1', 'file2'].map(id => ({ componentName: id.startsWith('cash') ? 'MoneyField' : 'DDAttachment',
+    props: { id, label: id.startsWith('cash') ? '现汇金额' : '附件', required: id.startsWith('cash') } }));
+  const { client, code, writes } = applicationFixture(items);
+  const tempDir = await mkdtemp(join(directory, 'same-label-'));
+  const app = makeApplications(client, () => {}, {
+    tempDir, async upload(profile, type, path, name) {
+      assert.equal(profile, 'org:employee');
+      return { data: { spaceId: 'space', fileId: 'receipt', fileName: name, fileSize: '7', fileType: 'pdf' } };
+    },
+  });
+  const form = await app.form(code);
+  const [a, b, fileA, fileB] = form.fields.map(f => f.name);
+  assert.equal(new Set([a,b,fileA,fileB]).size, 4);
+  await assert.rejects(app.prepare(code, { 现汇金额: '1' }, ''), /模板没有/);
+  const draft = await app.prepare(code, { [a]: '1.00', [b]: '25.72' }, '', undefined,
+    { refs: ['资料.pdf'], read: async () => Buffer.from('fixture') });
+  const pending = await app.view(draft.ref);
+  const [id] = pending.pendingFileIds;
+  assert.deepEqual(pending.fileTargets[id], [fileA, fileB]);
+  await app.moveFile(draft.ref, 0, id, fileB);
+  const { values } = await app.view(draft.ref);
+  const ready = await app.preview(draft.ref, 0, values, '42', {});
+  assert.equal((await app.confirm(draft.ref, ready.revision)).phase, 'submitted');
+  const rows = writes[0].request.formComponentValues;
+  assert.deepEqual(rows.slice(0, 2), [{ id: 'cash1', name: '现汇金额', value: '1.00' }, { id: 'cash2', name: '现汇金额', value: '25.72' }]);
+  assert.equal(rows.length, 3);
+  assert.equal(rows[2].id, 'file2');
+  assert.equal(rows[2].name, '附件');
+  assert.equal(JSON.parse(rows[2].value)[0].fileName, '资料.pdf');
+  items[1].props.id = items[0].props.id;
+  const broken = await app.form(code);
+  assert.ok(broken.fields.slice(0,2).every(field => field.input === 'unavailable'));
+});
+
+test('native contracts use the current employee catalog and a matching corporate link only', async () => {
+  const { client, code, writes } = applicationFixture([
+    { componentName: 'TextField', props: { label: '事由' } },
+    { componentName: 'DDBizSuite', props: { bizType: 'open.com.dd.suite.seal' } },
+  ]);
+  const url = 'https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?corpid=org#/custom/?processCode=PROC-check&selectKey=';
+  let pcUrl = url;
+  client.contractForms = async profile => {
+    assert.equal(profile, 'org:employee');
+    return { result: [{ processCode: code, pcUrl }] };
+  };
+  const app = makeApplications(client, () => {});
+  const draft = await app.prepare(code, { 事由: '私有草稿' }, '');
+  const opened = await app.nativeForm(draft.ref, 0);
+  assert.equal(opened.url, url);
+  assert.equal(opened.paused.phase, 'external');
+  const resumed = await app.resume(draft.ref, opened.paused.revision);
+  await assert.rejects(app.preview(draft.ref, resumed.revision, {}, '42', {}), /必填字段/);
+  for (const bad of [url.replace('org', 'other'), url.replace('aflow.dingtalk.com', 'example.org'), url.replace(code, 'PROC-other')]) {
+    pcUrl = bad;
+    await assert.rejects(app.nativeForm(draft.ref, resumed.revision), /核对权限/);
+  }
+  pcUrl = url;
+  const account = client.account;
+  client.account = async () => ({ ...await account(), corp_id: 'other' });
+  await assert.rejects(app.nativeForm(draft.ref, resumed.revision), /账号已切换/);
+  client.account = account;
+  client.forms = async () => ({ result: { hasMore: false, processCodeList: [] } });
+  await assert.rejects(app.nativeForm(draft.ref, resumed.revision), /发起权限/);
+  assert.deepEqual(writes, []);
+  await app.cancel(draft.ref, resumed.revision);
+});
+
+test('draft submission stops when employee identity changes during verification', async () => {
+  const { client, code, writes } = applicationFixture([{ componentName: 'TextField', props: { label: '事项' } }]);
+  const app = makeApplications(client, () => {});
+  const draft = await app.prepare(code, {}, '');
+  const ready = await app.preview(draft.ref, 0, {}, '42', {});
+  const forecast = client.forecast;
+  const account = client.account;
+  client.forecast = async (...args) => {
+    client.account = async () => ({ ...await account(), corp_id: 'another-org' });
+    return forecast(...args);
+  };
+  const failed = await app.confirm(draft.ref, ready.revision);
+  assert.equal(failed.phase, 'editing');
+  assert.match(failed.message, /账号已切换/);
+  assert.equal(writes.length, 0);
+  await app.clearDrafts();
+});
+
+test('opening a form after a list read always checks current access', async () => {
+  const { client, code } = applicationFixture([{ componentName: 'TextField', props: { label: '业务' } }]);
+  const app = makeApplications(client, () => {});
+  assert.equal((await app.list('')).templates.length, 1);
+  await app.form(code);
+  client.forms = async () => ({ result: { processCodeList: [], hasMore: false } });
+  await assert.rejects(app.form(code), /发起权限/);
+  await assert.rejects(app.prepare(code, {}, ''), /发起权限/);
+  assert.equal((await app.list('')).templates.length, 0);
+});
+
+test('opening an optional native control pauses editing or ready drafts until explicit recheck', async () => {
+  const { client, code, writes } = applicationFixture([
+    { componentName: 'TextField', props: { label: '事由' } },
+    { componentName: 'CustomField', props: { label: '补充' } },
+  ]);
+  const app = makeApplications(client, () => {});
+  const values = { 事由: '草稿' };
+  const { ref } = await app.prepare(code, values, '');
+  const first = await app.nativeForm(ref, 0);
+  assert.equal(first.paused.phase, 'external');
+  await assert.rejects(app.preview(ref, first.paused.revision, values, '42', {}), /状态已更新/);
+  const editing = await app.resume(ref, first.paused.revision);
+  const ready = await app.preview(ref, editing.revision, values, '42', {});
+  assert.equal(ready.phase, 'ready');
+  const { paused, url } = await app.nativeForm(ref, ready.revision);
+  assert.equal(paused.phase, 'external');
+  assert.equal(decodeURI(url).includes('草稿'), false);
+  await assert.rejects(app.confirm(ref, ready.revision), /状态已更新/);
+  await assert.rejects(app.confirm(ref, paused.revision), /状态已更新/);
+  const restored = await app.resume(ref, paused.revision);
+  assert.equal(restored.phase, 'editing');
+  assert.deepEqual(restored.values, values);
+  await assert.rejects(app.confirm(ref, restored.revision), /状态已更新/);
+  assert.equal((await app.preview(ref, restored.revision, values, '42', {})).phase, 'ready');
+  assert.equal(writes.length, 0);
+  await app.clearDrafts();
+});
+
+test('employee picker distinguishes the applicant from namesakes, pins staff identity and rechecks departments', async () => {
+  const { client, code, writes } = applicationFixture([
+    { componentName: 'InnerContactField', props: { label: '申请人', required: true } },
+    { componentName: 'InnerContactField', props: { label: '联系人', required: true } },
+  ]);
+  let department = '业务部';
+  client.searchPerson = async (profile, name, dimension) => {
+    assert.equal(profile, 'org:employee');
+    assert.equal(dimension, 'name,department');
+    return { result: ['employee', 'namesake', 'outsider'].map(staffId => ({ title: '员工', meta: { staffId } })) };
+  };
+  client.person = async (profile, ids) => {
+    assert.equal(profile, 'org:employee');
+    return ids.split(',').map(orgUserId => ({ orgUserId, orgUserName: '员工', orgId: 'org',
+      corpId: orgUserId === 'outsider' ? 'other' : 'org', depts: [{ deptName: orgUserId === 'employee' ? '产品部' : department }] }));
+  };
+  client.forecast = async () => ({ result: { forecastSuccess: true, workflowActivityRuleVOs: [
+    { activityName: '复核', targetSelect: true, workflowActor: { actorKey: 'approve', actorType: 'approver' } },
+    { activityName: '抄送', targetSelect: true, workflowActor: { actorKey: 'cc', actorType: 'notifier' } },
+  ] } });
+  const app = makeApplications(client, () => {});
+  const { ref } = await app.prepare(code, {}, '');
+  assert.deepEqual((await app.view(ref)).values.申请人, ['本人']);
+  await assert.rejects(app.preview(ref, 0, { 申请人: ['我'], 联系人: ['员工'] }, '42', {}), /同名/);
+  const { choices } = await app.lookup(ref, 'person', '业务');
+  assert.equal(choices.length, 2);
+  const value = choices.find(item => item.label.includes('业务部')).value;
+  const values = { 申请人: ['我'], 联系人: [value] };
+  const other = await app.prepare(code, {}, '');
+  await assert.rejects(app.preview(other.ref, 0, values, '42', {}), /选人/);
+  const bad = await app.preview(ref, 0, values, '42', { approve: ['员工'], cc: ['我'] });
+  assert.equal(bad.phase, 'editing');
+  assert.match(bad.message, /同名/);
+  const people = { approve: [value], cc: ['本人'] };
+  const ready = await app.preview(ref, bad.revision, values, '42', people);
+  assert.equal(ready.phase, 'ready');
+  department = '其他部';
+  const changed = await app.confirm(ref, ready.revision);
+  assert.match(changed.message, /人员或部门已变化/);
+  assert.equal(writes.length, 0);
+  department = '业务部';
+  const reviewed = await app.preview(ref, changed.revision, values, '42', people);
+  await app.confirm(ref, reviewed.revision);
+  assert.deepEqual(writes[0].request.formComponentValues.map(item => JSON.parse(item.value)), [['employee'], ['namesake']]);
+  assert.deepEqual(writes[0].request.targetSelectActioners.map(item => item.actionerStaffIds), [['namesake'], ['employee']]);
+  await app.clearDrafts();
+});
+
+test('related picker only returns distinct top-level employee rows and rejects account switches', async () => {
+  const { client, code } = applicationFixture([{ componentName: 'RelateField', props: { label: '关联' } }]);
+  const app = makeApplications(client, () => {});
+  const { ref } = await app.prepare(code, {}, '');
+  const calls = [];
+  client.list = async (source, query, page, until, options) => {
+    calls.push([source, query, page, options.profile]);
+    if (source === 'list-cc') throw Error('unavailable');
+    return { result: { values: [{ processInstanceId: 'own', title: '审批', child: { processInstanceId: 'hidden' } }] } };
+  };
+  const page = await app.lookup(ref, 'related', '审批');
+  assert.deepEqual(page.choices.map(item => item.value), ['own']);
+  assert.match(page.message, /部分/);
+  assert.equal(calls.length, 4);
+  assert(calls.every(([, query, index, profile]) => query === '审批' && index === 1 && profile === 'org:employee'));
+  client.list = async () => {
+    client.account = async () => ({ authenticated: true, corp_id: 'other', user_id: 'employee' });
+    return { result: { values: [] } };
+  };
+  await assert.rejects(app.lookup(ref, 'related', '审批'), /账号已切换/);
+  await app.clearDrafts();
+});
+
+test('uncertain creation only reads recent employee submissions and never retries or infers success', async () => {
+  for (const mode of ['candidate', 'empty', 'failure']) {
+    const { client, code, writes } = applicationFixture([{ componentName: 'TextField', props: { label: '事项' } }]);
+    let reads = 0;
+    client.create = async () => { writes.push('attempt'); throw Error('timeout'); };
+    client.list = async (source, query, page, until, options) => {
+      reads++;
+      assert.equal(source, 'list-submitted');
+      assert.deepEqual(options, { profile: 'org:employee', processCode: code, originatorId: 'employee' });
+      if (mode === 'failure') throw Error('offline');
+      const row = { originatorId: 'employee', processInstanceId: 'recent', processCreateTime: Date.now(), title: '核验申请' };
+      return { result: { values: mode === 'empty' ? [] : [row, { ...row, originatorId: 'other' },
+        { ...row, processCreateTime: Date.now() - 86400000 }, { ...row, processCode: 'PROC-other' }] } };
+    };
+    const notifications = [];
+    const app = makeApplications(client, item => notifications.push(item));
+    const { ref } = await app.prepare(code, {}, '');
+    const ready = await app.preview(ref, 0, {}, '42', {});
+    const result = await app.confirm(ref, ready.revision);
+    assert.equal(result.phase, 'uncertain');
+    assert.equal(result.instance, undefined);
+    assert.equal(reads, 1);
+    assert.deepEqual(result.candidates?.map(item => item.id), mode === 'failure' ? undefined : mode === 'empty' ? [] : ['recent']);
+    await assert.rejects(app.confirm(ref, result.revision), /状态已更新/);
+    await assert.rejects(app.resume(ref, result.revision), /状态已更新/);
+    assert.equal(writes.length, 1);
+    assert.deepEqual(notifications, []);
+    await app.clearDrafts();
+  }
+});
+
+test('native preparation only describes visible material and never accepts a typed archive or signature', async () => {
+  const field = (componentName, label, bizAlias, options) => ({ componentName, props: { label, bizAlias, ...options } });
+  const suite = (bizType, children) => ({ componentName: 'DDBizSuite', props: { bizType, childFieldVisible: { supplier: false } }, children });
+  const { client, code, writes } = applicationFixture([
+    suite('dingtalk.businessFinance.payment', [
+      field('MoneyField', '支付总额', 'paymentMoney', { required: true }),
+      field('InvoiceField', '电子发票', 'electronicInvoice'), field('TextField', '供应商', 'supplier'),
+      field('TextField', '内部值', 'token'), field('TextField', '内部值', 'paymentAccount', { hidden: true }),
+    ]),
+    suite('hrm.hire', [field('TextField', '手机号', 'mobileNumber'), field('DDDateField', '入职日期', 'entryDate')]),
+    suite('hrm.termination', [field('DDDateField', '最后工作日', 'lastDay'), field('TextField', '原因', 'reasonmemo', { readOnly: true })]),
+    suite('open.com.dd.suite.icontract', [field('DDSelectField', '签署方式', 'contract_sign_mode', { options: [{value:'线下'}] })]),
+    field('FormRelateField', '关联供应商', '', { fields: [field('TextField', '供应商名称')], dataSource: { appUuid: 'private-app' } }),
+    field('CRMCustomerField', '客户'), field('SignatureField', '本人签字'),
+  ]);
+  const app = makeApplications(client, () => {});
+  const { ref } = await app.prepare(code, {}, '');
+  const draft = await app.view(ref);
+  assert.deepEqual(draft.fields.map(f => f.materials.map(m => [m.name, m.input])), [
+    [['支付总额','money'], ['电子发票','native']], [['手机号','native'], ['入职日期','date']],
+    [['最后工作日','date']], [['签署方式','select']], [['供应商名称','lookup']], [['客户名称','lookup']], [],
+  ]);
+  assert.equal(draft.fields[0].materials[0].required, true);
+  assert.deepEqual(draft.fields[3].materials[0].options, ['线下']);
+  assert.doesNotMatch(JSON.stringify(draft), /private-app|内部值/);
+  for (const key of ['关联供应商', '客户', '本人签字']) {
+    await assert.rejects(app.nativeForm(ref, 0, { [key]: '不可信文本' }), /钉钉/);
+  }
+  await assert.rejects(app.preview(ref, 0, {}, '42', {}), /必填字段/);
+  assert.deepEqual(writes, []);
+});
+
+test('native receipts require fresh employee ownership, exact detail and a deliberate choice even when multiple rows match', async () => {
+  const { client, code, writes } = applicationFixture([
+    { componentName:'TextField', props:{label:'备注'} },
+    { componentName:'DDBizSuite', props:{bizType:'hrm.termination'} },
+  ]);
+  const linked = [];
+  const app = makeApplications(client, instance => linked.push(instance.id));
+  const { ref } = await app.prepare(code, {}, '');
+  const { paused } = await app.nativeForm(ref, 0, { 备注: '暂存' }, '42');
+  assert.equal(paused.values.备注, '暂存');
+  const rev = paused.revision;
+  const row = { originatorId:'employee', processCreateTime: Date.now() };
+  let rows = [
+    { ...row, processInstanceId:'old', processCreateTime: Date.now() - 90000 },
+    { ...row, processInstanceId:'other', originatorId:'someone' },
+    { ...row, processInstanceId:'elsewhere', corpId:'other' },
+    { ...row, processInstanceId:'different', processCode:'PROC-other' },
+    ...['unrelated','one','two'].map(processInstanceId => ({ ...row, processInstanceId })),
+  ];
+  client.list = async (source, _, page, until, options) => {
+    assert.equal(source,'list-submitted');
+    assert.deepEqual(options,{profile:'org:employee', processCode:code, originatorId:'employee'});
+    return { result:{values:rows} };
+  };
+  let detail = {};
+  client.instance = async (profile, id) => {
+    assert.equal(profile,'org:employee');
+    assert(['unrelated','one','two'].includes(id));
+    return {result:{ processInstanceId:id, originatorUserid:'employee', processCode:id === 'unrelated' ? 'PROC-other' : code, ...detail }};
+  };
+  const verify = id => app.checkNative(ref, rev, id);
+  await assert.rejects(verify('two'), /请重新查询/);
+  const found = await verify();
+  assert.equal(found.phase, 'external');
+  assert.deepEqual(found.candidates.map(c=>c.id), ['one','two']);
+  for (detail of [{corpId:'elsewhere'}, {originatorUserid:'other'}, {processCode:'wrong'}, {processInstanceId:'one'}]) {
+    await assert.rejects(verify('two'), /未关联/);
+  }
+  detail = {};
+  const original = rows;
+  rows = [];
+  await assert.rejects(verify('two'), /请重新查询/);
+  rows = original;
+  assert.deepEqual(linked, []);
+  const results = await Promise.allSettled([verify('two'), verify('two')]);
+  assert.equal(results.filter(r=>r.status === 'fulfilled').length, 1);
+  assert.deepEqual(linked, ['two']);
+  assert.equal((await app.view(ref)).phase,'linked');
+  await assert.rejects(app.resume(ref, rev), /申请状态/);
+  assert.deepEqual(writes, []);
+});
+
+test('native receipt lookups stop on profile switch or a resumed draft', async () => {
+  const { client, code, writes } = applicationFixture([{ componentName:'CRMCustomerField', props:{label:'客户'} }]);
+  const app = makeApplications(client, () => assert.fail('unexpected association'));
+  const { ref } = await app.prepare(code, {}, '');
+  const { paused } = await app.nativeForm(ref, 0);
+  const original = client.account;
+  client.list = async () => {
+    client.account = async () => ({ ...await original(), corp_id:'other' });
+    return {result:{values:[]}};
+  };
+  await assert.rejects(app.checkNative(ref, paused.revision), /切换/);
+  client.account = original;
+  client.list = async () => {
+    await app.resume(ref, paused.revision);
+    return {result:{values:[]}};
+  };
+  await assert.rejects(app.checkNative(ref, paused.revision), /申请状态/);
+  assert.equal((await app.view(ref)).phase, 'editing');
+  assert.deepEqual(writes, []);
+});
+
+function operationFixture(initiator = false, journal) {
+  const original = ref('test-order');
+  const state = { profile:'org:me', visible:true, hasTask:true, robot:'app-robot', receiver:'reviewer',
+    destination:'sid-startevent', department:'测试部', error:false, response:{success:true, result:true} };
+  const task = { userId:initiator ? 'reviewer' : 'me', taskId:101, taskStatus:'RUNNING', taskResult:'NONE' };
+  const detail = { processInstanceId:'test-order', status:'RUNNING', corpId:'org', title:'测试申请',
+    originatorUserid:initiator ? 'me' : 'other', tasks:[task], processCode:'PROC-test', operationRecords:[] };
+  const calls = [];
+  const locks = new Set();
+  const client = {
+    async account() { const [corp_id,user_id] = state.profile.split(':'); return { authenticated:true, corp_id, user_id }; },
+    async instance(p,id) { assert.equal(id,'test-order'); return {result:structuredClone(detail)}; },
+    async detail(id,p) { return this.instance(p,id); },
+    async list(source, query, page, day, options) {
+      assert.equal(options.profile,'org:me');
+      const show = state.visible && source === (initiator ? 'list-submitted' : 'list-pending');
+      return {result:{values:show ? [{processInstanceId:detail.processInstanceId,status:detail.status}] : [],hasMore:false}};
+    },
+    async tasks() { return { result:{ taskIdList:state.hasTask ? [{taskId:task.taskId}] : [] } }; },
+    async searchPerson(p,query,dimension) {
+      assert.equal(dimension,'name,department');
+      return {result:[{userId:'worker'},{userId:'foreign'}]};
+    },
+    async person(p,ids) {
+      return {result:ids.split(',').map(id=>({orgUserId:id,orgUserName:'同事',corpId:id==='foreign'?'elsewhere':'org',
+        depts:[{deptName:state.department,deptId:25}]}))};
+    },
+    async taskInfo(p,command,id) {
+      assert.equal(p,'org:me');
+      assert.equal(id,String(task.taskId));
+      if(command==='ding-info') return {result:{userId:state.receiver}};
+      assert.equal(command,'revert-activities');
+      return {result:{instRevertActivities:[
+        {activityId:state.destination,revertAction:'REVERT_FOR_RESUBMIT',activityName:'发起人'},
+        {activityId:'sid-previous',revertAction:'REVERT_FOR_APPROVAL',activityName:'经理'},
+        {activityId:'sid-invalid',revertAction:'unsupported',activityName:'不可选'},
+      ]}};
+    },
+    async executeOperation(profile,args) {
+      calls.push([profile,args]);
+      if(state.error) throw Error('timeout');
+      if(args[2]==='revert-task') task.taskStatus = 'COMPLETED';
+      if(args[2]==='revoke') detail.status = 'TERMINATED';
+      if (!state.delay && !state.response.dingOpenErrcode && state.response.result === true) {
+        const flag = key => args[args.indexOf(key)+1];
+        const operation = { date:Date.now(), userId:'me' };
+        if(args[2]==='oa-comments') detail.operationRecords.push({ ...operation, type:'ADD_REMARK', remark:flag('--content') });
+        if(args[2]==='oa-cc-noticer') detail.operationRecords.push({ ...operation, type:'PROCESS_CC', ccUserIds:flag('--users').split(',') });
+        if(args[2]==='append-task') detail.operationRecords.push({ ...operation, type:'APPEND_TASK',
+          taskId:flag('--task-id'), appenderUserIds:flag('--appender-user-ids').split(',') });
+      }
+      return state.response;
+    },
+  };
+  const review = makeSingleReview(client, async (profile,lock)=>{
+    assert.equal(profile,'org:me');
+    if(locks.has(lock)) return false;
+    locks.add(lock); return true;
+  },()=>{},async p=>{assert.equal(p,'org:me');return state.robot;},journal);
+  const prepare = (action,note='',input) => review.prepare(original,action,note,'',input);
+  const confirm = draft => review.confirm(original,draft.confirmationSecret);
+  const choices = action => review.choices(original,action,'同事');
+  return { original,state,task,detail,calls,locks,review,prepare,confirm,choices,client };
+}
+
+test('return uses current DingTalk targets, shares the original task reservation and rejects stale choices',async()=>{
+  const {prepare,confirm,choices,calls,state,locks} = operationFixture();
+  assert.deepEqual((await choices('revert')).map(x=>x.id),['sid-startevent','sid-previous']);
+  await assert.rejects(prepare('revert','',{target:'not-listed'}),/退回的节点/);
+  const stale = await prepare('revert','',{target:'sid-startevent'});
+  state.destination='other';
+  await assert.rejects(confirm(stale),/退回的节点/);
+  const draft = await prepare('revert','补充说明',{target:'sid-previous'});
+  assert.equal(calls.length,0);
+  assert.equal((await confirm(draft)).confirmed,true);
+  assert.deepEqual(calls,[['org:me',['oa','approval','revert-task','--instance-id','test-order','--task-id','101',
+    '--target-activity-id','sid-previous','--action','REVERT_FOR_APPROVAL','--remark','补充说明']]]);
+  assert(locks.has('101'));
+  await assert.rejects(confirm(draft),/失效/);
+});
+
+test('only current originator can revoke a running employee-visible order',async()=>{
+  const {original,review,prepare,confirm,detail,calls,state} = operationFixture(true);
+  assert.deepEqual((await review.options(original)).operations,['revoke','comment','cc','remind']);
+  await assert.rejects(prepare('append'),/权限/);
+  await assert.rejects(operationFixture().prepare('revoke'),/权限/);
+  const draft = await prepare('revoke','需更新');
+  detail.originatorUserid='other';
+  await assert.rejects(confirm(draft),/权限/);
+  detail.originatorUserid='me';
+  state.visible=false;
+  await assert.rejects(prepare('revoke'));
+  state.visible=true;
+  assert.equal(calls.length,0);
+  assert.equal((await confirm(await prepare('revoke','需更新'))).confirmed,true);
+  assert.deepEqual(calls[0][1],['oa','approval','revoke','--instance-id','test-order','--remark','需更新']);
+  await assert.rejects(prepare('revoke'));
+});
+
+test('comments require employee visibility, stable organization and task, cannot replay or consume the approval task',async()=>{
+  const {review,original,prepare,confirm,state,task,calls,locks,detail} = operationFixture();
+  await assert.rejects(prepare('comment',' '),/评论内容/);
+  const cancel = await prepare('comment','草稿');
+  await review.cancel(original,cancel.confirmationSecret);
+  await assert.rejects(confirm(cancel),/失效/);
+  const other = await prepare('comment','评论');
+  state.profile = 'other:me';
+  await assert.rejects(confirm(other),/账号或组织/);
+  state.profile='org:me';
+  state.hasTask=false;
+  await assert.rejects(confirm(other),/权限/);
+  state.hasTask=true;
+  const changed=await prepare('comment','评论');
+  task.taskId=202;
+  await assert.rejects(confirm(changed),/变化/);
+  detail.corpId='foreign';
+  await assert.rejects(prepare('comment','评论'),/无权查看/);
+  detail.corpId='org';
+  assert.equal(calls.length,0);
+  const ok=await prepare('comment','请补充明细');
+  const answers=await Promise.allSettled([confirm(ok),confirm(ok)]);
+  assert.equal(answers.filter(a=>a.status==='fulfilled' && a.value.confirmed).length,1);
+  assert.deepEqual(calls,[['org:me',['oa','approval','oa-comments','--instance-id','test-order','--content','请补充明细']]]);
+  assert(!locks.has('202'));
+});
+
+test('append and additional CC confirm current staff, department, position and rule',async()=>{
+  const {prepare,confirm,state,choices,calls,locks} = operationFixture();
+  const people = await choices('append');
+  assert.deepEqual(people.map(p=>p.id),['worker']);
+  const input={people,position:'Parallel',rule:'sequential'};
+  await assert.rejects(prepare('append','',{...input,position:'invalid'}),/加签位置/);
+  await assert.rejects(prepare('cc','',{people:[{id:'foreign',label:'同事'}]}),/人员/);
+  await assert.rejects(prepare('cc','',{people:[...people,...people]}),/重复/);
+  const change = await prepare('append','',input);
+  state.department='变更部门';
+  await assert.rejects(confirm(change),/人员/);
+  state.department='测试部';
+  const append=await prepare('append','',input);
+  assert.match(append.details.join(' '),/并加签.*依次审批/);
+  assert((await confirm(append)).confirmed);
+  assert((await confirm(await prepare('cc','',{people}))).confirmed);
+  assert.deepEqual(calls.map(x=>x[1]),[
+    ['oa','approval','append-task','--instance-id','test-order','--task-id','101','--type','Parallel',
+      '--appender-user-ids','worker','--activate-type','ONE_BY_ONE','--agree-all','true'],
+    ['oa','approval','oa-cc-noticer','--instance-id','test-order','--users','worker'],
+  ]);
+  assert(!locks.has('101'));
+});
+
+test('DING uses verified active recipients and current robot only, never SMS, phone or automatic resend',async()=>{
+  const {prepare,confirm,state,calls,task} = operationFixture(true);
+  const remind = ()=>prepare('remind','请查阅审批');
+  state.robot='';
+  await assert.rejects(remind(),/机器人编码/);
+  state.robot='app-robot';
+  const draft=await remind();
+  assert.doesNotMatch(JSON.stringify(draft),/app-robot/);
+  state.robot='different';
+  await assert.rejects(confirm(draft),/配置已变化/);
+  state.robot='app-robot';
+  const changed=await remind();
+  state.receiver='other';
+  await assert.rejects(confirm(changed),/不一致/);
+  task.userId='me';
+  await assert.rejects(remind(),/权限/);
+  task.userId=state.receiver='reviewer';
+  assert.equal(calls.length,0);
+  const send=await remind();
+  assert.match(send.details.join(' '),/应用内 DING.*同事/);
+  assert((await confirm(send)).confirmed);
+  await assert.rejects(confirm(await remind()),/已有催办/);
+  assert.deepEqual(calls,[['org:me',['ding','message','send','--type','app','--robot-code','app-robot',
+    '--users','reviewer','--content','请查阅审批']]]);
+});
+
+test('failed or uncertain operation receipts do not trigger retries or success',async()=>{
+  for(const response of [null,{ok:true,result:false},{success:true,dingOpenErrcode:40014},{success:false,ok:true}]){
+    const {prepare,confirm,state,calls}=operationFixture();
+    state.error=!response;
+    state.response=response;
+    assert.equal((await confirm(await prepare('comment','补充说明'))).confirmed,false);
+    await assert.rejects(confirm(await prepare('comment','补充说明')),/已有提交尝试/);
+    assert.equal(calls.length,1);
+  }
+});
+
+test('approval values retain table rows, duplicate labels, dates, lists and masks without internal metadata', () => {
+  const rows = [
+    {rowNumber:'internal', rowValue:[{label:'品名',value:'主机'}, {label:'金额',value:0}, {label:'金额',value:12.5},
+      {label:'附件',value:JSON.stringify([{fileId:'f1',fileName:'清单.pdf',downloadUrl:'private-url'}])}]},
+    {rowValue:[{label:'品名',value:'配件'}, {label:'涉密',mask:true,value:[{fileId:'secret-id',fileName:'secret.pdf'}]},
+      {label:'是否交付',value:false}, {label:'规格',value:['蓝色','标准版']}]},
+  ];
+  const result = approvalDetail({result:{processInstanceId:'one',status:'RUNNING',formValueVOS:[
+    {componentType:'TableField',name:'采购明细',value:JSON.stringify(rows)},
+    {componentType:'DDDateRangeField',name:'["开始日期","结束日期"]',value:'["2026-12-01","2026-12-02","2天"]'},
+    {name:'部门',value:[{name:'产品部',id:'internal'}]},
+    {name:'地址',value:{address:'上海',detailAddress:'一楼'}},
+    {name:'费用',value:{amount:120,currency:'CNY'}},
+    {name:'未知控件',value:{internal:'secret-value'}},
+    {name:'材料',hidden:true,value:'secret-text'},
+    {name:'未解析',componentType:'TableField',value:'not-rows'},
+  ]}},{id:'one',title:'采购'});
+  assert.deepEqual(result.fields[0].rows[0].map(f=>f.value),['主机','0','12.5','清单.pdf']);
+  assert.deepEqual(result.fields[0].rows[1].map(f=>f.value),['配件','已隐藏','否','蓝色、标准版']);
+  assert.deepEqual(result.fields.slice(1,5).map(f=>f.value),['2026-12-01 至 2026-12-02 · 2天','产品部','上海 一楼','120 CNY']);
+  assert.equal(result.fields.filter(f=>f.incomplete).length,2);
+  assert.deepEqual(result.attachments,[{id:'f1',name:'清单.pdf'}]);
+  assert.doesNotMatch(JSON.stringify(result),/secret|internal|private-url/);
+});
+
+test('history uses the whole authorized order, maps remarks and CC, supports completed orders and rejects a switched account', async () => {
+  const file = join(directory,'history.mjs');
+  await build({entryPoints:['src/approval-history.ts'],outfile:file,bundle:true,format:'esm',platform:'node'});
+  const {readHistory} = await import(pathToFileURL(file).href);
+  let user='self', fallback=0, visible=true, swapped=false;
+  const start=Date.now()-100000;
+  const detail={processInstanceId:'one',status:'RUNNING',corpId:'org',originatorUserid:'self',
+    tasks:[{userId:'staff',taskStatus:'RUNNING',activityName:'归档'}],
+    operationRecords:[
+      {type:'ADD_REMARK',userId:'staff',date:start+4500,remark:'请确认',attachments:[{fileName:'核对.pdf'}]},
+      {type:'START_PROCESS_INSTANCE',date:start,userId:'self'},
+      ...Array.from({length:4},(_,i)=>({date:start+1000*(i+1),type:'EXECUTE_TASK_NORMAL',result:'AGREE',userId:'staff',remark:'意见'+i})),
+      {type:'PROCESS_CC',userId:'self',date:start+6000,ccUserIds:['staff']},
+      {type:'ADD_REMARK',date:start+7000,userId:'staff',mask:true,remark:'hidden'},
+    ]};
+  const client={
+    async account(){return {authenticated:true,corp_id:'org',user_id:user}},
+    async detail(id,p){assert.equal(p,'org:self');return {result:detail}},
+    async list(source,q,page,day,opts){assert.equal(opts.profile,'org:self');return {result:{hasMore:false,values:visible&&source==='list-cc'?[{processInstanceId:'one'}]:[]}}},
+    async contacts(p,ids){
+      assert.equal(p,'org:self');assert.deepEqual(ids,['staff']);
+      if(swapped)user='another';
+      return {result:[{corpId:'org',orgUserId:'staff',orgUserName:'李明'}]};
+    },
+    async operationRecords(p,id){fallback++;return {success:true,result:{processInstanceId:id,
+      operationRecords:[{operationTime:start,operationType:'START_PROCESS_INSTANCE',userId:'self'}]}}},
+  };
+  const history=await readHistory(client,'one');
+  assert.equal(fallback,0);
+  assert.deepEqual(history.items.map(x=>x.label),['发起申请','同意','同意','同意','同意','评论','抄送','待处理']);
+  assert.equal(history.items[5].actor,'李明');
+  assert.equal(history.items[5].comment,true);
+  assert.deepEqual(history.items[5].files,['核对.pdf']);
+  assert.deepEqual(history.items[6].recipients,['李明']);
+  assert.doesNotMatch(JSON.stringify(history),/hidden/);
+  detail.status='COMPLETED';
+  assert.equal((await readHistory(client,'one')).items.length,7);
+  visible=false;
+  await assert.rejects(readHistory(client,'one'),/无权/);
+  visible=true;swapped=true;
+  await assert.rejects(readHistory(client,'one'),/账号/);
+  user='self';swapped=false;delete detail.operationRecords;
+  const reduced=await readHistory(client,'one');
+  assert.equal(reduced.items[0].actor,'我');
+  assert.match(reduced.warning,/不全/);
+  client.operationRecords=async()=>({result:{processInstanceId:'another',operationRecords:[]}});
+  await assert.rejects(readHistory(client,'one'),/无法核实/);
+});
+
+test('delayed comments require a fresh event by the current user, read-only retries never resend',async()=>{
+  const {review,original,prepare,confirm,detail,state,calls}=operationFixture();
+  state.delay=true;
+  const old={date:Date.now(),userId:'me',type:'ADD_REMARK',remark:'已收到'};
+  detail.operationRecords.push(old);
+  const draft=await prepare('comment','已收到');
+  const check=()=>review.recheck(original,draft.confirmationSecret);
+  const outcome=await confirm(draft);
+  assert(!outcome.confirmed && outcome.recheck);
+  await assert.rejects(confirm(draft),/失效/);
+  await assert.rejects(review.recheck(ref('other'),draft.confirmationSecret),/过期/);
+  detail.operationRecords.push({...old,userId:'other'}, {...old,date:Date.now()-90000},
+    {...old,type:'EXECUTE_TASK_NORMAL'}, {...old,remark:'其他评论'});
+  assert.equal((await check()).confirmed,false);
+  state.visible=false;
+  await assert.rejects(check(),/无权/);
+  state.visible=true;state.profile='another:me';
+  await assert.rejects(check(),/账号/);
+  state.profile='org:me';
+  detail.operationRecords.push({...old,date:Date.now()+1});
+  assert.equal((await check()).confirmed,true);
+  await assert.rejects(check(),/过期/);
+  assert.equal(calls.length,1);
+});
+
+test('approval receipts verify every intended employee and do not treat an unrelated task or CC as proof',async()=>{
+  for(const action of ['append','cc']){
+    const {review,original,prepare,confirm,state,calls,detail}=operationFixture();
+    state.delay=true;
+    const people=[{id:'one',label:'同事 · 测试部 · 员工 ID 尾号 one'},{id:'two',label:'同事 · 测试部 · 员工 ID 尾号 two'}];
+    const draft=await prepare(action,'',{people,position:'before',rule:'all'});
+    const outcome=await confirm(draft);
+    assert(!outcome.confirmed && outcome.recheck);
+    const check=()=>review.recheck(original,draft.confirmationSecret);
+    const ids=action==='append'?'appenderUserIds':'ccUserIds';
+    const record={date:Date.now(),userId:'me',taskId:'101',type:action==='append'?'APPEND_TASK':'PROCESS_CC'};
+    detail.operationRecords.push({...record,[ids]:['one']},{...record,[ids]:['two'],taskId:'999'},
+      {...record,[ids]:['two'],userId:'someone-else'}, {...record,[ids]:['one','two','another']});
+    assert.equal((await check()).confirmed,false);
+    detail.operationRecords.push({...record,[ids]:['two']});
+    assert.equal((await check()).confirmed,true);
+    assert.equal(calls.length,1);
+  }
+});
+
+const followupModule = join(directory,'followup.mjs');
+await build({stdin:{contents:`
+  export { reminderJournal, returnedApplication, originalForEdit } from './src/approval-followup.ts';
+  export { readHistory } from './src/approval-history.ts';
+  export { makeApprovalOverview } from './src/approval-overview.ts';
+  export { todayFlows } from './src/ledger/brief.ts';`,resolveDir:process.cwd()},
+  outfile:followupModule,bundle:true,platform:'node',format:'esm'});
+const { reminderJournal, returnedApplication, originalForEdit, readHistory, makeApprovalOverview,
+  todayFlows } = await import(pathToFileURL(followupModule).href);
+
+test('returned orders open only the same employee instance, excluding ordinary self approvals and stale tasks',async()=>{
+  const { client, review, original, detail, task, prepare, calls, state } = operationFixture(true);
+  task.userId='me';
+  const url='https://aflow.dingtalk.com/dingtalk/mobile/homepage.htm?corpid=org&procInstId=test-order';
+  const row={processInstanceId:'test-order',originatorId:'me',status:'RUNNING',taskId:'101',
+    activityId:'sid-startevent',url:url+'&dinghash=sensitive&redirect_url=https://example.org#approval'};
+  client.list=async source=>({result:{hasMore:false,values:source==='list-submitted'?[row]:[]}});
+  assert.equal(returnedApplication(detail,'me',row),undefined);
+  assert((await review.options(original)).available);
+  const at=Date.now()-1000;
+  const event={type:'REVERT_TASK',revertAction:'REVERT_FOR_RESUBMIT',targetActivityId:'sid-startevent',date:at,remark:'补充材料'};
+  detail.operationRecords.push(event,{type:'ADD_REMARK',remark:'另一条评论',date:at+1});
+  assert.deepEqual(returnedApplication(detail,'me',row),{taskId:'101',reason:'补充材料',at});
+  assert.equal(returnedApplication(detail,'other',row),undefined);
+  assert(!(await review.options(original)).available);
+  await assert.rejects(prepare('approve'),/有效待办/);
+  assert.deepEqual(await originalForEdit(client,'test-order','101'),{url:url+'#approval'});
+  await assert.rejects(originalForEdit(client,'test-order','102'),/变化/);
+  for(const bad of [url.replace('org','elsewhere'),url.replace('test-order','other'),url.replace('aflow.dingtalk.com','example.org'),
+    url+'&corpid=org',url+'&procInstId=wrong']){
+    row.url=bad;
+    await assert.rejects(originalForEdit(client,'test-order','101'));
+  }
+  row.url=url;
+  event.mask=true;
+  assert.equal(returnedApplication(detail,'me',row).reason,'');
+  event.revertAction='REVERT_FOR_APPROVAL';
+  assert.equal(returnedApplication(detail,'me',row),undefined);
+  event.revertAction='REVERT_FOR_RESUBMIT';
+  detail.operationRecords.push({type:'RESUBMIT',date:at+2});
+  await assert.rejects(originalForEdit(client,'test-order','101'),/变化/);
+  detail.operationRecords.pop();
+  task.userId='other';
+  await assert.rejects(originalForEdit(client,'test-order','101'),/变化/);
+  task.userId='me';
+  client.list=async()=>{state.profile='next:me';return {result:{hasMore:false,values:[row]}}};
+  await assert.rejects(originalForEdit(client,'test-order','101'),/账号/);
+  assert.deepEqual(calls,[]);
+});
+
+test('a later resubmission wins across date formats and an unclear start task cannot be approved',async()=>{
+  const {task,detail,original,review,prepare,calls} = operationFixture(true);
+  task.userId='me';
+  task.activityId='sid-startevent';
+  assert.equal(returnedApplication(detail,'me'),undefined);
+  assert(!(await review.options(original)).available);
+  await assert.rejects(prepare('approve'),/有效待办/);
+  const at=1700000000000;
+  detail.operationRecords=[{type:'EXECUTE_TASK_NORMAL',operationResult:'REVERT',date:at,comment:'补材料'}];
+  assert.deepEqual(returnedApplication(detail,'me'),{taskId:'101',reason:'补材料',at});
+  task.taskType='REVERT_FOR_RESUBMIT';
+  for(const operationTime of [at/1000+1, new Date(at+1000).toISOString()]){
+    detail.operationRecords.unshift({operationType:'RESUBMIT_PROCESS_INSTANCE',operationTime});
+    assert.equal(returnedApplication(detail,'me'),undefined);
+    assert(!(await review.options(original)).available);
+    detail.operationRecords.shift();
+  }
+  assert.deepEqual(calls,[]);
+});
+
+test('reminder receipts persist by account and instance without recipients or text, and surface on the order and daily follow-up',async()=>{
+  const dir=join(directory,'journal');
+  const journal=reminderJournal(dir);
+  const { prepare, confirm, calls, client, state, task, original, detail }=operationFixture(true,journal);
+  detail.operationRecords=[{type:'START_PROCESS_INSTANCE',date:Date.now()-100000,userId:'me'}];
+  const row={processInstanceId:'test-order',status:'RUNNING',originatorId:'me',title:'测试审批'};
+  task.createTime=Date.now()-2*86400000;
+  client.list=async source=>({result:{values:source==='list-submitted'?[row]:[],hasMore:false}});
+  client.contacts=async()=>({result:[]});
+  const draft=await prepare('remind','私密催办消息');
+  assert.deepEqual(await journal.read('org:me','test-order'),[]);
+  assert.equal((await confirm(draft)).confirmed,true);
+  assert.equal(calls.length,1);
+  const history=await reminderJournal(dir).read('org:me','test-order');
+  assert.equal(history.length,1);
+  assert.equal(history[0].accepted,true);
+  assert.equal(history[0].count,1);
+  for(const profile of ['other:me','org:other'])assert.deepEqual(await journal.read(profile,'test-order'),[]);
+  assert.deepEqual(await journal.read('org:me','other-order'),[]);
+  const [name]=await readdir(join(dir,'approval-reminders'));
+  assert.doesNotMatch(name+await readFile(join(dir,'approval-reminders',name),'utf8'),/私密|reviewer|app-robot|org:me|test-order/);
+  const events=await readHistory(client,'test-order',journal);
+  assert.match(events.items.find(e=>e.label==='催办').node,/已受理/);
+  const flows=todayFlows(await makeApprovalOverview(client,journal).overview(true));
+  assert.equal(flows.followUp[0].ref,original);
+  assert.match(flows.followUp[0].detail,/本机催办.*已受理/);
+  state.error=true;
+  task.taskId=102;
+  const failed=await confirm(await prepare('remind','请查收'));
+  assert(!failed.confirmed);
+  const attempts=await journal.read('org:me','test-order');
+  assert.equal(attempts.length,2);
+  assert.equal(attempts.filter(entry=>!entry.accepted).length,1);
+  await assert.rejects(confirm(await prepare('remind','再发一次')),/今天已有催办/);
+  assert.equal(calls.length,2);
+  const closed=operationFixture(true,{begin:async()=>{throw Error('full')}});
+  await assert.rejects(closed.confirm(await closed.prepare('remind','提醒')),/未发送/);
+  assert.equal(closed.calls.length,0);
+});
+
+test('duration statistics use my completed instances, Shanghai dates, unique samples, median and explicit coverage',async()=>{
+  const hour=3600000, now=Date.now()-1000;
+  let profile='org', failure=false, switchAccount=false;
+  const order=(id,h,extra={})=>({processInstanceId:id,originatorId:'me',status:'COMPLETED',processName:'采购单',
+    processCreateTime:String(now-h*hour),processEndTime:String(now),...extra});
+  const client={
+    async account(){return {authenticated:true,corp_id:profile,user_id:'me'}},
+    async list(source,q,page,until,options){
+      assert.equal(source,'list-submitted');
+      assert.deepEqual([options.profile,options.originatorId,options.status],['org:me','me','COMPLETED']);
+      const start=Date.parse(options.finishedFrom+'T00:00:00+08:00');
+      assert(start<=now-6*24*hour && start>now-7*24*hour);
+      if(switchAccount)profile='other';
+      if(page===1)return {result:{hasMore:true,values:[order('a',1),order('b',24),order('old',40,{processEndTime:String(start-1)}),
+        order('pending',4,{status:'RUNNING'}),order('invalid',-10),order('wrong',1,{originatorId:'other'})]}};
+      if(failure)throw Error('offline');
+      return {result:{hasMore:false,values:[order('a',1),order('c',6),order('d',41,{processName:'合同审批'}),
+        order('wrongcorp',55,{corpId:'other'}),order('no-start',0,{processCreateTime:null})]}};
+    },
+  };
+  const overview=makeApprovalOverview(client);
+  const stats=await overview.durations(7);
+  assert.equal(stats.count,4);
+  assert.equal(stats.unmeasured,2);
+  assert.equal(stats.partial,true);
+  assert.equal(stats.average,18*hour);
+  assert.equal(stats.median,15*hour);
+  assert.equal(stats.overDay,1);
+  assert.deepEqual(stats.longest.map(item=>item.ref),[ref('d'),ref('b'),ref('c')]);
+  assert.deepEqual(stats.groups.map(item=>item.count),[1,3]);
+  await assert.rejects(overview.durations(90),/请选择/);
+  failure=true;
+  const partial=await overview.durations(7);
+  assert(partial.partial);
+  assert.equal(partial.count,2);
+  switchAccount=true;
+  await assert.rejects(overview.durations(7),/切换/);
 });

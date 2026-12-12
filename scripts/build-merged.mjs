@@ -98,8 +98,11 @@ export async function buildMerged(destination, { universal = false } = {}) {
       platform: 'browser',
       target: 'chrome125',
     }),
-    copyFile(join(root, 'page', 'page.css'), join(dist, 'approval', 'page.css')),
-    copyFile(join(root, 'src', 'ledger', 'page', 'page.css'), join(dist, 'ledger', 'page.css')),
+    build({
+      absWorkingDir: root,
+      entryPoints: { 'approval/page': 'page/page.css', 'ledger/page': 'src/ledger/page/page.css' },
+      bundle: true, outdir: dist, target: 'chrome125',
+    }),
     copyFile(join(root, 'node_modules', 'pdfjs-dist', 'build', 'pdf.worker.min.mjs'), join(dist, 'pdf.worker.min.mjs')),
     writeFile(join(dist, 'approval', 'index.html'), approvalHtml),
     writeFile(join(dist, 'ledger', 'index.html'), ledgerHtml),

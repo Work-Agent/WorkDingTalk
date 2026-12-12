@@ -1,6 +1,7 @@
 import '@work-studio/sdk/global';
 import { copiedRef, domain, overviewRef, pendingRef, relatedRef, reviewRef, submittedRef } from './approval.js';
 import type { DingTalkProfile, LoginState } from './dws.js';
+import type { ApprovalHistory } from './approval-history.js';
 import type { Field, Pending } from './live-data.js';
 import type { ReviewReport, ReviewRow } from './review.js';
 import { batchPrefix, type BatchView } from './batch-contract.js';
@@ -10,7 +11,7 @@ import { overviewRecordsView } from './overview-contract.js';
 import { approvalReadDenied, approvalReadUnconfirmed, needsDingTalkReauthorization, reauthorizationRequired } from './dingtalk-read-status.js';
 
 type PendingItem = Pending & { ref: string };
-type Document = { type: 'document'; title: string; status: string; fields: Field[] };
+type Document = { returned?: { taskId: string; reason: string; at?: number }; type: 'document'; title: string; status: string; fields: Field[] };
 type FileItem = { type: 'file'; locator: string; name: string; size?: number };
 type ApprovalList = { type: 'list'; items: PendingItem[]; page: number; query: string; hasMore: boolean };
 type FilePayload = { name: string; length: number; mime: string; attachmentSecret: string };
@@ -386,14 +387,93 @@ export async function showList(mount = target, listRef = ref): Promise<void> {
   await query('', 1);
 }
 
-function appendFields(container: HTMLElement, fields: Field[]): void {
-  const list = node('dl');
+function appendFields(container: HTMLElement, fields: Field[], compact = false): void {
+  let list: HTMLDListElement | undefined;
   for (const field of fields) {
+    if (field.rows?.length && !compact) {
+      list = undefined;
+      const group = node('div', undefined, 'approval-table');
+      group.append(node('h2', field.label + ' · ' + field.value));
+      const cards = node('ol');
+      for (const [index, cells] of field.rows.entries()) {
+        const card = node('li');
+        card.append(node('strong', '第 ' + (index + 1) + ' 行'));
+        if (cells.length) appendFields(card, cells);
+        else card.append(node('p', '此行未提供可显示的字段。', 'muted'));
+        cards.append(card);
+      }
+      group.append(cards);
+      container.append(group);
+      continue;
+    }
+    if (!list) { list = node('dl'); container.append(list); }
     const row = node('div');
-    row.append(node('dt', field.label), node('dd', field.value));
+    row.append(node('dt', field.label), node('dd', field.value, field.incomplete ? 'approval-incomplete' : ''));
     list.append(row);
   }
-  container.append(list);
+}
+
+const historyTime = new Intl.DateTimeFormat('zh-CN', {
+  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+});
+
+function historyPanels() {
+  const timeline = node('div', undefined, 'approval-panel');
+  const comments = node('div', undefined, 'approval-panel');
+  let loading = false;
+  let loaded = false;
+
+  function show(panel: HTMLElement, data: ApprovalHistory) {
+    const notes = panel === comments;
+    const items = notes ? data.items.filter(item => item.comment || item.note) : data.items;
+    const head = node('div', undefined, 'approval-history-head');
+    head.append(node('strong', (notes ? '评论与审批意见' : '流转记录') + ' · ' + items.length),
+      button('刷新记录', load));
+    panel.replaceChildren(head);
+    if (data.warning) panel.append(node('p', data.warning, 'approval-incomplete'));
+    if (!items.length) {
+      panel.append(node('p', notes ? '暂无可显示的评论或审批意见。' : '暂无可显示的流转记录。', 'muted'));
+      return;
+    }
+    const list = node('ol', undefined, 'approval-history');
+    for (const item of items) {
+      const row = node('li', undefined, item.active ? 'current' : item.comment ? 'comment' : '');
+      const title = node('div', undefined, 'history-line');
+      title.append(node('strong', item.actor), node('span', item.label),
+        node('time', item.at ? historyTime.format(item.at) : '时间未提供', 'muted'));
+      row.append(title);
+      if (item.node) row.append(node('p', item.node, 'muted'));
+      if (item.recipients.length) row.append(node('p', '涉及人员 · ' + item.recipients.join('、')));
+      if (item.note) row.append(node('p', item.note, 'history-note'));
+      if (item.files.length) row.append(node('p', '附件 · ' + item.files.join('、'), 'muted'));
+      list.append(row);
+    }
+    panel.append(list);
+  }
+
+  async function load() {
+    if (loading) return;
+    loading = true;
+    loaded = false;
+    const panels = [timeline, comments];
+    for (const panel of panels) panel.replaceChildren(node('p', '正在核对原单和流转记录…', 'muted'));
+    try {
+      const result = await call<ApprovalHistory>('approvalHistory');
+      if (!timeline.isConnected) return;
+      for (const panel of panels) show(panel, result);
+      loaded = true;
+    } catch (error) {
+      if (!timeline.isConnected) return;
+      if (needsDingTalkReauthorization(error) || (error instanceof Error &&
+         [approvalReadDenied, approvalReadUnconfirmed].includes(error.message))) { fail(error); return; }
+      for (const panel of panels) panel.replaceChildren(node('p', error instanceof Error ? error.message : '读取记录失败。'),
+        button('重试', load));
+    } finally { loading = false; }
+  }
+
+  return { timeline, comments, activate(panel: HTMLElement) {
+    if (!loaded && (panel === timeline || panel === comments)) void load();
+  } };
 }
 
 function renderFile(file: FileItem, position?: AttachmentPosition): HTMLDetailsElement {
@@ -482,6 +562,48 @@ function approvalStatus(status: string): string {
     AGREE: '已同意', REFUSE: '已拒绝', REJECT: '已拒绝' } as Record<string, string>)[status] ?? status;
 }
 
+function editReturned(order: NonNullable<Document['returned']>) {
+  const panel = node('div', undefined, 'returned-approval');
+  const heading = node('h2', '待我修改并重新提交');
+  const note = node('p', order.reason ? '退回意见 · ' + order.reason : '请查看流转记录，核对需要补充的内容。');
+  const hint = node('p', '请核对浏览器中的钉钉账号，在同一张原单上修改并重新提交。', 'muted');
+  const controls = node('div', undefined, 'actions');
+  const feedback = node('p', undefined, 'muted');
+  feedback.setAttribute('role', 'status');
+  const open = button('去钉钉修改原单', async () => {
+    feedback.textContent = '正在核验原单和当前待办…';
+    try {
+      const { url } = await call<{ url: string }>('originalForEdit', { taskId: order.taskId });
+      if (!panel.isConnected) return;
+      if (new URL(url).origin !== 'https://aflow.dingtalk.com') throw new Error('无法核验原单链接。');
+      const result = await bridge.command('shell', 'native', 'openExternal', { url });
+      if (!result.ok) throw new Error(result.error.message);
+      feedback.textContent = '已请求打开原单。完成后请刷新进度，打开页面不会提交申请。';
+    } catch (error) {
+      feedback.textContent = error instanceof Error ? error.message : '无法打开原单，请在钉钉查看。';
+      if (needsDingTalkReauthorization(error) || (error instanceof Error &&
+        [approvalReadDenied, approvalReadUnconfirmed].includes(error.message))) fail(error);
+    }
+  }, 'primary');
+  const refresh = button('刷新原单进度', async () => {
+    feedback.textContent = '正在重新读取钉钉原单…';
+    try {
+      const items = await call<Array<Document | FileItem>>('snapshot');
+      if (!panel.isConnected) return;
+      const updated = items.find((item): item is Document => item.type === 'document');
+      if (!updated) throw new Error('暂时无法核实原单状态。');
+      showDocument(updated, items.filter((item): item is FileItem => item.type === 'file'));
+      status.textContent = updated.returned ? '原单仍待你修改，请核对钉钉中的操作结果。'
+        : '已刷新原单 · ' + approvalStatus(updated.status) + '。请在流转记录中核对重提结果。';
+    } catch (error) { feedback.textContent = ''; fail(error); }
+  });
+  controls.append(open, refresh);
+  panel.append(heading);
+  if (order.at) panel.append(node('time', historyTime.format(order.at), 'muted'));
+  panel.append(note, hint, controls, feedback);
+  return panel;
+}
+
 function showDocument(approval: Document, files: FileItem[]): void {
   const position = parseAttachmentPosition(locator);
   const selected = files.find((file) => file.locator === position?.attachment);
@@ -491,20 +613,25 @@ function showDocument(approval: Document, files: FileItem[]): void {
   if (approval.status === 'RUNNING') workspace?.progress(overview);
   const keyFields = approval.fields.filter(({ label }) => /时间|日期|时长|天数|金额|合计|事由|原因|申请内容|审批详情|部门|地点/.test(label));
   const important = (keyFields.length ? keyFields : approval.fields).slice(0, 6);
-  if (important.length) appendFields(overview, important);
+  if (important.length) appendFields(overview, important, true);
   else overview.append(node('p', '钉钉没有返回可展示的摘要字段。', 'muted'));
   const fields = node('div', undefined, 'approval-panel');
-  appendFields(fields, approval.fields);
+  if (approval.fields.some(f => f.incomplete)) overview.append(node('p', '部分明细无法完整显示，请在钉钉核对后再处理。', 'approval-incomplete'));
+  if (approval.fields.length) appendFields(fields, approval.fields);
+  else fields.append(node('p', '原单未返回可显示的字段。', 'muted'));
   const attachments = node('div', undefined, 'approval-panel approval-attachments');
   if (!files.length) attachments.append(node('p', '未发现可读取的附件。', 'muted'));
   else attachments.append(...files.map((file) => renderFile(file, file === selected ? position : undefined)));
   const tabs = node('div', undefined, 'approval-tabs');
   tabs.setAttribute('role', 'group');
   tabs.setAttribute('aria-label', '查看审批内容');
+  const history = historyPanels();
   const panels = [{ label: '摘要', panel: overview }, { label: '原单', panel: fields },
+    { label: '流转记录', panel: history.timeline }, { label: '评论与意见', panel: history.comments },
     { label: '附件 ' + files.length, panel: attachments }];
   const controls = panels.map(({ label, panel }) => button(label, async () => activate(panel)));
   function activate(current: HTMLElement) {
+    history.activate(current);
     for (const [index, { panel }] of panels.entries()) {
       panel.hidden = panel !== current;
       controls[index]!.setAttribute('aria-pressed', String(panel === current));
@@ -512,11 +639,11 @@ function showDocument(approval: Document, files: FileItem[]): void {
   }
   tabs.append(...controls);
   const actions = node('div', undefined, 'approval-footer');
-  target.replaceChildren(header, tabs, overview, fields, attachments, actions);
+  target.replaceChildren(header, ...(approval.returned ? [editReturned(approval.returned)] : []), tabs, ...panels.map(({ panel }) => panel), actions);
   activate(position ? attachments : overview);
   status.textContent = '';
   if (position && !selected) status.textContent = '当前审批详情里找不到被引用的附件。';
-  renderActions('document', actions);
+  if (!approval.returned) renderActions('document', actions);
 }
 
 function reviewItem(entry: ReviewRow): HTMLElement {

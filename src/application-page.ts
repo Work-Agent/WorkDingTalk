@@ -1,5 +1,6 @@
-import { applicationPrefix, attendanceUnit, blockingFields, maxTripLegs, type ApplicationDraft, type ApplicationField, type ApplicationOption, type ApplicationTemplate,
+import { applicationPrefix, attendanceUnit, blockingFields, nativeFields, nativeHint, maxTripLegs, type ApplicationChoice, type ApplicationDraft, type ApplicationForm, type ApplicationField, type ApplicationOption, type ApplicationTemplate,
   type ApplicationValue, type ApplicationValues, type AttendanceReview, type AttendanceUnit, type GooutSuite, type LeaveOption, type OvertimePreview, type OvertimeUnit } from './application-contract.js';
+import { submittedRef } from './approval.js';
 import type { FileField } from './application-files.js';
 import { tripTimingReminders } from './application-trip-reminders.js';
 import { button, call, node, openResource } from './live-page.js';
@@ -23,6 +24,63 @@ function label(name: string, control: HTMLElement, required = false): HTMLLabelE
     if (required) control.setAttribute('aria-required', 'true');
   }
   return wrapper;
+}
+
+function choiceTime(createdAt?: number) {
+  return createdAt ? new Date(createdAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' · ' : '';
+}
+
+function searchable(name: string, input: HTMLInputElement, required: boolean, type: 'person' | 'related', multiple = false) {
+  const row = node('div', undefined, 'application-search-row');
+  const person = type === 'person';
+  const choose = button(person ? '选人' : '查找审批', async () => {
+    const dialog = node('dialog', undefined, 'application-picker');
+    const heading = person ? '按姓名或部门选人' : '查找我可见的审批';
+    dialog.setAttribute('aria-label', heading);
+    const query = textControl('', 'search');
+    query.placeholder = person ? '输入姓名或部门' : '输入审批关键词';
+    query.setAttribute('aria-label', query.placeholder);
+    query.maxLength = 80;
+    const notice = node('p', '', 'muted');
+    notice.setAttribute('role', 'status');
+    const list = node('div', undefined, 'application-matches');
+    const search = button('搜索', async () => {
+      const term = query.value.trim();
+      if (!term) { notice.textContent = query.placeholder; query.focus(); return; }
+      list.replaceChildren();
+      notice.textContent = '正在查询钉钉…';
+      try {
+        const { choices, message } = await call<{ choices: ApplicationChoice[]; message: string }>('lookupApplication', { type, query: term });
+        if (!dialog.open || term !== query.value.trim()) return;
+        notice.textContent = (choices.length ? '' : '未找到匹配项。') + message;
+        for (const choice of choices) {
+          list.append(button(choiceTime(choice.createdAt) + choice.label, async () => {
+            const selectedName = choice.value.split('【')[0];
+            const values = multiple ? split(input.value).filter((item) => item !== selectedName) : [];
+            input.value = [...new Set([...values, choice.value])].join('、');
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+            dialog.close();
+            input.focus();
+          }));
+        }
+      } catch (error) {
+        notice.textContent = error instanceof Error ? error.message : '查询失败，请重试。';
+      }
+    }, 'primary');
+    query.oninput = () => { list.replaceChildren(); notice.textContent = ''; };
+    query.onkeydown = (event) => {
+      if (event.key === 'Enter' && !event.isComposing) { event.preventDefault(); search.click(); }
+    };
+    const actions = node('div', undefined, 'application-search-row');
+    actions.append(query, search, button('取消', async () => dialog.close()));
+    dialog.append(node('h2', heading), actions, notice, list);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    row.append(dialog);
+    dialog.showModal();
+    query.focus();
+  });
+  row.append(label(name, input, required), choose);
+  return row;
 }
 
 function selectOptions(options: ApplicationOption[], current: string, placeholder: string) {
@@ -112,7 +170,7 @@ function gooutControl(suite: GooutSuite, values: string[]): FieldControl {
   const travelers = textControl(values.slice(3).join('、'), 'text');
   if (suite.traveler) {
     travelers.placeholder = '填写钉钉姓名，多人用顿号隔开';
-    group.append(label(suite.traveler.name, travelers, suite.travelerRequired));
+    group.append(searchable(suite.traveler.name, travelers, suite.travelerRequired, 'person', true));
   }
   return { element: group, read: () => [choice.value, ...timing.read(), ...split(travelers.value)] };
 }
@@ -265,7 +323,8 @@ function controlFor(field: ApplicationField, value?: ApplicationValue, unit?: Ov
   const scalar = typeof value === 'string' ? value : '';
   const values = Array.isArray(value) && value.every((item) => typeof item === 'string') ? value : [];
   const wrap = (input: HTMLElement, read: FieldControl['read']) => ({
-    element: label(field.name, input, field.required), read,
+    element: input instanceof HTMLInputElement && (field.input === 'person' || field.input === 'related')
+      ? searchable(field.name, input, field.required, field.input, field.multiple) : label(field.name, input, field.required), read,
   });
   if (field.input === 'unavailable') {
     return { element: node('p', field.name + (field.required ? '（必填）' : '（选填）') + ' · ' + field.reason, 'muted'),
@@ -478,7 +537,33 @@ export function showApplicationCatalog(mount: HTMLElement) {
     const search = textControl('', 'search');
     search.placeholder = '搜索模板';
     search.setAttribute('aria-label', '搜索申请模板');
+    const capability = node('p', '', 'application-capability');
+    capability.setAttribute('role', 'status');
+    let generation = 0;
+    select.onchange = async () => {
+      const current = ++generation;
+      open.disabled = true;
+      capability.textContent = select.value ? '正在核对模板和发起权限…' : '';
+      if (!select.value) return;
+      try {
+        const { fields } = await call<ApplicationForm>('applicationForm', { processCode: select.value });
+        if (generation !== current || !dialog.open) return;
+        const native = nativeFields(fields);
+        const blocked = blockingFields(fields);
+        const names = (items: ApplicationField[]) => [...new Set(items.map(({ name }) => name))].join('、');
+        capability.textContent = blocked.length ? '需在钉钉完成 · ' + names(blocked)
+          : native.some(({ trip }) => trip) ? '需在钉钉完成 · 此处可预览行程和审批路径'
+          : native.length ? '可在此提交 · 如需填写「' + names(native) + '」，请在钉钉完成'
+          : '可在此提交 · 提交前需核对审批路径';
+        open.disabled = false;
+      } catch (error) {
+        if (generation === current) capability.textContent = error instanceof Error ? error.message : '无法核对模板，请重新选择。';
+      }
+    };
     search.oninput = () => {
+      generation++;
+      open.disabled = true;
+      capability.textContent = '';
       const term = search.value.trim().toLocaleLowerCase();
       const pool = new Set(templates.filter((item) => (item.title + item.category).toLocaleLowerCase().includes(term)).map(({ code }) => code));
       select.replaceChildren(new Option('请选择模板', ''), ...names.filter(({ id }) => pool.has(id)).map((item) => new Option(item.name, item.id)));
@@ -487,12 +572,19 @@ export function showApplicationCatalog(mount: HTMLElement) {
     const dismiss = button('取消', async () => { dialog.close(); });
     const open = button('打开表单', async () => {
       if (!select.value) { select.focus(); return; }
-      const draft = await call<Pick<ApplicationDraft, 'ref'> & { title: string }>('prepareApplication', { processCode: select.value, values: '{}' });
-      await openResource(draft);
-      dialog.close();
+      select.disabled = search.disabled = dismiss.disabled = true;
+      try {
+        const draft = await call<Pick<ApplicationDraft, 'ref'> & { title: string }>('prepareApplication', { processCode: select.value, values: '{}' });
+        if (dialog.open) { await openResource(draft); dialog.close(); }
+      } catch (error) {
+        capability.textContent = error instanceof Error ? error.message : '无法打开申请，请重试。';
+      } finally {
+        select.disabled = search.disabled = dismiss.disabled = false;
+      }
     }, 'primary');
+    open.disabled = true;
     controls.append(dismiss, open);
-    dialog.append(node('h2', '发起钉钉申请'), search, label('审批模板', select), controls);
+    dialog.append(node('h2', '发起钉钉申请'), search, label('审批模板', select), capability, controls);
     dialog.addEventListener('close', () => dialog.remove(), { once: true });
     mount.append(dialog);
     dialog.showModal();
@@ -507,7 +599,11 @@ function applicationHeading(draft: ApplicationDraft, review: boolean) {
   info.append(title, node('p', '发起人 · ' + draft.applicant, 'muted'));
   const steps = node('ol', undefined, 'application-steps');
   steps.setAttribute('aria-label', '申请步骤');
-  for (const [index, title] of ['填写申请', '核对并确认'].entries()) {
+  const stepsText = draft.phase === 'linked' ? ['核对原单', '已关联']
+    : draft.phase === 'external' ? ['准备材料', '在钉钉填写并核对原单']
+    : blockingFields(draft.fields).length ? ['起草申请', '在钉钉完成']
+    : draft.fields.some((field) => field.trip) ? ['填写行程', '核对行程'] : ['填写申请', '核对并确认'];
+  for (const [index, title] of stepsText.entries()) {
     const current = index === Number(review);
     const item = node('li', undefined, index === 0 && review ? 'application-step-done' : undefined);
     if (current) item.setAttribute('aria-current', 'step');
@@ -551,17 +647,116 @@ function itinerarySummary(field: ApplicationField, value: ApplicationValue | und
   return list;
 }
 
+// 专用字段的备忘只留在当前页面，不能进入通用表单的 values、URL 或自动提交请求。
+function materialSheet(fields: ApplicationField[], notes: Map<string, string>, external: boolean) {
+  const sheet = applicationCard('钉钉原表单填写参考');
+  sheet.append(node('p', '仅当前页面保留，关闭页面后清空。内容不会自动带入钉钉。', 'muted'));
+  const grid = node('div', undefined, 'application-fields native-materials');
+  const reminders: string[] = [];
+  const controls: HTMLElement[] = [];
+  for (const [index, field] of fields.entries()) {
+    for (const [position, item] of (field.materials ?? []).entries()) {
+      const key = index + '/' + position;
+      const title = item.input === 'lookup' ? item.name + '（查档关键词）' : item.name;
+      const value = notes.get(key) ?? '';
+      if (item.input === 'native' || (external && !value)) {
+        reminders.push(title + (item.required ? '（必填）' : ''));
+        continue;
+      }
+      if (external) {
+        controls.push(copyRow(title, value));
+        continue;
+      }
+      const input = item.input === 'select' ? selectOptions((item.options ?? []).map((name) => ({ id: name, name })), value, '选择' + title)
+        : item.input === 'textarea' ? node('textarea') : textControl(value, item.input === 'date' ? 'date' : 'text');
+      input.value = value;
+      if (input instanceof HTMLInputElement && item.input === 'money') {
+        input.inputMode = 'decimal';
+        input.placeholder = '金额保留至多两位小数';
+        input.pattern = '[0-9]+([.][0-9]{1,2})?';
+      }
+      if (item.input === 'lookup' && input instanceof HTMLInputElement) input.placeholder = '填写名称，转到钉钉选档';
+      input.autocomplete = 'off';
+      input.oninput = () => {
+        if (input.value.trim()) notes.set(key, input.value.trim());
+        else notes.delete(key);
+      };
+      const control = label(title + (item.required ? '（钉钉必填）' : ''), input);
+      if (item.input === 'textarea') control.classList.add('application-field-wide');
+      controls.push(control);
+    }
+  }
+  if (controls.length) { grid.append(...controls); sheet.append(grid); }
+  if (reminders.length) sheet.append(node('p', '在钉钉核对或补充 · ' + reminders.join('、'), 'muted native-reminders'));
+  return controls.length || reminders.length ? sheet : undefined;
+}
+
+function copyRow(name: string, value: string) {
+  const row = node('div', undefined, 'native-copy');
+  const text = node('span', value);
+  const copy = button('复制', async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      copy.textContent = '已复制';
+      window.setTimeout(() => { copy.textContent = '复制'; }, 1800);
+    } catch {
+      window.getSelection()?.selectAllChildren(text);
+      copy.textContent = '请手动复制';
+    }
+  });
+  copy.setAttribute('aria-label', '复制' + name);
+  row.append(node('strong', name), copy, text);
+  return row;
+}
+
+function draftReference(draft: ApplicationDraft) {
+  const panel = applicationCard('草稿内容');
+  const fields = node('div', undefined, 'application-fields native-materials');
+  for (const field of draft.fields) {
+    const value = draft.values[field.name];
+    if (!value || !value.length || field.input === 'unavailable') continue;
+    if (field.trip && Array.isArray(value)) {
+      for (const [index, leg] of value.entries()) {
+        if (typeof leg !== 'object') continue;
+        const days = draft.tripReview?.durations[index];
+        const text = Object.entries(leg).map(([key, cell]) => key + ' · ' + formatValue(cell));
+        if (days) text.push('时长 · ' + days + ' 天');
+        if (text.length) fields.append(copyRow('第 ' + (index + 1) + ' 段行程', text.join('\n')));
+      }
+      if (draft.tripReview) fields.append(node('p', '钉钉核算共 ' + draft.tripReview.days + ' 天', 'application-total'));
+    } else if ((field.input === 'attachment' || field.input === 'image') && Array.isArray(value)) {
+      const names = (value as string[]).flatMap((id) => draft.fileNames?.[id] ?? []);
+      if (names.length) fields.append(node('p', field.name + '需在钉钉重新上传 · ' + names.join('、')));
+    } else fields.append(copyRow(field.name, formatValue(value)));
+  }
+  if (draft.pendingFileIds?.length) fields.append(node('p', '草稿有未分配文件，请在钉钉另行上传。'));
+  panel.append(fields);
+  return fields.childElementCount ? panel : undefined;
+}
+
 export async function showApplication(ref: string, target: HTMLElement): Promise<boolean> {
   if (!ref.startsWith(applicationPrefix)) return false;
+  const notes = new Map<string, string>();
+  let pendingEdits: Pick<ApplicationDraft, 'department' | 'values' | 'review'> | undefined;
+  const submitted = () => button('查看我发起的', () => openResource({ ref: submittedRef, title: '我发起的' }));
   const render = (draft: ApplicationDraft, editing = draft.phase !== 'ready' && !draft.tripReview
     && !(draft.leavePreview && (!draft.review || draft.review.source === 'template'))) => {
     const { revision } = draft;
     target.classList.add('application-view');
-    target.replaceChildren(applicationHeading(draft, !editing));
+    target.replaceChildren(applicationHeading(draft, !editing || draft.phase === 'external' || draft.phase === 'linked'));
+    if (draft.phase === 'linked') { notes.clear(); pendingEdits = undefined; }
     const feedback = node('p', draft.message, 'application-feedback receipt');
     feedback.setAttribute('role', 'status');
     target.append(feedback);
-    if (draft.phase === 'submitted' || draft.phase === 'uncertain' || draft.phase === 'submitting') {
+    if (draft.phase === 'linked' || draft.phase === 'submitted' || draft.phase === 'uncertain' || draft.phase === 'submitting') {
+      if (draft.phase === 'uncertain') {
+        const matches = node('div', undefined, 'application-matches');
+        for (const item of draft.candidates ?? []) {
+          matches.append(button(choiceTime(item.createdAt) + item.title + ' · ' + item.id,
+            () => openResource({ ref: 'dingtalk-oa://instances/' + item.id, title: item.title })));
+        }
+        target.append(matches, submitted());
+      }
       if (draft.phase === 'submitting') feedback.textContent = '正在提交到钉钉…';
       if (draft.instance) target.append(node('p', '钉钉单号 · ' + draft.instance.id),
         button('打开钉钉原单', () => openResource(draft.instance!)));
@@ -570,9 +765,59 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     const footer = node('footer', undefined, 'actions application-actions');
     const cancel = button('取消申请', async () => {
       await call('cancelApplication', { revision });
-      target.replaceChildren(node('h1', '已取消'), node('p', '临时表单已丢弃。', 'muted'));
+      pendingEdits = undefined;
+      notes.clear();
+      target.replaceChildren(node('h1', '已丢弃本地草稿'), node('p', '临时表单已丢弃。', 'muted'));
     }, 'application-cancel');
+    if (draft.phase === 'external') {
+      cancel.textContent = '丢弃本地草稿';
+      const check = async (selected?: string) => {
+        const prior = feedback.textContent;
+        feedback.textContent = '正在核对当前账号发起的申请…';
+        try {
+          const updated = await call<ApplicationDraft>('checkNativeApplication', { revision, ...(selected ? { selected } : {}) });
+          if (feedback.isConnected) render(updated);
+        } catch (error) {
+          feedback.textContent = error instanceof Error ? error.message : prior;
+        }
+      };
+      const checkCard = applicationCard('核对钉钉原单');
+      const identity = [draft.organization, draft.applicant, draft.departments.find((dept) => dept.id === draft.department)?.name].filter(Boolean);
+      checkCard.append(node('p', identity.join(' / ') + ' · ' + draft.template.title, 'muted'),
+        node('p', '请在钉钉提交后查询。只查本人打开表单后发起的同模板记录，关联不会再次提交。'));
+      const controls = node('div', undefined, 'actions');
+      controls.append(submitted(), button('查询钉钉原单', () => check(), 'primary'));
+      checkCard.append(controls);
+      for (const item of draft.candidates ?? []) {
+        const row = node('div', undefined, 'native-match');
+        const link = button('确认关联此单', () => check(item.id));
+        link.disabled = true;
+        const inspect = button('打开原单核对', async () => {
+          await openResource({ ref: 'dingtalk-oa://instances/' + item.id, title: item.title });
+          link.disabled = false;
+        });
+        row.append(node('span', choiceTime(item.createdAt) + item.title + ' · ' + item.id), inspect, link);
+        checkCard.append(row);
+      }
+      const panels = node('div', undefined, 'application-body');
+      panels.append(checkCard);
+      const reference = draftReference(draft);
+      const materials = materialSheet(nativeFields(draft.fields), notes, true);
+      if (reference) panels.append(reference);
+      if (materials) panels.append(materials);
+      footer.append(cancel, button('我未在钉钉提交，重新核对', async () => {
+        const resumed = await call<ApplicationDraft>('resumeApplication', { revision });
+        render({ ...resumed, ...(pendingEdits?.review ? { review: pendingEdits.review } : {}) }, true);
+        pendingEdits = undefined;
+      }));
+      target.append(panels, footer);
+      return;
+    }
     const preview = async (values: ApplicationValues, department: string, people: Record<string, string[]>, overtime?: unknown) => {
+      if (notes.size) {
+        feedback.textContent = '已填写专用字段，请打开钉钉原表单完成申请。若无需填写，请清空填写参考后再预览。';
+        return;
+      }
       feedback.textContent = '';
       try {
         render(await call<ApplicationDraft>('previewApplication', { revision, values: JSON.stringify(values), department,
@@ -593,6 +838,41 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     grid.append(body, aside);
     target.append(grid);
     footer.append(cancel);
+    let readEdits: (() => typeof pendingEdits) | undefined;
+    const native = nativeFields(draft.fields);
+    const blocked = blockingFields(draft.fields);
+    const hasTrip = native.some((field) => field.trip);
+    if (native.length) {
+      const open = button('打开钉钉原表单', async () => {
+        // 入口核验期间保持当前编辑内容不变，避免与预览、确认并发。
+        const invalid = body.querySelector<HTMLInputElement>('.native-materials input:invalid');
+        if (invalid) { invalid.reportValidity(); return; }
+        const edits = readEdits?.();
+        grid.inert = footer.inert = true;
+        feedback.textContent = '正在核对钉钉表单入口…';
+        const { url, paused } = await call<{ url: string; paused: ApplicationDraft }>('nativeApplicationForm',
+          { revision, ...(edits ? { values: JSON.stringify(edits.values), department: edits.department } : {}) })
+          .finally(() => { grid.inert = footer.inert = false; feedback.textContent = draft.message ?? ''; });
+        if (!open.isConnected) return;
+        pendingEdits = edits;
+        render(paused);
+        window.scrollTo(0, 0);
+        if (new URL(url).origin !== 'https://aflow.dingtalk.com') throw new Error('钉钉表单地址无效。');
+        const result = await window.workStudio.command('shell', 'native', 'openExternal', { url });
+        if (!result.ok) throw new Error(result.error.message + '。请恢复草稿后重试。');
+      }, blocked.length || draft.tripReview ? 'primary' : '');
+      const tip = applicationCard(blocked.length || hasTrip ? '在钉钉完成申请' : '需在钉钉填写的选填项');
+      tip.classList.add('application-native');
+      const hints = [...new Set(native.map(nativeHint))];
+      tip.append(...hints.map((hint) => node('p', hint)),
+        node('p', '请核对钉钉登录身份 · ' + [draft.organization, draft.applicant].filter(Boolean).join(' / '), 'muted'),
+        node('p', '仅打开空白模板，草稿内容和附件不会自动带入。', 'muted'));
+      if (blocked.length) {
+        footer.append(open);
+        tip.classList.add('application-native-required');
+      } else tip.append(open);
+      aside.append(tip);
+    }
     if (!editing && (draft.phase === 'ready' || draft.leavePreview || draft.tripReview)) {
       const trip = draft.tripReview;
       const heading = trip ? '核对出差申请' : draft.phase === 'ready' ? '核对后提交' : '核对请假信息';
@@ -682,7 +962,7 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
           aside.append(reminderCard);
         }
       }
-      const optional = draft.fields.filter((field) => field.input === 'unavailable' && !field.required);
+      const optional = native.filter((field) => field.input === 'unavailable' && !field.required);
       if (optional.length) card.append(node('p', '未随单提交的选填字段 · ' + optional.map(({ name }) => name).join('、'), 'muted'));
       const back = button('返回修改', async () => {
         render(draft, true);
@@ -782,14 +1062,17 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
       update();
       aside.append(summary);
     }
-    const blocked = blockingFields(draft.fields);
-    if (blocked.length) feedback.textContent = '请在钉钉完成这些必填字段 · ' + blocked.map(({ name }) => name).join('、');
+    const materials = materialSheet(native, notes, false);
+    if (materials) body.append(materials);
+    if (blocked.length && !feedback.textContent) feedback.textContent = '此申请需在钉钉完成。下方内容仅供起草。';
     const confirmOvertime = draft.overtimePreview && showOvertime(body, draft.overtimePreview);
     if (draft.attendanceReview?.type === 'goout') showAttendanceReview(body, draft.attendanceReview);
     const hasOvertime = draft.fields.some((field) => field.input === 'overtime');
     const route = draft.review ? appendRoute(aside, draft, editing) : [];
+    const readPeople = () => Object.fromEntries(route.map(({ key, input }) => [key, split(input.value)]));
+    if (native.length) readEdits = () => ({ department: department.value, values: collectValues(fields),
+      review: draft.review && { ...draft.review, people: readPeople() } });
     if (!blocked.length) {
-      const readPeople = () => Object.fromEntries(route.map(({ key, input }) => [key, split(input.value)]));
       if (hasOvertime && confirmOvertime) {
         footer.append(button('重新计算时长', () => preview(collectValues(fields), department.value, readPeople())));
       }
@@ -833,7 +1116,7 @@ function appendRoute(target: HTMLElement, draft: ApplicationDraft, edit = false)
     }
     const input = textControl(value, 'text');
     input.placeholder = '填写钉钉姓名，多人用顿号隔开';
-    section.append(label(name, input, required));
+    section.append(searchable(name, input, required, 'person', true));
     return [{ key, input }];
   });
   target.append(section);

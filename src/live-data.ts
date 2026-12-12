@@ -1,7 +1,8 @@
 import { object, type DingTalkReader } from './dws.js';
 import { approvalReadDenied, approvalReadUnconfirmed, needsDingTalkReauthorization } from './dingtalk-read-status.js';
+import { displayField, masked, visibleFiles, type Field } from './approval-values.js';
 
-export type Field = { label: string; value: string };
+export type { Field };
 export type Pending = {
   id: string; title: string; createdAt?: number; applicant?: string; status?: string;
   template?: string; summaryFields?: Field[];
@@ -31,22 +32,23 @@ export function records(value: unknown, depth = 0): Record<string, unknown>[] {
 const instanceKeys = ['processInstanceId', 'process_instance_id', 'instanceId', 'processInstanceIdStr'];
 const accountPart = /^[A-Za-z0-9_-]{1,160}$/;
 const shanghaiDate = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
-const employeeApprovalSources = ['list-pending', 'list-submitted', 'list-executed', 'list-cc'] as const;
+export const employeeApprovalSources = ['list-pending', 'list-submitted', 'list-executed', 'list-cc'] as const;
 
 export async function currentApprovalAccount(client: Pick<DingTalkReader, 'account'>) {
-  const { authenticated, corp_id, user_id } = await client.account();
+  const { authenticated, corp_id, user_id, corp_name } = await client.account();
   if (authenticated !== true || typeof corp_id !== 'string' || typeof user_id !== 'string'
     || !accountPart.test(corp_id) || !accountPart.test(user_id)) {
     throw new Error('请先连接钉钉并选择组织。');
   }
-  return { profile: corp_id + ':' + user_id, id: user_id };
+  return { profile: corp_id + ':' + user_id, id: user_id, corpName: typeof corp_name === 'string' ? corp_name : '' };
 }
 
 export async function readEmployeeApproval(client: Pick<DingTalkReader, 'detail' | 'list'>, profile: string, id: string) {
   // The per-user detail lookup can return unrelated orders. Use its metadata only to narrow the employee-list queries.
   const payload = await client.detail(id, profile);
   const detail = object(payload.result);
-  if (detail?.processInstanceId !== id) throw new Error(approvalReadDenied);
+  if (payload.ok === false || payload.success === false || detail?.processInstanceId !== id ||
+      (detail.corpId !== undefined && detail.corpId !== profile.split(':')[0])) throw new Error(approvalReadDenied);
   const created = valueAt(detail, ['createTime']);
   const timestamp = created && /^\d{13}$/.test(created) ? Number(created) : Date.parse(created ?? '');
   const day = Number.isFinite(timestamp) ? shanghaiDate.format(timestamp) : undefined;
@@ -61,7 +63,7 @@ export async function readEmployeeApproval(client: Pick<DingTalkReader, 'detail'
       if (response.success === false || response.ok === false || !Array.isArray(result?.values)) break;
       for (const value of result.values) {
         const row = object(value);
-        if (row && valueAt(row, instanceKeys) === id) return row;
+        if (row && valueAt(row, instanceKeys) === id && (row.corpId === undefined || row.corpId === profile.split(':')[0])) return row;
       }
       if (result.hasMore === false || (response.success === true && result.hasMore === undefined && !result.values.length)) return;
       if (result.hasMore !== true || !result.values.length) break;
@@ -233,7 +235,8 @@ function leaveFields(row: Record<string, unknown>): Field[] {
 }
 
 export function approvalDetail(payload: unknown, pending: Pending): Detail {
-  const list = records(payload);
+  const root = object(object(payload)?.result) ?? object(payload);
+  const list = root?.processInstanceId ? [root] : records(payload);
   const own = list.find((row) => Array.isArray(row.formValueVOS) || Array.isArray(row.formComponentValues) || Array.isArray(row.formValues))
     ?? list.find((row) => valueAt(row, instanceKeys) === pending.id && valueAt(row, ['title', 'status']));
   if (!own) throw new Error('暂不识别钉钉返回的审批详情格式。');
@@ -248,17 +251,16 @@ export function approvalDetail(payload: unknown, pending: Pending): Detail {
       if (!row) continue;
       const type = row.componentType ?? row.componentName;
       if (type === 'TextNote') continue;
-      if (type === 'DDHolidayField') {
-        fields.push(...leaveFields(row));
-        continue;
+      if (type === 'DDHolidayField' && !masked(row)) {
+        const leave = leaveFields(row);
+        if (leave.length) { fields.push(...leave); continue; }
       }
-      const label = valueAt(row, ['name', 'label', 'title']);
-      const value = valueAt(row, ['value', 'displayValue']);
-      if (label && value && !/^[\s]*[{\[]/.test(value)) fields.push({ label, value });
+      const field = displayField(row);
+      if (field) fields.push(field);
     }
   }
   const attachments = new Map<string, FileRecord>();
-  for (const row of records(own)) {
+  for (const row of visibleFiles(own)) {
     const id = valueAt(row, ['fileId', 'file_id', 'fileIdStr']);
     const name = valueAt(row, ['fileName', 'file_name', 'name']);
     if (!id || !name || attachments.has(id)) continue;

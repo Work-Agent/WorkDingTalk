@@ -13,16 +13,8 @@
   </head>
   <body data-view="today">
     <header class="topbar">
-      <div class="topbar-main">
-        <div class="brand">
-          <span class="brand-mark">日</span>
-          <div>
-            <h1 class="brand-title">待办任务清单</h1>
-            <p id="subtitle" class="subtitle">正在读取…</p>
-          </div>
-        </div>
-        <div id="chips" class="chips"></div>
-      </div>
+      <h1 class="brand-title">今日日清</h1>
+      <div id="chips" class="chips"></div>
       <div class="topbar-actions">
         <button
           id="copy-today"
@@ -63,7 +55,7 @@
       </nav>
       <div id="search-wrap" class="search-wrap" hidden>
         <input
-          id="search"
+          id="search" name="search" aria-label="搜索待办和会议"
           class="input search"
           type="search"
           placeholder="搜索标题、发件人、内容…"
@@ -71,6 +63,7 @@
       </div>
     </div>
 
+    <p id="subtitle" class="subtitle" role="status">正在读取…</p>
     <main class="workspace">
       <section id="task-list" class="list" aria-live="polite"></section>
       <div id="detail-mask" class="detail-mask" hidden>
@@ -78,6 +71,6 @@
       </div>
     </main>
 
-    <div id="toast" class="toast" hidden></div>
+    <div id="toast" class="toast" role="status" hidden></div>
   </body>
 </html>

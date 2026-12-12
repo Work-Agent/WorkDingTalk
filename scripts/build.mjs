@@ -73,7 +73,7 @@ await Promise.all([
   }),
   live ? writeFile(join(dist, 'index.html'), approval ? liveHtml.replaceAll('只读', '真实') : test ? liveHtml.replaceAll('只读', '联调') : liveHtml)
     : copyFile(join(root, 'page', 'index.html'), join(dist, 'index.html')),
-  copyFile(join(root, 'page', 'page.css'), join(dist, 'page.css')),
+  build({ absWorkingDir: root, entryPoints: ['page/page.css'], bundle: true, outdir: dist, target: 'chrome125' }),
   writeFile(
     join(destination, 'package.json'),
     JSON.stringify({ name, version, type, description: approval ? '真实钉钉待办、批量审批和发起申请' : description, exports, workstudio }, null, 2) + '\n',

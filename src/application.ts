@@ -1,11 +1,12 @@
+import { verifyTravelEntry } from './application-native.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import type { PluginScope } from '@work-studio/sdk';
 import { normalizeTemplate } from './batch.js';
 import { DingTalkReader, object } from './dws.js';
-import { resolveOrganizationPerson } from './dingtalk-people.js';
-import { records } from './live-data.js';
-import { applicationPrefix, blockingFields, type ApplicationDraft, type ApplicationField, type ApplicationForm, type ApplicationOption,
+import { organizationChoices, resolveOrganizationPerson, verifyChoice, type OrganizationPerson } from './dingtalk-people.js';
+import { employeeApprovalSources, readEmployeeApproval, records } from './live-data.js';
+import { applicationPrefix, blockingFields, nativeFields, type ApplicationCandidate, type ApplicationChoice, type ApplicationDraft, type ApplicationField, type ApplicationForm, type ApplicationOption,
   type ApplicationRouteNode, type ApplicationTemplate, type ApplicationValue, type ApplicationValues, type AttendanceReview,
   type LeavePreview, type LeaveSuite } from './application-contract.js';
 import { overtimeArgs, overtimeConfirmation, overtimeWindow, packOvertime, readOvertimeQuote, readOvertimeRule,
@@ -32,6 +33,8 @@ type ApplicationFiles = {
 };
 type DraftEntry = { owner: string; expires: number; view: ApplicationDraft; expiryTimer?: NodeJS.Timeout;
   intent?: { request: Submission; stamp: string }; overtime?: OvertimeReview;
+  choices: Map<string, OrganizationPerson>;
+  externalAt?: number;
   files: Map<string, DraftFile>; fileVersion: number };
 
 const lifetime = 30 * 60_000;
@@ -50,17 +53,20 @@ class ApplicationClient extends DingTalkReader {
   self(profile: string) {
     return this.json(['contact', 'user', 'get-self', '--profile', profile]);
   }
-  searchPerson(profile: string, name: string) {
-    return this.json(['aisearch', 'person', '--query', name, '--dimension', 'name', '--profile', profile]);
+  searchPerson(profile: string, name: string, dimension = 'name') {
+    return this.json(['aisearch', 'person', '--query', name, '--dimension', dimension, '--profile', profile]);
   }
   person(profile: string, id: string) {
     return this.json(['contact', 'user', 'get', '--ids', id, '--profile', profile]);
   }
   instance(profile: string, id: string) {
-    return this.json(['oa', 'approval', 'detail', '--instance-id', id, '--profile', profile]);
+    return this.detail(id, profile);
   }
-  attendanceForms(profile: string, type: 'overtime' | 'leave' | 'travel' | 'repair-check') {
+  attendanceForms(profile: string, type: 'overtime' | 'leave' | 'travel' | 'repair-check' | 'out') {
     return this.json(['attendance', '+get-approve-template', '--type', type, '--profile', profile]);
+  }
+  contractForms(profile: string) {
+    return this.json(['contract', 'process-templates', '--profile', profile]);
   }
   leaveProcess(profile: string, code: string) {
     return this.json(['oa', 'approval', 'template', 'detail', '--process-code', code, '--profile', profile]);
@@ -112,7 +118,7 @@ class ApplicationClient extends DingTalkReader {
   }
 }
 
-type Client = Pick<ApplicationClient, 'account' | 'forms' | 'schema' | 'self' | 'searchPerson' | 'person' | 'forecast' | 'create' | 'instance' | 'attendanceForms' | 'overtimeRule' | 'calculateAttendanceDuration'
+type Client = Pick<ApplicationClient, 'detail' | 'list' | 'account' | 'forms' | 'schema' | 'self' | 'searchPerson' | 'person' | 'forecast' | 'create' | 'instance' | 'contractForms' | 'attendanceForms' | 'overtimeRule' | 'calculateAttendanceDuration'
   | 'leaveTypes' | 'calculateLeave' | 'checkLeave' | 'leaveProcess' | 'department' | 'labelMembers' | 'supplyPlans' | 'checkSupply' | 'checkTravelers'>;
 
 function catalogTemplate(value: unknown): ApplicationTemplate {
@@ -148,8 +154,13 @@ function matchingDepartment(departments: ApplicationOption[], name: string): App
   return choices[0]!;
 }
 
-function routeFrom(response: unknown) {
+function routeFrom(response: unknown, owner: Account, code: string) {
   const result = records(response).find((row) => row.forecastSuccess === true && Array.isArray(row.workflowActivityRuleVOs));
+  if (result && ((result.userId !== undefined && result.userId !== owner.userId)
+    || (result.corpId !== undefined && result.corpId !== owner.corpId)
+    || (result.processCode !== undefined && result.processCode !== code))) {
+    throw new Error('审批路径与当前组织、发起人或模板不一致，请重新核对。');
+  }
   const rows = result?.workflowActivityRuleVOs as unknown[] | undefined;
   if (!rows?.length) throw new Error('钉钉未返回成功的流程预测。');
   const nodes: ApplicationRouteNode[] = [];
@@ -196,7 +207,6 @@ function routeFrom(response: unknown) {
 export function makeApplications(client: Client, created: (item: NonNullable<ApplicationDraft['instance']>) => void,
   fileAccess?: ApplicationFiles) {
   const drafts = new Map<string, DraftEntry>();
-  let catalog: { owner: string; until: number; templates: Promise<ApplicationTemplate[]> } | undefined;
   const departmentChoices = new Map<string, string>();
 
   async function account(): Promise<Account> {
@@ -227,20 +237,10 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     throw new Error('钉钉模板列表未读完，请重新读取。');
   }
 
-  function getCatalog(owner: Account) {
-    if (catalog?.owner === owner.profile && catalog.until > Date.now()) return catalog.templates;
-    const templates = readCatalog(owner).catch((error) => {
-      if (catalog?.templates === templates) catalog = undefined;
-      throw error;
-    });
-    catalog = { owner: owner.profile, until: Date.now() + 60_000, templates };
-    return templates;
-  }
-
   async function formFor(owner: Account, code: string, includeLeaveTypes = true): Promise<ApplicationForm> {
     if (!validCode.test(code)) throw new Error('请从钉钉返回的可用模板中选择。');
-    const template = (await getCatalog(owner)).find((item) => item.code === code);
-    if (!template) throw new Error('该模板不在当前账号的钉钉发起列表。公司报销请走「用友OA协同」。');
+    const template = (await readCatalog(owner)).find((item) => item.code === code);
+    if (!template) throw new Error('该模板不在当前账号的钉钉发起列表，请刷新并核对发起权限。');
     const [employeeResponse, schemaResponse] = await Promise.all([
       client.self(owner.profile), client.schema(owner.profile, code),
     ]);
@@ -252,7 +252,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     const fields = formFields(schema.content);
     const leave = fields.find(({input}) => input === 'leave')?.leave;
     const types = leave && includeLeaveTypes ? (await availableLeave(owner, leave)).map(({ option }) => option) : undefined;
-    return { template, applicant: employee.name, departments: employee.departments,
+    return { template, applicant: employee.name, organization: owner.corpName, departments: employee.departments,
       department: employee.departments.some((item) => item.id === previous) ? previous! : employee.defaultDepartment,
       fields, ...(types ? { leaveTypes: types } : {}) };
   }
@@ -334,37 +334,56 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     return { id, name: file.name, targets };
   }
 
-  async function resolvePerson(owner: Account, applicant: string, name: string): Promise<string> {
-    if (name === applicant || name === '本人' || name === '我') return owner.userId;
-    return resolveOrganizationPerson(client, owner, name);
+  async function resolvePerson(owner: Account, view: ApplicationDraft, name: string) {
+    if (name === '本人' || name === '我') return { id: owner.userId, name: view.applicant };
+    const choice = draftFor(view.ref, owner).choices.get(name);
+    if (choice) return verifyChoice(client, owner, choice);
+    if (name === view.applicant || name.includes('【')) throw new Error('请点「选人」核对同名员工，如指定自己请填写「本人」。');
+    return { id: await resolveOrganizationPerson(client, owner, name), name };
   }
 
-  async function wireValues(owner: Account, form: ApplicationForm, fields: ApplicationField[], values: ApplicationValues,
+  async function personIds(owner: Account, view: ApplicationDraft, names: string[]) {
+    const ids = (await Promise.all(names.map((name) => resolvePerson(owner, view, name)))).map(({ id }) => id);
+    if (new Set(ids).size !== ids.length) throw new Error('同一人员重复出现，请核对所选人员。');
+    return ids;
+  }
+
+  // 详情返回单号不代表员工可见。同一次核对内去重，预览、确认和上传后分别重新核验。
+  async function checkRelations(owner: Account, fields: ApplicationField[], values: ApplicationValues) {
+    const ids = new Set<string>();
+    function collect(columns: ApplicationField[], row: ApplicationValues) {
+      for (const field of columns) {
+        if (!Object.hasOwn(row, field.name)) continue;
+        const value = row[field.name];
+        if (field.input === 'related' && typeof value === 'string') ids.add(value);
+        if (field.input === 'table' && field.children && Array.isArray(value)) {
+          for (const item of value) if (typeof item === 'object') collect(field.children, item);
+        }
+      }
+    }
+    collect(fields, values);
+    for (const id of ids) await readEmployeeApproval(client, owner.profile, id);
+  }
+
+  async function wireValues(owner: Account, view: ApplicationDraft, form: ApplicationForm, fields: ApplicationField[], values: ApplicationValues,
     fileValues: ReadonlyMap<string, string>): Promise<WireValue[]> {
     const wire = async (field: ApplicationField, value: ApplicationValue): Promise<string> => {
-      if (field.input === 'person') return JSON.stringify(await Promise.all((value as string[])
-        .map((name) => resolvePerson(owner, form.applicant, name))));
+      if (field.input === 'person') return JSON.stringify(await personIds(owner, view, value as string[]));
       if (field.input === 'department') {
         const resolve = (name: string) => matchingDepartment(form.departments, name).id;
         return Array.isArray(value) ? JSON.stringify((value as string[]).map(resolve)) : resolve(value);
       }
       if (field.input === 'table') return JSON.stringify(await Promise.all((value as Array<Record<string, string | string[]>>)
-        .map((row) => wireValues(owner, form, field.children!, row, fileValues))));
+        .map((row) => wireValues(owner, view, form, field.children!, row, fileValues))));
       if (isFileField(field)) return fileValues.get(field.name)!;
-      if (field.input === 'related') {
-        const detail = object((await client.instance(owner.profile, value as string)).result);
-        if (detail?.processInstanceId !== value) throw new Error('无法核验关联审批单「' + value + '」。');
-      }
       return typeof value === 'string' ? value : JSON.stringify(value);
     };
     return Promise.all(fields.filter(({ name, input, trip }) => !trip && !['overtime', 'leave', 'goout', 'repair'].includes(input)
       && Object.hasOwn(values, name)).filter((field) => !isFileField(field) || fileValues.has(field.name)).map(async (field) => ({
-      ...(field.tripControl ? { id: field.tripControl.id } : {}), name: field.name, value: await wire(field, values[field.name]!),
+      ...(field.component ? { id: field.component.id, name: field.component.label }
+        : field.tripControl ? { id: field.tripControl.id, name: field.name } : { name: field.name }),
+      value: await wire(field, values[field.name]!),
     })));
-  }
-
-  function fillIdentity(value: string, applicant: string) {
-    return value === '我' || value === '本人' ? applicant : value;
   }
 
   async function availableLeave(owner: Account, suite: LeaveSuite) {
@@ -396,11 +415,12 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     if (blockingFields(current.fields).length) throw new Error('这份申请含需要在钉钉处理的必填字段。');
     const dept = matchingDepartment(current.departments, view.department);
     const values = checkValues(current.fields, view.values, true);
+    await checkRelations(owner, current.fields, values);
     const selections = fileSelections(current.fields.filter(isFileField), values, files);
     const fileValues = new Map(selections.flatMap(({ field, selected }) =>
       selected.length && selected.every((file) => file.receipt !== undefined)
         ? [[field.name, JSON.stringify(selected.map(({ receipt }) => receipt))] as const] : []));
-    const formComponentValues = await wireValues(owner, current, current.fields, values, fileValues);
+    const formComponentValues = await wireValues(owner, view, current, current.fields, values, fileValues);
     const tripFields = current.fields.filter((field) => field.trip);
     if (tripFields.length > 1) throw new Error('当前钉钉模板有多个商旅行程控件，无法核对。');
     const trip = tripFields[0] && await tripPreview(tripFields[0], values,
@@ -430,7 +450,8 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     let goout: ReturnType<typeof gooutReview> | undefined;
     if (attendance?.goout) {
       const range = gooutRequest(values[attendance.name] as string[], attendance.goout);
-      const travelers = await Promise.all(range.travelers.map(async (name) => ({ id: await resolvePerson(owner, current.applicant, name), name })));
+      const travelers = await Promise.all(range.travelers.map((name) => resolvePerson(owner, view, name)));
+      if (new Set(travelers.map(({ id }) => id)).size !== travelers.length) throw new Error('同行人重复，请重新核对。');
       if (travelers.length) {
         const checked = await client.checkTravelers(owner.profile, range.startArg, range.endArg, travelers.map(({id}) => id), range.unit === 'hour');
         const result = object(object(checked.data ?? checked.result ?? checked)?.value ?? checked.data ?? checked.result ?? checked);
@@ -469,7 +490,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
           return object(row?.workflowActor)?.actorType === 'approver' || row?.activityType === 'target_approval';
         })) throw new Error('钉钉未返回可核对的审批人。');
       }
-      route = routeFrom(forecast);
+      route = routeFrom(forecast, owner, request.processCode);
     } catch (error) {
       if (!leave || !leaveField) {
         if (tripReview) return { tripReview, message: '行程时长已由钉钉核算，审批路径尚未核对。' };
@@ -504,7 +525,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       if (!Array.isArray(entry) || entry.length > 20 || !entry.every((cell) => typeof cell === 'string' && cell.trim() && cell.length <= 100)) {
         throw new Error('「' + node.name + '」的处理人格式无效。');
       }
-      return [node.key, [...new Set(entry.map((cell: string) => fillIdentity(cell.trim(), current.applicant)))]];
+      return [node.key, [...new Set(entry.map((cell: string) => cell.trim()))]];
     }));
     const missing = route.nodes.some((node) => node.required && !people[node.key]?.length);
     const review = { lines: route.lines, nodes: route.nodes, people };
@@ -512,7 +533,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     if (route.nodes.length) {
       try {
         request.targetSelectActioners = (await Promise.all(route.nodes.map(async ({ key }) => ({
-          actionerKey: key, actionerStaffIds: await Promise.all(people[key]!.map((name) => resolvePerson(owner, current.applicant, name))),
+          actionerKey: key, actionerStaffIds: await personIds(owner, view, people[key]!),
         })))).filter(({ actionerStaffIds }) => actionerStaffIds.length);
       } catch (error) {
         return { review, leavePreview, attendanceReview, message: error instanceof Error ? error.message : '无法核验自选处理人。' };
@@ -520,7 +541,8 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     }
     // The forecast accepts the itinerary fields, while native submission also needs merchant city records.
     if (tripReview) return { review, tripReview };
-    const stableRequest = { ...request, formComponentValues: formComponentValues.filter(({ name }) => !fileValues.has(name)).map((field) =>
+    const stableRequest = { ...request, formComponentValues: formComponentValues.filter(({ id, name }) => !selections.some(({ field }) =>
+      field.component ? field.component.id === id : field.name === name)).map((field) =>
       field === leave?.wire || field.id === attendance?.goout?.duration.id && goout
         ? { id: field.id, name: field.name, value: field.value } : field) };
     const stamp = JSON.stringify([stableRequest, dept.name, route.stamps, review.people, overtime?.rule.stamp,
@@ -591,7 +613,121 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     return { key, rule, quote, wire };
   }
 
+  // 仅使用员工列表的顶层行，不能将摘要内嵌的其他单号作为可见审批。
+  async function employeePage(owner: Account, source: typeof employeeApprovalSources[number], query: string, code?: string) {
+    const response = await client.list(source, query, 1, undefined, {
+      profile: owner.profile, ...(code ? { processCode: code, originatorId: owner.userId } : {}),
+    });
+    const values = object(response.result)?.values;
+    if (response.success === false || response.ok === false || !Array.isArray(values)) throw new Error('钉钉未返回可核对的审批列表。');
+    return values.slice(0, 20).flatMap((item): ApplicationCandidate[] => {
+      const row = object(item);
+      if (!row || typeof row.processInstanceId !== 'string' || !validIdentity.test(row.processInstanceId)) return [];
+      if (code && ((row.originatorId ?? row.originatorUserId ?? row.originatorUserid) !== owner.userId ||
+        (row.processCode !== undefined && row.processCode !== code) || (row.corpId !== undefined && row.corpId !== owner.corpId))) return [];
+      const title = [row.title ?? row.processInstanceTitle, row.originatorName].filter((value) => typeof value === 'string').join(' · ');
+      const timestamp = String(row.processCreateTime ?? row.createTime ?? '');
+      return [{ id: row.processInstanceId, title: title || '审批单', createdAt: /^\d{13}$/.test(timestamp) ? Number(timestamp) : undefined }];
+    });
+  }
+
+  async function reconcile(owner: Account, view: ApplicationDraft, attemptedAt: number) {
+    try {
+      if ((await account()).profile !== owner.profile) return;
+      const rows = await employeePage(owner, 'list-submitted', '', view.template.code);
+      if ((await account()).profile !== owner.profile) return;
+      const end = Date.now() + 60_000;
+      return rows.filter(({ createdAt }) => createdAt && createdAt >= attemptedAt - 60_000 && createdAt <= end);
+    } catch { return; }
+  }
+
+  async function nativeCandidates(owner: Account, entry: DraftEntry) {
+    const since = entry.externalAt;
+    if (!since) throw new Error('请先打开钉钉原表单。');
+    const rows = await employeePage(owner, 'list-submitted', '', entry.view.template.code);
+    const end = Date.now() + 60_000;
+    return rows.filter(({ createdAt }) => createdAt !== undefined && createdAt >= since && createdAt <= end);
+  }
+
   return {
+    async checkNative(ref: string, revision: unknown, selected?: string) {
+      const owner = await account();
+      const entry = draftFor(ref, owner);
+      draftChange(entry, revision, ['external']);
+      const check = (current: Account) => {
+        if (draftFor(ref, current) !== entry) throw new Error('申请已变化，请重新打开。');
+        draftChange(entry, revision, ['external']);
+      };
+      const matches = async (id: string) => {
+        const payload = await client.instance(owner.profile, id);
+        const detail = object(payload.result);
+        return payload.success !== false && payload.ok !== false && detail?.processInstanceId === id &&
+          detail.processCode === entry.view.template.code && (detail.originatorUserid ?? detail.originatorUserId) === owner.userId &&
+          (detail.corpId === undefined || detail.corpId === owner.corpId);
+      };
+      const recent = await nativeCandidates(owner, entry);
+      check(await account());
+      if (selected === undefined) {
+        // 员工列表通常不带模板编码，展示候选前从本人可见的详情核实。
+        const candidates: ApplicationCandidate[] = [];
+        for (const row of recent) {
+          if (await matches(row.id)) candidates.push(row);
+          check(await account());
+        }
+        entry.view = { ...entry.view, candidates, message: candidates.length
+          ? '找到打开表单后本人发起的同模板申请。请逐一打开原单核对，再选择对应单据。'
+          : '暂未查到对应申请。钉钉记录可能有延迟，请稍后再查，避免重复提交。' };
+        return entry.view;
+      }
+      const item = recent.find(({ id }) => id === selected);
+      if (!item || !entry.view.candidates?.some(({ id }) => id === selected)) throw new Error('请重新查询并核对原单。');
+      if (!await matches(item.id)) throw new Error('原单的模板、组织或发起人无法核实，未关联。');
+      check(await account());
+      const instance = { id: item.id, ref: 'dingtalk-oa://instances/' + item.id, title: item.title };
+      entry.view = { ...entry.view, phase: 'linked', revision: entry.view.revision + 1, instance, candidates: undefined,
+        message: '已关联你核对的钉钉原单。本地草稿已停用，审批状态以原单为准。' };
+      await discardFiles(entry);
+      created(instance);
+      return entry.view;
+    },
+    async lookup(ref: string, type: string, query: string) {
+      const owner = await account();
+      const entry = draftFor(ref, owner);
+      const { revision } = entry.view;
+      draftChange(entry, revision, ['editing', 'ready']);
+      if (!query || query.length > 80 || /[\u0000-\u001f]/.test(query)) throw new Error('请填写 1 至 80 个字的搜索内容。');
+      const check = async () => {
+        if (draftFor(ref, await account()) !== entry) throw new Error('请重新打开表单。');
+        draftChange(entry, revision, ['editing', 'ready']);
+      };
+      if (type === 'related') {
+        const pages = await Promise.allSettled(employeeApprovalSources.map((source) => employeePage(owner, source, query)));
+        await check();
+        const results = new Map<string, ApplicationChoice>();
+        for (const page of pages) if (page.status === 'fulfilled') {
+          for (const row of page.value) results.set(row.id, { value: row.id, label: row.title + ' · ' + row.id, createdAt: row.createdAt });
+        }
+        if (pages.every((page) => page.status === 'rejected')) throw new Error('无法读取当前账号的审批列表。');
+        return { choices: [...results.values()].sort((a, b) => (b.createdAt ?? 0) - (a.createdAt ?? 0)),
+          message: pages.some((page) => page.status === 'rejected') ? '部分列表查询失败，仅显示已查到的审批。' : '每个员工审批列表最多显示前 20 条。' };
+      }
+      if (type !== 'person') throw new Error('未知的查询类型。');
+      const people = await organizationChoices(client, owner, query);
+      await check();
+      const choices = people.map((person) => {
+        const department = person.departments.join('/') || '部门未提供';
+        const suffix = person.id.slice(-6);
+        const name = person.name.slice(0, 32);
+        const base = (name + '【' + department.slice(0, 24) + ' · ' + suffix).replace(/[、,，]/g, '/');
+        let value = base + '】';
+        for (let i = 2; entry.choices.has(value) && JSON.stringify(entry.choices.get(value)) !== JSON.stringify(person); i++) {
+          value = base + ' · ' + i + '】';
+        }
+        entry.choices.set(value, person);
+        return { value, label: [person.name, department, person.organization, '员工号尾号 ' + suffix, value !== base + '】' ? value : ''].filter(Boolean).join(' · ') };
+      });
+      return { choices, message: '仅显示已核验的本组织员工，最多 16 人。' };
+    },
     async list(query: string) {
       const normalized = normalizeTemplate(query);
       const owner = await account();
@@ -600,18 +736,72 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
         : /^(外出|公出)(申请)?$/.test(normalized) ? 'travel' : /^(补卡|补打卡)(申请)?$/.test(normalized) ? 'repair-check' : undefined;
       if (attendanceType) {
         const result = records(await client.attendanceForms(owner.profile, attendanceType));
+        const visible = await readCatalog(owner);
         return { templates: result.flatMap((item) => {
           if (typeof item.formName !== 'string' || (normalized.startsWith('法定') && !item.formName.includes('法定节假日加班')) ||
-            typeof item.processCode !== 'string' || !validCode.test(item.processCode)) return [];
+            typeof item.processCode !== 'string' || !validCode.test(item.processCode) ||
+            !visible.some(({ code, title }) => code === item.processCode && title === item.formName)) return [];
           return [{ code: item.processCode, title: item.formName, category: '考勤' }];
         }) };
       }
-      const all = await getCatalog(owner);
+      const all = await readCatalog(owner);
       if (separateReimbursement.test(normalized)) return { templates: [], message: '公司报销走「用友OA协同」，用友报销表单尚未接入。' };
       const exact = all.filter((item) => normalizeTemplate(item.title) === normalized);
       return { templates: exact.length ? exact : all.filter((item) => normalizeTemplate(item.title + item.category).includes(normalized)) };
     },
     async form(code: string) { return formFor(await account(), code); },
+    async nativeForm(ref: string, revision: unknown, raw?: unknown, department?: string) {
+      const owner = await account();
+      const entry = draftFor(ref, owner);
+      draftChange(entry, revision, ['editing', 'ready']);
+      const fileVersion = entry.fileVersion;
+      const { code, title } = entry.view.template;
+      const current = await formFor(owner, code, false);
+      if (current.applicant !== entry.view.applicant || current.template.title !== title || JSON.stringify(current.fields) !== JSON.stringify(entry.view.fields)) {
+        throw new Error('钉钉模板已变化，请重新选择。');
+      }
+      const dept = department ?? entry.view.department;
+      if (dept) matchingDepartment(current.departments, dept);
+      const values = raw === undefined ? entry.view.values : checkValues(current.fields, raw);
+      fileSelections(current.fields.filter(isFileField), values, entry.files);
+      const fields = nativeFields(current.fields);
+      if (!fields.length) throw new Error('当前表单没有需要转到钉钉填写的控件。');
+      // 固定使用钉钉 PC 审批页，链接仅含组织和模板标识。
+      const url = new URL('https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm');
+      url.searchParams.set('corpid', owner.corpId);
+      url.hash = '/custom/?processCode=' + code + '&selectKey=';
+      if (fields.some(({ suiteType }) => suiteType === 'open.com.dd.suite.icontract' || suiteType === 'open.com.dd.suite.seal')) {
+        const templates = records((await client.contractForms(owner.profile)).result);
+        if (!templates.some((item) => item.processCode === code && item.pcUrl === url.href)) {
+          throw new Error('无法确认当前账号的合同或用印入口，请在钉钉核对权限。');
+        }
+      }
+      if (fields.some(({ trip }) => trip)) {
+        const templates = records(await client.attendanceForms(owner.profile, 'out'));
+        if (!templates.some((item) => item.processCode === code && item.formName === title &&
+          verifyTravelEntry(item.submitUrl, owner.corpId, code))) {
+          throw new Error('当前账号的商旅模板已变化，请在钉钉核对。');
+        }
+      }
+      if (draftFor(ref, await account()) !== entry) throw new Error('申请已变化，请重新打开。');
+      draftChange(entry, revision, ['editing', 'ready']);
+      if (fileVersion !== entry.fileVersion) throw new Error('文件选择已变化，请重新核对。');
+      entry.intent = undefined;
+      entry.externalAt = Date.now();
+      const edited = raw !== undefined;
+      entry.view = { ...entry.view, values, department: dept, phase: 'external', revision: entry.view.revision + 1,
+        ...(edited ? { tripReview: undefined, review: undefined } : {}), candidates: undefined,
+        message: '本地提交已暂停。请核对钉钉身份，在原表单填写并提交，再回到这里查找原单。' };
+      return { url: url.href, paused: entry.view };
+    },
+    async resume(ref: string, revision: unknown) {
+      const entry = draftFor(ref, await account());
+      draftChange(entry, revision, ['external']);
+      entry.externalAt = undefined;
+      entry.view = { ...entry.view, phase: 'editing', candidates: undefined, tripReview: undefined, review: undefined,
+        revision: entry.view.revision + 1, message: '请重新核对表单及审批路径。' };
+      return entry.view;
+    },
     async clearDrafts() {
       await Promise.all([...drafts].filter(([, entry]) => entry.view.phase !== 'submitting')
         .map(([ref, entry]) => discardDraft(ref, entry)));
@@ -633,7 +823,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       const ref = applicationPrefix + randomUUID();
       const view: ApplicationDraft = { ...form, ref, department: dept?.id ?? '', revision: 0, phase: 'editing', values,
         ...(requestedPeople ? { requestedPeople } : {}) };
-      const entry: DraftEntry = { owner: owner.profile, view, expires: Date.now() + lifetime, files: new Map(), fileVersion: 0 };
+      const entry: DraftEntry = { owner: owner.profile, view, expires: Date.now() + lifetime, choices: new Map(), files: new Map(), fileVersion: 0 };
       if (attachments) {
         if (!fileAccess) throw new Error('工作台暂未提供审批文件导入。');
         const fields = form.fields.filter(isFileField);
@@ -745,7 +935,7 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
     },
     async cancel(ref: string, revision: unknown) {
       const entry = draftFor(ref, await account());
-      draftChange(entry, revision, ['editing', 'ready']);
+      draftChange(entry, revision, ['editing', 'ready', 'external']);
       await discardDraft(ref, entry);
       return { cancelled: true };
     },
@@ -756,10 +946,11 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
       const intent = entry.intent!;
       entry.intent = undefined;
       entry.view = { ...entry.view, phase: 'submitting' };
-      let attempted = false;
+      let attemptedAt: number | undefined;
       try {
         const checked = await verify(owner, entry.view, entry.view.review?.people, entry.files, entry.overtime);
         if (!checked.intent || checked.intent.stamp !== intent.stamp) throw new Error('表单或审批路径已变化，请返回重新核对。');
+        if ((await account()).profile !== owner.profile) throw new Error('钉钉账号已切换，请重新发起。');
         let submission = checked.intent.request;
         let uploaded = false;
         for (const { field, selected } of fileSelections(entry.view.fields.filter(isFileField), entry.view.values, entry.files)) {
@@ -788,7 +979,8 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
           }
           submission = final.intent.request;
         }
-        attempted = true;
+        if (uploaded && (await account()).profile !== owner.profile) throw new Error('钉钉账号已切换，请重新发起。');
+        attemptedAt = Date.now();
         const result = await client.create(owner.profile, submission);
         const id = typeof result.result === 'string' ? result.result : String(object(result.result)?.processInstanceId ?? '');
         if ((result.success !== true && result.ok !== true) || !validIdentity.test(id)) {
@@ -802,10 +994,16 @@ export function makeApplications(client: Client, created: (item: NonNullable<App
         entry.view = { ...entry.view, phase: 'submitted', instance, message: checkedInstance
           ? '已提交并在钉钉查到原单。' : '钉钉已返回单号，详情暂未回查，请打开原单核对。' };
       } catch (error) {
-        entry.view = { ...entry.view, phase: attempted ? 'uncertain' : 'editing',
-          message: error instanceof Error ? error.message : '提交结果待核对。' };
+        if (attemptedAt !== undefined) {
+          const candidates = await reconcile(owner, entry.view, attemptedAt);
+          const result = !candidates ? '暂时无法查询「我发起的」。' : candidates.length
+            ? '找到时间接近的同模板申请，请打开原单核对。' : '「我发起的」暂未查到相符申请，请稍后核对。';
+          entry.view = { ...entry.view, phase: 'uncertain', candidates, message: '提交结果未确认。' + result + '请勿重复提交。' };
+        } else {
+          entry.view = { ...entry.view, phase: 'editing', message: error instanceof Error ? error.message : '请重新核对。' };
+        }
       }
-      if (attempted) await discardFiles(entry);
+      if (attemptedAt !== undefined) await discardFiles(entry);
       entry.view.revision++;
       cleanExpired();
       return entry.view;
