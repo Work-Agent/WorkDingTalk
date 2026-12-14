@@ -52,11 +52,12 @@ function makeDate(
 ): string | null {
   if (month < 1 || month > 12 || day < 1 || day > 31) return null;
   if (hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
-  const date = new Date(year, month - 1, day, hour, minute, 0);
-  if (Number.isNaN(date.getTime())) return null;
+  const wall = Date.UTC(year, month - 1, day, hour, minute, 0);
+  const probe = new Date(wall);
+  if (Number.isNaN(probe.getTime())) return null;
   // 日期不存在的（如 2 月 30 日）会在构造时进位，这里挡掉。
-  if (date.getMonth() !== month - 1 || date.getDate() !== day) return null;
-  return date.toISOString();
+  if (probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return null;
+  return new Date(fromWall(wall, SHANGHAI)).toISOString();
 }
 
 function shiftYear(iso: string, receivedIso: string | null): string {
@@ -65,16 +66,15 @@ function shiftYear(iso: string, receivedIso: string | null): string {
   if (Number.isNaN(received.getTime())) return iso;
   // 「6 月 5 日」这类不带年份的写法：早于收件时间一天以上，视为下一年。
   if (date.getTime() < received.getTime() - 24 * 60 * 60 * 1000) {
-    date.setFullYear(date.getFullYear() + 1);
+    const wall = new Date(wallClockMs(date.getTime(), SHANGHAI));
+    wall.setUTCFullYear(wall.getUTCFullYear() + 1);
+    date.setTime(fromWall(wall.getTime(), SHANGHAI));
   }
   return date.toISOString();
 }
 
 function parseStart(text: string, receivedIso: string | null): string | null {
-  const received = receivedIso ? new Date(receivedIso) : new Date();
-  const receivedYear = Number.isNaN(received.getTime())
-    ? new Date().getFullYear()
-    : received.getFullYear();
+  const receivedYear = zonedDate(receivedIso).year;
 
   // 2026年6月5日 14:00 / 2026-06-05 14:00 / 2026/6/5 14:00
   const full =
@@ -117,8 +117,7 @@ function parseStart(text: string, receivedIso: string | null): string | null {
       text,
     );
   if (dayish) {
-    const base = new Date(received);
-    if (Number.isNaN(base.getTime())) base.setTime(Date.now());
+    const base = zonedDate(receivedIso);
     const offset =
       dayish[1] === '后天'
         ? 2
@@ -128,14 +127,16 @@ function parseStart(text: string, receivedIso: string | null): string | null {
     let hour = Number(dayish[3]);
     if (dayish[2] === '下午' || dayish[2] === '晚上')
       hour += hour < 12 ? 12 : 0;
-    const iso = makeDate(
-      base.getFullYear(),
-      base.getMonth() + 1,
-      base.getDate() + offset,
-      hour,
-      Number(dayish[4]),
-    );
-    if (iso) return iso;
+    if (hour <= 23) {
+      const wall = Date.UTC(
+        base.year,
+        base.month - 1,
+        base.day + offset,
+        hour,
+        Number(dayish[4]),
+      );
+      return new Date(fromWall(wall, SHANGHAI)).toISOString();
+    }
   }
 
   // For Monday from 11:00 to 12:00 AM KSA / tomorrow 11:00 AM
@@ -144,8 +145,9 @@ function parseStart(text: string, receivedIso: string | null): string | null {
       text,
     );
   if (weekday) {
-    const base = new Date(received);
-    if (Number.isNaN(base.getTime())) base.setTime(Date.now());
+    const base = zonedDate(receivedIso);
+    const parsedReceived = receivedIso ? Date.parse(receivedIso) : Number.NaN;
+    const receivedMs = Number.isNaN(parsedReceived) ? Date.now() : parsedReceived;
     const label = weekday[1]!.toLowerCase();
     let dayOffset = 0;
     if (label === 'tomorrow') dayOffset = 1;
@@ -159,7 +161,7 @@ function parseStart(text: string, receivedIso: string | null): string | null {
         'friday',
         'saturday',
       ];
-      dayOffset = (names.indexOf(label) - base.getDay() + 7) % 7;
+      dayOffset = (names.indexOf(label) - base.weekday + 7) % 7;
     }
     let hour = Number(weekday[2]);
     const period = (weekday[4] ?? '').toUpperCase();
@@ -173,9 +175,9 @@ function parseStart(text: string, receivedIso: string | null): string | null {
     if (/(KSA|Riyadh|UTC\+?3)/i.test(tail)) {
       // 沙特时间（UTC+3）换算成绝对时刻。
       const utc = Date.UTC(
-        base.getFullYear(),
-        base.getMonth(),
-        base.getDate() + dayOffset,
+        base.year,
+        base.month - 1,
+        base.day + dayOffset,
         hour - 3,
         Number(weekday[3]),
         0,
@@ -183,16 +185,16 @@ function parseStart(text: string, receivedIso: string | null): string | null {
       iso = new Date(utc).toISOString();
     } else {
       iso = makeDate(
-        base.getFullYear(),
-        base.getMonth() + 1,
-        base.getDate() + dayOffset,
+        base.year,
+        base.month,
+        base.day + dayOffset,
         hour,
         Number(weekday[3]),
       );
     }
     if (iso) {
       // 当天但时刻已过：按下一周同一时间处理。
-      if (new Date(iso).getTime() - base.getTime() < -60 * 60 * 1000) {
+      if (new Date(iso).getTime() - receivedMs < -60 * 60 * 1000) {
         iso = new Date(new Date(iso).getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
       }
       return iso;
@@ -304,6 +306,36 @@ function wallClockMs(ms: number, zone: string): number {
   );
 }
 
+/** 业务时区：没有时区信息的墙上时间一律按上海时间解释，与宿主机时区无关。 */
+const SHANGHAI = 'Asia/Shanghai';
+
+/** 把某时区的墙上时间换算成绝对时刻。 */
+function fromWall(wall: number, zone: string): number {
+  let guess = wall;
+  for (let i = 0; i < 2; i += 1) {
+    guess = wall - (wallClockMs(guess, zone) - guess);
+  }
+  return guess;
+}
+
+/** 绝对时刻在上海日历里的年月日与星期。 */
+function zonedDate(iso: string | null): {
+  year: number;
+  month: number;
+  day: number;
+  weekday: number;
+} {
+  const parsed = iso ? Date.parse(iso) : Number.NaN;
+  const wall = wallClockMs(Number.isNaN(parsed) ? Date.now() : parsed, SHANGHAI);
+  const date = new Date(wall);
+  return {
+    year: date.getUTCFullYear(),
+    month: date.getUTCMonth() + 1,
+    day: date.getUTCDate(),
+    weekday: date.getUTCDay(),
+  };
+}
+
 /** 把 `20261215T143000` 这类墙上时间按 TZID 换算成绝对时刻。 */
 function icsInstant(raw: string, tzid: string | null): string | null {
   const match =
@@ -320,16 +352,12 @@ function icsInstant(raw: string, tzid: string | null): string | null {
     0,
   );
   if (match[7]) return new Date(wall).toISOString();
-  const zone = tzid?.trim();
-  if (!zone) return new Date(wall).toISOString();
+  // 无 TZID 的 floating time 按业务时区（上海）解释，不能跟着宿主机时区走。
+  const zone = tzid?.trim() || SHANGHAI;
   try {
-    let guess = wall;
-    for (let i = 0; i < 2; i += 1) {
-      guess = wall - (wallClockMs(guess, zone) - guess);
-    }
-    return new Date(guess).toISOString();
+    return new Date(fromWall(wall, zone)).toISOString();
   } catch {
-    return new Date(wall).toISOString();
+    return new Date(fromWall(wall, SHANGHAI)).toISOString();
   }
 }
 
