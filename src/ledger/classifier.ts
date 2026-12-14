@@ -116,7 +116,7 @@ function heuristic(
       needsAction: true,
       taskType: 'MEETING',
       kind: 'meeting',
-      title,
+      title: meeting.title ?? title,
       summary,
       priority: 'high',
       dueAt: meeting.startAt,

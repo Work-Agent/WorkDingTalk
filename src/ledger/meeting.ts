@@ -1,13 +1,22 @@
 /**
  * 会议邀请识别与时间解析（纯本地正则）。
  *
- * 邮件插件只给正文纯文本，拿不到 .ics 内容，所以时间只能从正文里读。
+ * 正文是纯文本；.ics 只在两种情况可见：正文里粘贴的 iCalendar 文本，
+ * 或用户已保存到附件的 .ics 文件（有可读 ref）。未保存的附件字节拿不到。
  * 识别到邀请但没有解析出时间时，依然算会议待办，只是不排「会前提醒」。
  */
 export interface MeetingInfo {
   isInvite: boolean;
   /** 会议开始时间（ISO）；识别不到时为 null。 */
   startAt: string | null;
+  /** 会议标题：优先 .ics SUMMARY，其次正文「会议主题/主题」，最后回退邮件主题。 */
+  title: string | null;
+}
+
+export interface IcsMeeting {
+  title: string | null;
+  startAt: string | null;
+  location: string | null;
 }
 
 const INVITE =
@@ -242,20 +251,181 @@ function stripMailHeaders(text: string): string {
     .join('\n');
 }
 
+
+const ICS_HINT = /BEGIN:(?:VCALENDAR|VEVENT)/i;
+
+/** 把 .ics 的带参数属性行折叠成一行：`DTSTART;TZID=Asia/Shanghai:20261215T143000`。 */
+function icsProperty(
+  lines: string[],
+  name: string,
+): { value: string; params: string } | null {
+  const prefix = name.toUpperCase();
+  for (const line of lines) {
+    const upper = line.toUpperCase();
+    if (!upper.startsWith(prefix)) continue;
+    const next = upper[prefix.length];
+    if (next !== ':' && next !== ';') continue;
+    const colon = line.indexOf(':');
+    if (colon < 0) continue;
+    return { value: line.slice(colon + 1), params: line.slice(prefix.length, colon) };
+  }
+  return null;
+}
+
+function unescapeIcs(value: string): string {
+  return value
+    .replace(/\\n/gi, '\n')
+    .replace(/\\,/g, ',')
+    .replace(/\\;/g, ';')
+    .replace(/\\\\/g, '\\')
+    .trim();
+}
+
+function wallClockMs(ms: number, zone: string): number {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: zone,
+    hour12: false,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  }).formatToParts(new Date(ms));
+  const value = (type: string) =>
+    Number(parts.find((part) => part.type === type)?.value ?? 0);
+  return Date.UTC(
+    value('year'),
+    value('month') - 1,
+    value('day'),
+    value('hour'),
+    value('minute'),
+    value('second'),
+  );
+}
+
+/** 把 `20261215T143000` 这类墙上时间按 TZID 换算成绝对时刻。 */
+function icsInstant(raw: string, tzid: string | null): string | null {
+  const match =
+    /^(\d{4})(\d{2})(\d{2})(?:T(\d{2})(\d{2})(\d{2})?)?(Z)?$/i.exec(raw.trim());
+  if (!match) return null;
+  // 全天事件（没有 T 时刻）不参与会前提醒。
+  if (!match[4]) return null;
+  const wall = Date.UTC(
+    Number(match[1]),
+    Number(match[2]) - 1,
+    Number(match[3]),
+    Number(match[4]),
+    Number(match[5]),
+    0,
+  );
+  if (match[7]) return new Date(wall).toISOString();
+  const zone = tzid?.trim();
+  if (!zone) return new Date(wall).toISOString();
+  try {
+    let guess = wall;
+    for (let i = 0; i < 2; i += 1) {
+      guess = wall - (wallClockMs(guess, zone) - guess);
+    }
+    return new Date(guess).toISOString();
+  } catch {
+    return new Date(wall).toISOString();
+  }
+}
+
+/**
+ * 解析邮件里夹带的 iCalendar 文本（正文粘贴的 .ics 或已保存附件的文本）。
+ * 邮件插件只给正文纯文本，未保存的 .ics 附件拿不到内容，这里只覆盖文本形态。
+ */
+export function parseIcs(text: string): IcsMeeting | null {
+  if (!ICS_HINT.test(text)) return null;
+  const unfolded = text.replace(/\r?\n[ \t]/g, '').replace(/\r?\n/g, '\n');
+  // 邮件插件的纯文本会把换行折成空格：在属性名前补回换行。
+  const repaired = unfolded.replace(
+    /\s+(?=(?:BEGIN|END|SUMMARY|DTSTART|DTEND|LOCATION|DESCRIPTION|UID|ORGANIZER|ATTENDEE|RECURRENCE-ID|RRULE|EXDATE)[;:=])/gi,
+    '\n',
+  );
+  const lines = repaired.split('\n').map((line) => line.trim());
+  const start = icsProperty(lines, 'DTSTART');
+  const summary = icsProperty(lines, 'SUMMARY');
+  const location = icsProperty(lines, 'LOCATION');
+  const tzid = start?.params.match(/TZID=([^;]+)/i)?.[1] ?? null;
+  return {
+    title: summary ? unescapeIcs(summary.value) || null : null,
+    startAt: start ? icsInstant(start.value, tzid) : null,
+    location: location ? unescapeIcs(location.value) || null : null,
+  };
+}
+
+const FORWARD_PREFIX =
+  /^(?:(?:回复|答复|转发|转寄|回覆|Re|RE|Fwd|FWD|FW|Aw|SV)\s*[:：]\s*)+/;
+
+/** 去掉转发/回复前缀，得到干净的邮件主题。 */
+export function cleanMailSubject(subject: string): string {
+  return subject.replace(FORWARD_PREFIX, '').trim();
+}
+
+function tidyTitle(value: string): string | null {
+  const title = value
+    .replace(/^[「“"'《【\[]+/, '')
+    .replace(/[」”"'》】\]]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!title) return null;
+  if (title.length > 80) return null;
+  if (/https?:\/\//i.test(title)) return null;
+  if (/^(?:会议|meeting|invitation|invite|邀请)$/i.test(title)) return null;
+  return title;
+}
+
+/** 从正文抓会议标题；抓不到由调用方回退邮件主题。 */
+export function extractMeetingTitle(
+  body: string,
+  ics: IcsMeeting | null,
+): string | null {
+  if (ics?.title) return ics.title;
+  const lines = body.split(/\r?\n/).slice(0, 60);
+  const patterns: RegExp[] = [
+    /^\s*(?:会议主题|会议名称|会议标题|主题|标题)\s*[:：]\s*(.+?)\s*$/,
+    /^\s*(?:SUMMARY|Subject|Meeting|Title)\s*[:：]\s*(.+?)\s*$/i,
+    /邀请你(?:参加|出席|加入)\s*[「“"《【]?([^」”"》】\n]{2,80})/,
+    /邀请参加\s*[「“"《【]?([^」”"》】\n]{2,80})/,
+    /invite(?:s|d)?\s+you\s+to\s+(?:join\s+)?([^,\n]{2,80}?)(?:\s+(?:on|at|for)\b|$)/i,
+  ];
+  for (const pattern of patterns) {
+    for (const line of lines) {
+      const match = pattern.exec(line);
+      if (!match) continue;
+      const title = tidyTitle(match[1] ?? '');
+      if (title) return title;
+    }
+  }
+  return null;
+}
+
 export function extractMeeting(
   subject: string,
   text: string,
   receivedAt: string | null,
 ): MeetingInfo {
-  if (!subject && !text) return { isInvite: false, startAt: null };
-  if (EXCLUDE.test(subject) && !INVITE.test(subject)) {
-    return { isInvite: false, startAt: null };
+  if (!subject && !text) return { isInvite: false, startAt: null, title: null };
+  const body = stripMailHeaders(text);
+  const ics = parseIcs(text);
+  if (EXCLUDE.test(subject) && !INVITE.test(subject) && !ics) {
+    return { isInvite: false, startAt: null, title: null };
   }
-  const haystack = `${subject}\n${stripMailHeaders(text)}`;
+  const haystack = `${subject}\n${body}`;
   const invite =
     INVITE.test(haystack) ||
     CONFERENCE.test(haystack) ||
+    Boolean(ics) ||
     (/(邀请|出席|参加)/.test(haystack) && MEETING.test(haystack));
-  if (!invite) return { isInvite: false, startAt: null };
-  return { isInvite: true, startAt: parseStart(haystack, receivedAt) };
+  if (!invite) return { isInvite: false, startAt: null, title: null };
+  const title =
+    extractMeetingTitle(body, ics) ?? (cleanMailSubject(subject) || null);
+  return {
+    isInvite: true,
+    startAt: ics?.startAt ?? parseStart(haystack, receivedAt),
+    title,
+  };
 }

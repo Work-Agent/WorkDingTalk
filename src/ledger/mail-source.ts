@@ -5,6 +5,8 @@
  * 与助手、侧栏资源树用的是同一份实现。台账只维护「读到哪个 uid」的游标，
  * 避免重复判定。
  */
+import { readFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 import type { Item, Log, ResourceAccess } from '@work-studio/sdk';
 
 import {
@@ -47,6 +49,24 @@ function accountIdOf(ref: string): string {
 
 const UPGRADE_AT = 'mailUpgradeAt';
 
+/** 已保存到附件的 .ics（邮件插件给了 file:// ref）读成文本，交给会议识别解析。 */
+async function icsFromAttachments(item: Item | undefined): Promise<string> {
+  if (!item || !Array.isArray(item.attachments)) return '';
+  for (const raw of item.attachments) {
+    const att = raw as { name?: string; ref?: string; contentType?: string };
+    if (!att.ref?.startsWith('file://')) continue;
+    if (!/\.ics$/i.test(att.name ?? '') && !/calendar/i.test(att.contentType ?? '')) {
+      continue;
+    }
+    try {
+      return (await readFile(fileURLToPath(att.ref), 'utf8')).slice(0, 200_000);
+    } catch {
+      continue;
+    }
+  }
+  return '';
+}
+
 /**
  * 历史待办复核：邮件规则升级后（如新增英文邀请识别），把最近仍打开、
  * 由启发式判定为待办的邮件重新读一遍，识别为会议的升级成会议。
@@ -72,6 +92,8 @@ async function upgradeRecentTodos(deps: SyncDeps): Promise<void> {
     try {
       const full = await deps.access.read(task.externalRef!);
       body = full.map((item) => text(item.text)).find(Boolean) ?? '';
+      const ics = await icsFromAttachments(full[0]);
+      if (ics) body = `${body}\n${ics}`;
     } catch {
       continue;
     }
@@ -209,6 +231,8 @@ export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
           const full = await deps.access.read(entry.ref);
           const fetched = full.map((item) => text(item.text)).find(Boolean);
           if (fetched) body = fetched;
+          const ics = await icsFromAttachments(full[0]);
+          if (ics) body = `${body}\n${ics}`;
         } catch (error) {
           // 正文没读到就先停在这一封，下次同步重试，游标不越过它。
           result.failed += 1;
