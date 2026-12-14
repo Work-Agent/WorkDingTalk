@@ -1,9 +1,11 @@
+import { cellText, columnLimit, columnName, rowLimit, sheetWidth } from './attachment-sheet.js';
+import { openSlides } from './attachment-slides.js';
 import { getDocument, GlobalWorkerOptions } from 'pdfjs-dist';
 import mammoth from 'mammoth';
 import readXlsxFile, { type Sheet } from 'read-excel-file/universal';
 import type { AttachmentPosition } from './attachment-position.js';
 
-export type PreviewType = 'pdf' | 'word' | 'excel' | 'text' | 'image';
+export type PreviewType = 'pdf' | 'word' | 'slides' | 'excel' | 'text' | 'image';
 
 function element<K extends keyof HTMLElementTagNameMap>(tag: K, text?: string) {
   const node = document.createElement(tag);
@@ -15,6 +17,7 @@ export function previewType(name: string, mime = ''): PreviewType | undefined {
   const lower = name.toLowerCase();
   if (mime === 'application/pdf' || lower.endsWith('.pdf')) return 'pdf';
   if (lower.endsWith('.docx')) return 'word';
+  if (lower.endsWith('.pptx')) return 'slides';
   if (lower.endsWith('.xlsx')) return 'excel';
   if (/\.(jpe?g|png|gif|webp|bmp|avif)$/.test(lower)) return 'image';
   if (mime.startsWith('text/plain') || /\.(txt|md|csv|log)$/.test(lower)) return 'text';
@@ -103,32 +106,98 @@ async function showWord(target: HTMLElement, bytes: Uint8Array<ArrayBuffer>) {
   target.replaceChildren(article);
 }
 
-function cellText(value: Sheet['data'][number][number] | undefined) {
-  return value instanceof Date ? value.toISOString().slice(0, 10) : String(value ?? '');
+function pager(previous: string, next: string, move: (step: number) => void) {
+  const controls = element('div');
+  controls.className = 'actions attachment-pager';
+  const back = element('button', previous);
+  const forward = element('button', next);
+  back.type = forward.type = 'button';
+  back.onclick = () => move(-1);
+  forward.onclick = () => move(1);
+  const label = element('span');
+  label.setAttribute('role', 'status');
+  controls.append(back, label, forward);
+  return { controls, update(value: string, first: boolean, last: boolean) {
+    label.textContent = value;
+    back.disabled = first;
+    forward.disabled = last;
+    back.hidden = forward.hidden = first && last;
+  } };
 }
 
-function grid(sheet: Sheet, location?: number) {
-  const start = location === undefined ? 0 : Math.max(0, location - 3);
-  const rows = sheet.data.slice(start, start + (location === undefined ? 100 : 40));
-  if (!rows.length) return element('p', '该工作表没有内容。');
+function showSlides(target: HTMLElement, bytes: Uint8Array, page: number) {
+  const slides = openSlides(bytes);
+  const body = element('div');
+  body.className = 'attachment-slides';
+  const nav = pager('上一页', '下一页', step => show(page + step));
+  function show(index: number) {
+    try {
+      const slide = slides.read(index);
+      body.replaceChildren(element('p', slide.message), element('pre', slide.text));
+    } catch (error) {
+      if (!body.isConnected) throw error;
+      body.replaceChildren(element('p', error instanceof Error ? error.message : '此页无法读取。'));
+    }
+    page = index;
+    nav.update('第 ' + page + ' / ' + slides.pages + ' 页 · 正文', page === 1, page === slides.pages);
+  }
+  show(page);
+  target.replaceChildren(nav.controls, body);
+}
+
+function grid(sheet: Sheet, position?: AttachmentPosition) {
+  const width = sheetWidth(sheet);
+  const height = sheet.data.length;
+  if ((position?.row ?? 0) > height || (position?.column ?? 0) > width) throw new Error('引用超出当前工作表范围。');
+  if (!height || !width) return element('p', '该工作表没有内容。');
+  let top = Math.floor(((position?.row ?? 1) - 1) / rowLimit) * rowLimit;
+  let left = Math.floor(((position?.column ?? 1) - 1) / columnLimit) * columnLimit;
+  const panel = element('div');
   const display = element('div');
   display.className = 'attachment-sheet';
-  const table = element('table');
-  const columns = rows.reduce((max, row) => Math.max(max, row.length), 0);
-  for (const [index, cells] of rows.entries()) {
-    const row = element('tr');
-    if (index + start + 1 === location) {
-      row.className = 'attachment-cited-row';
-      row.setAttribute('aria-label', '引用原文第 ' + location + ' 行');
+  const rows = pager('上一组行', '下一组行', step => { top += step * rowLimit; show(); });
+  const columns = pager('上一组列', '下一组列', step => { left += step * columnLimit; show(); });
+  panel.append(rows.controls, columns.controls, display);
+  function show() {
+    const end = Math.min(height, top + rowLimit);
+    const right = Math.min(width, left + columnLimit);
+    rows.update('第 ' + (top + 1) + '–' + end + ' 行 / 共 ' + height + ' 行', !top, end === height);
+    columns.update(columnName(left + 1) + '–' + columnName(right) + ' 列 / 共 ' + width + ' 列', !left, right === width);
+    const table = element('table');
+    const header = table.createTHead().insertRow();
+    header.append(element('th', '行'));
+    for (let c = left; c < right; c++) header.append(element('th', columnName(c + 1)));
+    const body = table.createTBody();
+    let cited: HTMLElement | undefined;
+    for (let r = top; r < end; r++) {
+      const row = body.insertRow();
+      row.append(element('th', String(r + 1)));
+      if (position?.row === r + 1) {
+        row.className = 'attachment-cited-row';
+        row.setAttribute('aria-label', '引用原文第 ' + position.row + ' 行');
+        cited = row;
+      }
+      for (let c = left; c < right; c++) {
+        const cell = element('td', cellText(sheet.data[r]![c]));
+        if (position?.row === r + 1 && position.column === c + 1) {
+          cell.className = 'attachment-cited-cell';
+          cited = cell;
+        }
+        row.append(cell);
+      }
     }
-    for (let column = 0; column < Math.min(columns, 24); column++) row.append(element('td', cellText(cells[column])));
-    table.append(row);
+    display.replaceChildren(table);
+    display.scrollTop = display.scrollLeft = 0;
+    if (cited) requestAnimationFrame(() => {
+      if (!cited?.isConnected) return;
+      const rect = cited.getBoundingClientRect();
+      const parent = display.getBoundingClientRect();
+      display.scrollTop = rect.top - parent.top - display.clientHeight / 3;
+      display.scrollLeft = rect.left - parent.left - display.clientWidth / 3;
+    });
   }
-  display.append(table);
-  if (start || rows.length < sheet.data.length || columns > 24) {
-    display.append(element('p', `显示第 ${start + 1} 至 ${start + rows.length} 行${columns > 24 ? '、前 24 列' : ''}。`));
-  }
-  return display;
+  show();
+  return panel;
 }
 
 async function showExcel(target: HTMLElement, bytes: Uint8Array<ArrayBuffer>, position?: AttachmentPosition) {
@@ -143,15 +212,15 @@ async function showExcel(target: HTMLElement, bytes: Uint8Array<ArrayBuffer>, po
   const available = element('div');
   selection.onchange = () => available.replaceChildren(grid(sheets[Number(selection.value)]!));
   const sheet = sheets[initialSheet]!;
-  if (position?.row && position.row > sheet.data.length) throw new Error('引用行号超出当前工作表的范围。');
   target.replaceChildren(...(sheets.length > 1 ? [selection] : [element('p', sheet.sheet)]), available);
-  available.replaceChildren(grid(sheet, position?.row));
+  available.replaceChildren(grid(sheet, position));
 }
 
 export async function showAttachmentPreview(target: HTMLElement, name: string, mime: string, bytes: Uint8Array<ArrayBuffer>, position?: AttachmentPosition) {
   switch (previewType(name, mime)) {
     case 'pdf': await showPdf(target, bytes, position?.page ?? 1); break;
     case 'word': await showWord(target, bytes); break;
+    case 'slides': showSlides(target, bytes, position?.page ?? 1); break;
     case 'excel': await showExcel(target, bytes, position); break;
     case 'text': target.replaceChildren(element('pre', new TextDecoder().decode(bytes.slice(0, 200_000)))); break;
     case 'image': {

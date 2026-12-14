@@ -191,10 +191,10 @@ test('direct details, links and progress follow the current employee lists after
   assert.equal((await command('approvalProgress', input)).steps[0].assigneeIsApplicant, true);
   accessSource = undefined;
   await command('switchProfile', { profile: 'corp:employee' });
-  await assert.rejects(command('snapshot', input), /无权查看/);
-  await assert.rejects(command('resolveApprovalLink', { url }), /无权查看/);
+  await assert.rejects(command('snapshot', input), /无法核验/);
+  await assert.rejects(command('resolveApprovalLink', { url }), /无法核验/);
   await assert.rejects(command('approvalProgress', input), /无权查看/);
-  await assert.rejects(workstudio.resources.approvals.read(ref(id)), /无权查看/);
+  await assert.rejects(workstudio.resources.approvals.read(ref(id)), /无法核验/);
   unreadable = true;
   await assert.rejects(command('snapshot', input), /无法核验/);
   unreadable = false;
@@ -2646,4 +2646,110 @@ test('duration statistics use my completed instances, Shanghai dates, unique sam
   assert.equal(partial.count,2);
   switchAccount=true;
   await assert.rejects(overview.durations(7),/切换/);
+});
+
+const attachmentBundle = join(directory, 'attachment-checks.mjs');
+await build({ stdin: { contents: [
+  "export { readForDisplay } from './src/live-data.ts'",
+  "export { TemporaryDingTalkReadError } from './src/dws.ts'",
+  "export { openSlides } from './src/attachment-slides.ts'",
+  "export { sheetPart } from './src/attachment-sheet.ts'",
+  "export { attachmentPosition, parseAttachmentPosition } from './src/attachment-position.ts'",
+].join('\n'), resolveDir: process.cwd() }, outfile: attachmentBundle, bundle: true, format: 'esm', platform: 'node' });
+const { readForDisplay, TemporaryDingTalkReadError, openSlides, sheetPart, attachmentPosition, parseAttachmentPosition } =
+  await import(pathToFileURL(attachmentBundle).href);
+
+function attachmentReader() {
+  const row = { processInstanceId: 'order', corpId: 'org', status: 'RUNNING' };
+  const state = { user: 'owner', reads: 0, visible: true };
+  const client = {
+    async account() { return { authenticated: true, corp_id: 'org', user_id: state.user }; },
+    async detail(id, profile) {
+      assert.equal(profile, 'org:owner');
+      state.reads++;
+      return { result: { ...row, processInstanceId: id } };
+    },
+    async list(source, query, page, day, options) {
+      assert.equal(options.profile, 'org:owner');
+      return { result: { hasMore: false, values: state.visible && source === 'list-pending' ? [row] : [] } };
+    },
+  };
+  return { client, state, read: () => readForDisplay(client, 'org:owner', 'order') };
+}
+
+test('parallel attachment checks retry one empty list once and never reuse a completed permission check', async () => {
+  const { client, state, read } = attachmentReader();
+  const list = client.list;
+  client.list = (...args) => state.reads === 1 ? { result: { values: [], hasMore: false } } : list(...args);
+  const [first, second] = await Promise.all([read(), read()]);
+  assert.equal(first.detail.processInstanceId, 'order');
+  assert.equal(first, second);
+  assert.equal(state.reads, 2);
+  state.visible = false;
+  await assert.rejects(read(), /无法核验/);
+  assert.equal(state.reads, 4);
+});
+
+test('a temporary lookup can recover but denial, wrong identity and account switch never grant access', async () => {
+  const { client, state, read } = attachmentReader();
+  const detail = client.detail;
+  client.detail = async (...args) => {
+    if (!state.reads) { state.reads++; throw new TemporaryDingTalkReadError(); }
+    return detail(...args);
+  };
+  assert.equal((await read()).row.processInstanceId, 'order');
+  assert.equal(state.reads, 2);
+  for (const answer of [{ success: false }, { result: { processInstanceId: 'different' } },
+    { result: { processInstanceId: 'order', corpId: 'wrong' } }]) {
+    let count = 0;
+    client.detail = async () => { count++; return answer; };
+    await assert.rejects(read(), /无权查看/);
+    assert.equal(count, 1);
+  }
+  client.detail = async () => { state.user = 'other'; return { result: {} }; };
+  await assert.rejects(read(), /账号已切换/);
+});
+
+test('Excel parts cover all row and column blocks, long values and exact citation coordinates', () => {
+  const data = Array.from({length: 41}, (_, r) => Array.from({length: 47}, (_, c) => r * 47 + c));
+  const sheet = { sheet: '测试', data };
+  const all = [1,2,3,4].map(part => sheetPart(sheet, part, 16000));
+  assert.deepEqual(all.map(p => p.range), ['A1:X40','Y1:AU40','A41:X41','Y41:AU41']);
+  assert.equal(all.at(-1).more, false);
+  for (const part of all) {
+    const lines = part.text.split('\n');
+    for (const line of lines) {
+      const [n,...cells] = line.split('\t').map(Number);
+      assert.deepEqual(cells, data[n-1].slice(part.firstColumn-1, part.lastColumn));
+    }
+  }
+  const long = '甲'.repeat(15997) + '📎' + '乙'.repeat(500);
+  const input = { sheet: '大单元格', data: [[long, false, 0]] };
+  const blocks = Array.from({ length: sheetPart(input,1,16000).parts }, (_,i) => sheetPart(input,i+1,16000));
+  assert(blocks.every(b => b.text.length <= 16000));
+  assert.equal(blocks.filter(b => b.firstColumn === 1).map(b => b.text.slice(2)).join(''),long);
+  assert.equal(blocks.at(-1).text, '1\t0');
+  assert.equal(sheetPart({ sheet: '空表', data: [] }, 1, 16000).text, '');
+  assert.throws(() => sheetPart(sheet, 5, 16000), /段/);
+  const locator = attachmentPosition({ attachment:'dingtalk-oa:attachment:1', sheet:'测试', column:47, row:41 });
+  assert.equal(parseAttachmentPosition(locator).column,47);
+});
+
+test('PPTX uses slide order and joins runs without notes, skipped images or external resources becoming text', async () => {
+  const { zipSync, strToU8 } = await import('fflate');
+  const fixture = {
+    'ppt/presentation.xml': strToU8('<p:presentation xmlns:p="p" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><p:sldIdLst><p:sldId id="44" r:id="b"/><p:sldId id="45" r:id="a"/></p:sldIdLst></p:presentation>'),
+    'ppt/_rels/presentation.xml.rels': strToU8('<Relationships><Relationship Type="doc/slide" Id="a" Target="slides/slide1.xml"/><Relationship Type="doc/slide" Id="b" Target="/ppt/slides/slide2.xml"/></Relationships>'),
+    'ppt/slides/slide1.xml': strToU8('<slide/>'),
+    'ppt/slides/slide2.xml': strToU8('<slide xmlns:x="http://schemas.openxmlformats.org/drawingml/2006/main"><x:p><x:r><x:t>第一</x:t></x:r><x:r><x:t>页</x:t></x:r></x:p><x:p><x:fld><x:t>123</x:t></x:fld></x:p></slide>'),
+    'ppt/notesSlides/notesSlide1.xml': strToU8('<notes>不应展示</notes>'),
+  };
+  const deck = openSlides(zipSync(fixture));
+  assert.equal(deck.pages, 2);
+  assert.equal(deck.read(1).text,'第一页\n123');
+  assert.equal(deck.read(2).text,'');
+  assert.match(deck.read(2).message,/未提取/);
+  assert.throws(() => deck.read(3), /页码/);
+  assert.throws(() => openSlides(zipSync({ ...fixture, 'ppt/presentation.xml': strToU8('<!DOCTYPE x><x/>') })), /异常/);
+  assert.throws(() => openSlides(zipSync({ ...fixture, 'ppt/_rels/presentation.xml.rels':strToU8('<Relationships><Relationship Id="b" Type="doc/slide" TargetMode="External" Target="https://example.com/slide2.xml"/></Relationships>') })), /不一致/);
 });

@@ -254,7 +254,16 @@ main:has(.is-grouped) > .page-context:not(:has(.oa-account)) { display: none; }
 .attachment-pdf { margin-inline: auto; background: white; }
 .attachment-pager { justify-content: flex-start; align-items: center; }
 .attachment-word, .attachment-sheet { overflow: auto; margin-block: 8px; }
-.attachment-sheet { max-height: 440px; }
+.attachment-sheet { max-height: 440px; max-width: 100%; }
+.attachment-sheet th { position: sticky; background: var(--surface); }
+.attachment-sheet thead th { top: 0; z-index: 1; }
+.attachment-sheet th:first-child { left: 0; }
+.attachment-sheet thead th:first-child { z-index: 2; }
+.attachment-sheet td { white-space: pre-wrap; overflow-wrap: anywhere; }
+.attachment-sheet .attachment-cited-cell { outline: 2px solid var(--evidence-ink); outline-offset: -2px; }
+.attachment-preview .attachment-pager { flex-wrap: wrap; margin-block: 6px; }
+.attachment-slides pre { font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.7; }
+.attachment-slides p { color: var(--muted); margin-block: 8px; }
 .attachment-preview table { border-collapse: collapse; }
 .attachment-preview td, .attachment-preview th { border: 1px solid var(--line); padding: 4px 7px; vertical-align: top; min-width: 3em; }
 .attachment-preview h1 { font-size: 1.3em; }

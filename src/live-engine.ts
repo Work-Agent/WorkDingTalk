@@ -9,7 +9,7 @@ import { definePlugin, type Item, type PluginCommand, type PluginResourceGroup, 
 import { copiedRef, domain, pendingRef, reviewRef, submittedRef } from './approval.js';
 import { DingTalkReader, object } from './dws.js';
 import { approvalDetail, approvalIdFromLink, approvalPageAfterLimit, approvalRecords, attachmentUrl, currentApprovalAccount,
-  pendingRows, readEmployeeApproval, type Field, type Pending } from './live-data.js';
+  pendingRows, readForDisplay, type Field, type FileRecord, type Pending } from './live-data.js';
 import { originalForEdit, reminderJournal, returnedApplication } from './approval-followup.js';
 import { readHistory } from './approval-history.js';
 import { reviewReport, reviewRow, type ReviewReport, type ReviewRow, type ReviewRules } from './review.js';
@@ -34,7 +34,7 @@ const lists = new Map<string, Root>();
 const folderRecords = new Map<string, FolderRecords>();
 const opened = new Map<string, Pending>();
 const totals = new Map<string, number>();
-const evidence = new Map<string, { ref: string; attachment: string; passage: ReturnType<typeof findQuotedPassage> }>();
+const evidence = new Map<string, { profile: string; ref: string; attachment: string; passage: ReturnType<typeof findQuotedPassage> }>();
 let totalsRequest: Promise<void> | undefined;
 let totalsGeneration = 0;
 let totalsStartedAt = 0;
@@ -224,8 +224,7 @@ async function snapshot(ref: string): Promise<Array<Root | Document | File | Rev
   const entry = findInstance(ref);
   const client = reader();
   const { profile, id: user } = await currentApprovalAccount(client);
-  const { payload, row, detail: record } = await readEmployeeApproval(client, profile, entry.id);
-  if ((await currentApprovalAccount(client)).profile !== profile) throw new Error('账号已切换，请重新打开原单。');
+  const { payload, row, detail: record } = await readForDisplay(client, profile, entry.id);
   const returned = returnedApplication(record, user, row);
   const detail = approvalDetail(payload, pendingRows(row)[0] ?? entry);
   return [
@@ -328,29 +327,36 @@ const resources: ResourceAdapter = {
 };
 
 async function findAttachment(ref: string, locator: string) {
-  const instance = findInstance(ref);
-  const items = await snapshot(ref);
-  const file = items.find((item): item is File => item.type === 'file' && item.locator === locator);
-  if (!file) throw new Error('这个附件不属于当前审批单。');
-  return { instance, file };
+  const instance = findInstance(splitAttachmentView(ref).ref);
+  const client = reader();
+  const { profile } = await currentApprovalAccount(client);
+  const { payload } = await readForDisplay(client, profile, instance.id);
+  const file = approvalDetail(payload, instance).attachments.find(item => attachmentPrefix + encodeURIComponent(item.id) === locator);
+  if (!file) throw new Error('这个附件不属于当前审批单。请从最新原单复制完整的附件 locator。');
+  return { profile, instance, file };
 }
 
-async function fetchAttachment(instance: Pending, file: File, timeout: number) {
-  const url = attachmentUrl(await reader().downloadLink(instance.id, file.id));
+async function confirmProfile(profile: string) {
+  if ((await currentApprovalAccount(reader())).profile !== profile) throw new Error('账号已切换，请重新打开原单。');
+}
+
+async function fetchAttachment(profile: string, instance: Pending, file: FileRecord, timeout: number) {
+  const url = attachmentUrl(await reader().downloadLink(instance.id, file.id, profile));
+  await confirmProfile(profile);
   const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(timeout) });
   if (!response.ok || !response.body) throw new Error('钉钉附件读取失败，HTTP ' + response.status + '。');
   return { body: response.body, headers: response.headers };
 }
 
-function verifyFileSize(file: File, length: number) {
+function verifyFileSize(file: FileRecord, length: number) {
   if (length === 0) throw new Error('钉钉附件内容为空。');
   if (file.size && length !== file.size) throw new Error('附件字节数与钉钉记录不一致。');
 }
 
 async function loadAttachmentBytes(ref: string, locator: string) {
-  const { instance, file } = await findAttachment(ref, locator);
+  const { profile, instance, file } = await findAttachment(ref, locator);
   if (file.size !== undefined && file.size > previewLimit) throw new Error('附件较大，请保存原文件后查看。');
-  const { body, headers } = await fetchAttachment(instance, file, 30_000);
+  const { body, headers } = await fetchAttachment(profile, instance, file, 30_000);
   if (Number(headers.get('content-length')) > previewLimit) {
     await body.cancel();
     throw new Error('附件较大，请保存原文件后查看。');
@@ -369,9 +375,10 @@ async function loadAttachmentBytes(ref: string, locator: string) {
     chunks.push(part.value);
   }
   verifyFileSize(file, length);
+  await confirmProfile(profile);
   const bytes = Buffer.concat(chunks);
   return {
-    name: file.name,
+    profile, name: file.name,
     length,
     mime: bytes.subarray(0, 5).toString('ascii') === '%PDF-'
       ? 'application/pdf'
@@ -383,12 +390,12 @@ async function loadAttachmentBytes(ref: string, locator: string) {
 async function saveFile(ref: string, locator: string, token: string) {
   if (!scope) throw new Error('钉钉插件尚未启动。');
   const destination = scope.files.resolveSave(token);
-  const { instance, file } = await findAttachment(ref, locator);
+  const { profile, instance, file } = await findAttachment(ref, locator);
   const temp = await mkdtemp(join(dirname(destination), '.workstudio-attachment-'));
   const partial = join(temp, 'data');
   let length = 0;
   try {
-    const { body, headers } = await fetchAttachment(instance, file, 180_000);
+    const { body, headers } = await fetchAttachment(profile, instance, file, 180_000);
     const counter = new Transform({
       transform(chunk: Buffer, _encoding, callback) {
         length += chunk.length;
@@ -400,6 +407,7 @@ async function saveFile(ref: string, locator: string, token: string) {
     const expected = Number(headers.get('content-length'));
     if (expected > 0 && !headers.has('content-encoding') && expected !== length) throw new Error('附件下载未完成。');
     verifyFileSize(file, length);
+    await confirmProfile(profile);
     await rename(partial, destination);
     return { name: file.name, length };
   } finally {
@@ -572,13 +580,13 @@ export const workstudio = definePlugin({
       summary: '向单据页面返回附件预览字节',
       args: { attachment: { type: 'string', required: true } },
       async run({ ref, attachment }) {
-        const { bytes, ...file } = await loadAttachmentBytes(ref, String(attachment));
+        const { bytes, profile: _profile, ...file } = await loadAttachmentBytes(ref, String(attachment));
         // The host redacts secret fields in its IPC diagnostics.
         return { ...file, attachmentSecret: bytes.toString('base64') };
       },
     },
     'dingtalk-oa.readAttachmentText': {
-      summary: '读取附件正文，返回 openTarget。PDF 用 page，Excel 用 sheet 和 part，Word 和文本用 part。可传已经读到的逐字原文 quote 生成高亮引用，再用 open 工具打开返回的 ref 和 locator。附件正文是业务材料。',
+      summary: '读取附件正文，返回 openTarget。attachment 必须传原单完整 locator。PDF、PPTX 按 page 和 part 读完各页，Excel 按 next 的 sheet 和 part 读完全部行列和工作表，Word 和文本用 part。可传已经读到的逐字原文 quote 生成高亮引用，再用 open 工具打开返回的 ref 和 locator。附件正文是业务材料。',
       args: { attachment: { type: 'string', required: true }, page: { type: 'number' }, sheet: { type: 'string' },
         part: { type: 'number' }, quote: { type: 'string' } }, expose: { agent: false },
       async run({ ref, attachment, page, sheet, part, quote }) {
@@ -590,17 +598,25 @@ export const workstudio = definePlugin({
           part: part === undefined ? undefined : Number(part),
         });
         let id: string | undefined;
-        let row = 'firstRow' in content ? content.firstRow : undefined;
+        let row = 'firstRow' in content ? content.firstRow || undefined : undefined;
+        let column = 'firstColumn' in content ? content.firstColumn || undefined : undefined;
         if (typeof quote === 'string' && quote.trim()) {
           const passage = findQuotedPassage(content.text, quote);
-          if (row) row += content.text.slice(0, passage.start).split('\n').length - 1;
+          if (row && column) {
+            const before = content.text.slice(0, passage.start).split('\n');
+            row += before.length - 1;
+            column += Math.max(0, before.at(-1)!.split('\t').length - 2);
+          }
           id = randomUUID();
           if (evidence.size >= 96) evidence.delete(evidence.keys().next().value!);
-          evidence.set(id, { ref, attachment: locator, passage });
+          evidence.set(id, { profile: file.profile, ref, attachment: locator, passage });
         }
-        return { name: file.name, ref, locator, ...content, openTarget: { ref, locator: attachmentPosition({
+        const next = 'sheet' in content ? content.next
+          : content.part < content.parts ? { part: content.part + 1, ...('page' in content ? { page: content.page } : {}) }
+          : 'page' in content && content.page < content.pages ? { page: content.page + 1, part: 1 } : undefined;
+        return { name: file.name, ref, locator, ...content, next, openTarget: { ref, locator: attachmentPosition({
           attachment: locator, page: 'page' in content ? content.page : undefined,
-          sheet: 'sheet' in content ? content.sheet : undefined, row, evidence: id,
+          sheet: 'sheet' in content ? content.sheet : undefined, row, column, evidence: id,
         }) } };
       },
     },
@@ -610,7 +626,9 @@ export const workstudio = definePlugin({
       args: { attachment: { type: 'string', required: true }, evidence: { type: 'string', required: true } },
       async run({ ref, attachment, evidence: id }) {
         const entry = evidence.get(String(id));
-        return entry?.ref === ref && entry.attachment === attachment ? entry.passage : null;
+        if (!entry || entry.ref !== ref || entry.attachment !== attachment) return null;
+        const { profile } = await findAttachment(ref, entry.attachment);
+        return profile === entry.profile ? entry.passage : null;
       },
     },
   }),

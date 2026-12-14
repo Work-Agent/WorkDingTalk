@@ -63,7 +63,7 @@ export const workstudio = definePlugin({
         const roots = declared ? ('root' in declared ? [declared] : declared) : [];
         return roots.map((root) => root.root === pendingRef ? {
           ...root, label: '钉钉 · 待我审批',
-          summary: '用户要求整类待办通过时，用 prepareBatchApproval 生成一张确认单。单类传 template，多类用 templates 一次传所有明确指定的真实钉钉模板名（JSON 字符串数组），接着用 open 打开返回的 ref。实际提交由用户在中间确认。问结果时用 batchApprovalStatus。查具体申请人用 find 钉钉待办，查询结果独立于界面筛选。通过、拒绝、转交、退回、加签、撤销、评论、追加抄送和催办均用 open 打开原单，由用户按当前权限选择并确认。有钉钉审批链接时用 resolveApprovalLink。查看附件先 read 原单取得附件 locator，再用 readAttachmentText 读取正文。要给出并定位依据时，把已经读到的一段逐字原文作为 quote、用相同页或工作表段再次调用 readAttachmentText，再用 open 工具把返回的 openTarget.ref 和 openTarget.locator 原样传入。回复时标明文件名和页码或工作表行号。分类和注意事项可用 reviewPending。',
+          summary: '用户要求整类待办通过时，用 prepareBatchApproval 生成一张确认单。单类传 template，多类用 templates 一次传所有明确指定的真实钉钉模板名（JSON 字符串数组），接着用 open 打开返回的 ref。实际提交由用户在中间确认。问结果时用 batchApprovalStatus。查具体申请人用 find 钉钉待办，查询结果独立于界面筛选。通过、拒绝、转交、退回、加签、撤销、评论、追加抄送和催办均用 open 打开原单，由用户按当前权限选择并确认。有钉钉审批链接时用 resolveApprovalLink。审核附件先 read 原单，逐份把完整 locator（不能只传文件 ID）传给 readAttachmentText。按 next 继续，核对工作表列区间、页码及段号。未读完、提取失败、图片和图表未核实须明确列出，禁止把部分读取说成完整审核。要给出并定位依据时，把已经读到的一段逐字原文作为 quote、用相同页、工作表和段号再次调用 readAttachmentText，再用 open 工具把返回的 openTarget.ref 和 openTarget.locator 原样传入。回复时标明文件名和页码或工作表行号。分类和注意事项可用 reviewPending。',
           examples: [
             'ws dingtalk-oa/dingtalk-oa prepareBatchApproval dingtalk-oa://pending --template 补卡申请',
             `ws dingtalk-oa/dingtalk-oa prepareBatchApproval dingtalk-oa://pending --templates '["请假申请","外出","出差申请","加班"]'`,

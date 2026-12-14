@@ -1,3 +1,5 @@
+import { sheetPart } from './attachment-sheet.js';
+import { openSlides } from './attachment-slides.js';
 import { extname } from 'node:path';
 import mammoth from 'mammoth';
 import readXlsxFile from 'read-excel-file/universal';
@@ -32,6 +34,12 @@ export async function readAttachmentText(name: string, mime: string, bytes: Buff
         ...(text ? {} : { message: '这一页没有可提取的文字，可能是扫描页。请打开原附件查看。' }) };
     } finally { await pdf.loadingTask.destroy(); }
   }
+  if (extension === '.pptx') {
+    const page = options.page ?? 1;
+    const slides = openSlides(bytes);
+    const { text, message } = slides.read(page);
+    return { ...splitText(text, part), page, pages: slides.pages, message };
+  }
   if (extension === '.docx') {
     const content = await mammoth.extractRawText({ buffer: bytes });
     return splitText(content.value.trim(), part);
@@ -40,15 +48,12 @@ export async function readAttachmentText(name: string, mime: string, bytes: Buff
     const sheets = await readXlsxFile(bytes);
     const sheet = options.sheet ? sheets.find((entry) => entry.sheet === options.sheet) : sheets[0];
     if (!sheet) throw new Error('找不到可读取的工作表。');
-    const first = (part - 1) * 40 + 1;
-    if (first > Math.max(1, sheet.data.length)) throw new Error('该工作表没有这一段内容。');
-    const last = Math.min(sheet.data.length, first + 39);
-    const rows = sheet.data.slice(first - 1, last);
-    const columns = Math.min(24, rows.reduce((max, row) => Math.max(max, row.length), 0));
-    const lines = rows.map((row, index) => [index + first, ...row.slice(0, columns).map((value) =>
-      (value instanceof Date ? value.toISOString() : String(value ?? '')).replace(/[\t\r\n]+/g, ' ').slice(0, 200))].join('\t'));
-    return { text: lines.join('\n').slice(0, outputLimit), sheet: sheet.sheet, sheets: sheets.map((entry) => entry.sheet),
-      firstRow: first, lastRow: last, more: last < sheet.data.length, columns, limitedColumns: rows.some((row) => row.length > 24) };
+    const section = sheetPart(sheet, part, outputLimit);
+    const nextSheet = sheets[sheets.indexOf(sheet) + 1]?.sheet;
+    return { ...section, sheet: sheet.sheet, sheets: sheets.map(entry => entry.sheet),
+      ...(section.more ? { next: { sheet: sheet.sheet, part: part + 1 } }
+        : nextSheet ? { next: { sheet: nextSheet, part: 1 } } : {}),
+      message: section.rows ? '每行首项是原行号，其余为当前列区间的值。公式使用文件保存的结果。按 next 继续读取，直到最后一张工作表。' : '空工作表。' };
   }
   if (mime.startsWith('text/plain') || ['.txt', '.md', '.csv', '.log'].includes(extension)) {
     return splitText(bytes.toString('utf8'), part);

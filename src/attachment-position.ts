@@ -6,6 +6,7 @@ export type AttachmentPosition = {
   page?: number;
   sheet?: string;
   row?: number;
+  column?: number;
   evidence?: string;
 };
 
@@ -14,6 +15,7 @@ export function attachmentPosition(position: AttachmentPosition): string {
   if (position.page) query.set('page', String(position.page));
   if (position.sheet) query.set('sheet', position.sheet);
   if (position.row) query.set('row', String(position.row));
+  if (position.column) query.set('column', String(position.column));
   if (position.evidence) query.set('evidence', position.evidence);
   return query.size ? `${position.attachment}?${query}` : position.attachment;
 }
@@ -28,7 +30,7 @@ export function parseAttachmentPosition(locator: string | null): AttachmentPosit
     return Number.isSafeInteger(value) && value > 0 ? value : undefined;
   };
   return { attachment, page: number('page'), sheet: query.get('sheet') ?? undefined,
-    row: number('row'), evidence: query.get('evidence') ?? undefined };
+    row: number('row'), ...(number('column') ? { column: number('column') } : {}), evidence: query.get('evidence') ?? undefined };
 }
 
 export function attachmentViewRef(ref: string, locator: string): string {
