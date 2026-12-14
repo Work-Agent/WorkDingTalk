@@ -55,7 +55,7 @@ try {
     'listApplicationForms', 'applicationForm', 'prepareApplication',
     'tasks.list', 'tasks.add', 'tasks.setStatus', 'tasks.setType', 'tasks.instruction', 'today',
     'dws.status', 'dws.sync', 'note.today', 'note.add', 'note.toggleManual', 'note.write',
-    'sync', 'status', 'notify.test',
+    'sync', 'status', 'notify.test', 'notify.preview',
   ].map((action) => 'dingtalk-oa.' + action));
   for (const [name, command] of Object.entries(workstudio.commands)) {
     assert.equal(command.expose?.agent, agentCommands.delete(name), name);
