@@ -759,3 +759,11 @@ body[data-view="note"] .note-box { margin-inline: auto; }
 @media (max-width: 520px) {
   .follow-up-row .oa-open { display: none; }
 }
+
+.native-late { color: var(--warn); font-weight: 600; }
+.native-more { margin-inline-start: auto; }
+.native-detail { overflow-wrap: anywhere; }
+.native-detail p { white-space: pre-wrap; }
+.native-detail form { text-align: end; }
+body[data-view="native"] .task-meta { flex-wrap: wrap; }
+body[data-view="native"] .views { flex-wrap: wrap; }

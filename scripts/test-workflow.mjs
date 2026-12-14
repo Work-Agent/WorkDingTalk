@@ -1683,8 +1683,48 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.deepEqual((await run('today', { localOnly: true })).notes, [{ text: '本地便签', done: false }]);
   await run('note.toggleManual', { text: '本地便签', done: true });
   assert.equal((await run('today', { localOnly: true })).notes[0].done, true);
+  const originalRead = DingTalkReader.prototype.json;
+  let assigned = true;
+  const nativeReads = [];
+  DingTalkReader.prototype.json = async args => {
+    if (args[0] !== 'todo') return originalRead(args);
+    nativeReads.push(args);
+    const rows = [{ taskId: '81', subject: '本人工作提醒', finalStatusStage: 0 },
+      { taskId: '83', subject: '未开放来源', finalStatusStage: 0 },
+      { taskId: '82', subject: '采购申请', finalStatusStage: 0, dueTime: 1234567890000 }];
+    if (args[1] === '+get-my-tasks') {
+      const todos = assigned ? rows : [];
+      return { ok: true, data: { complete: true, count: todos.length, todos } };
+    }
+    const row = rows.find(row => row.taskId === args[args.indexOf('--task-id') + 1]);
+    const target = 'https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?corpid=first&procInstId=order';
+    return { success: true, result: { todoDetailModel: { ...row, isDone: false, orgId: 11, tenantId: '11', tenantType: 'org',
+      bizTag: row.taskId === '83' ? 'todo_open_suite0vlzk2isjaykbwrj' : 'oa',
+      detailUrl: row.taskId === '82' ? { pcUrl: 'dingtalk://dingtalkclient/page/link?url=' + encodeURIComponent(target) } : {} } } };
+  };
   const initial = await run('today');
-  assert.doesNotMatch(initial.text, /本地便签/);
+  assert.doesNotMatch(initial.text, /本地便签|本人工作提醒/);
+  assert.equal(initial.brief.native.items.length, 1);
+  assert.equal(initial.brief.flows.pending[0].dueAt, 1234567890000);
+  const counts = { approval: 1, finance: 0, attendance: 0, other: 1, overdue: 1, today: 0 };
+  assert.deepEqual(initial.brief.native.counts, counts);
+  assert.deepEqual(await run('todoSummary'), { state: 'ready', counts });
+  assert.equal(workstudio.commands['dingtalk-oa.todoSummary'].expose.agent, false);
+  const [reminder] = initial.brief.native.items;
+  assert.equal(reminder.category, 'other');
+  assert.doesNotMatch(JSON.stringify(initial), /未开放来源/);
+  assert.deepEqual(Object.keys(workstudio.commands).filter(name => /assessment|performance/i.test(name)), []);
+  assert.equal((await run('nativeTodos')).items.length, 2);
+  assert.ok(nativeReads.every(args => args.at(-1) === 'first:same' && !args.includes('--query-all')));
+  assert.deepEqual(nativeReads[0], ['todo', '+get-my-tasks', '--status', 'false', '--role-types', 'executor',
+    '--all', '--max-pages', '40', '--profile', 'first:same']);
+  assert.ok(nativeReads.filter(args => args[1] === 'task').every(args => args[2] === 'get'));
+  assert.equal(workstudio.commands['dingtalk-oa.openNativeTodo'].expose.agent, false);
+  assert.equal(workstudio.commands['dingtalk-oa.nativeTodos'].expose.agent, false);
+  assigned = false;
+  assert.deepEqual((await run('nativeTodos')).items, []);
+  await assert.rejects(run('openNativeTodo', { key: reminder.key }), /执行人/);
+  assigned = true;
   assert.equal(initial.brief.flows.pending[0].ref, ref('order'));
   assert.match(initial.text, /采购申请/);
   assert.equal(initial.brief.mentions[0].title, '组织一');
@@ -1694,6 +1734,8 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.match(synced.errors[0], /offline/);
   assert.equal(synced.calendar.ok, true);
   assert.deepEqual(synced.flows.pending, []);
+  assert.equal(synced.native.items.length, 2);
+  assert.doesNotMatch((await run('note.today')).markdown, /本人工作提醒/);
   let finish;
   calendar = new Promise((resolve) => { finish = resolve; });
   const oldSync = run('dws.sync');
@@ -1701,6 +1743,8 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   await run('switchProfile', { profile: 'second:same' });
   assert.equal((await run('dws.status')).profile, '员工 · second');
   assert.equal(listeners[0].stopped, true);
+  await assert.rejects(run('openNativeTodo', { key: reminder.key }), /执行人/);
+  assert.notEqual((await run('nativeTodos')).items[0].key, reminder.key);
   event(0, '延迟的消息');
   listeners[0].handlers.exit(1, 'old');
   finish({ ok: true, events: [{ eventId: 'old', title: '旧会议', startAt: new Date().toISOString() }] });
@@ -1768,6 +1812,9 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   calendar = { ok: true, events: [], error: '' };
   const expired = await run('sync');
   assert.equal(expired.flows.warning, reauthorizationRequired);
+  assert.deepEqual(expired.native.items, []);
+  assert.deepEqual(await run('todoSummary'), { state: 'disconnected' });
+  assert.deepEqual((await run('nativeTodos')).items, []);
   assert.equal((await run('status')).dingtalk.authorized, false);
   assert.equal((await run('dws.status')).message, reauthorizationRequired);
   assert.equal(listeners.at(-1).stopped, true);
@@ -2785,4 +2832,136 @@ test('meeting invites parse .ics text and prefer the real meeting title', async 
   const feishu = extractMeeting('Fwd: 张三 邀请你参加会议', '张三 邀请你参加「季度复盘」\n时间：明天 10:00', '2026-12-14T03:00:00.000Z');
   assert.equal(feishu.title, '季度复盘');
   assert.equal(feishu.startAt, '2026-12-15T02:00:00.000Z');
+});
+
+test('native tasks revalidate the executor and tenant, never trust a title or a caller-provided link', async () => {
+  const bundle = join(directory, 'native.mjs');
+  await build({ entryPoints: ['src/ledger/native-todos.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { NativeTodos } = await import(pathToFileURL(bundle).href);
+  const card = { taskId: '41', subject: '审批提醒', finalStatusStage: 0, dueTime: 1800000000000 };
+  let rows = [card, card, { ...card, taskId: '42', dueTime: null }];
+  let user = 'me';
+  let active = true;
+  let partial = true;
+  let mutate = () => {};
+  const base = 'https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?corpid=org';
+  const tail = '&procInstId=order';
+  let target = base + tail;
+  let flags = {};
+  const client = {
+    account: async () => ({ authenticated: true, corp_id: 'org', user_id: user }),
+    executorTodos: async () => ({ ok: true, data: { todos: rows, count: rows.length, complete: !partial } }),
+    todoDetail: async (_, taskId) => {
+      mutate();
+      return { success: true, result: { todoDetailModel: {
+        ...card, taskId, orgId: 2, tenantId: '2', tenantType: 'org', isDone: false,
+        bizTag: 'other',
+        detailUrl: taskId === '41' ? { pcUrl: 'dingtalk://dingtalkclient/page/link?url=' + encodeURIComponent(target) } : {},
+        description: '仅详情可见', ...flags,
+      } } };
+    },
+  };
+  const session = () => new NativeTodos(client, 'org:me', () => active);
+  const first = session();
+  const list = await first.list();
+  assert.match(list.warning, /部分/);
+  assert.deepEqual(list.items.map(row => [row.category, row.dueAt]), [['approval', card.dueTime], ['other', null]]);
+  assert.doesNotMatch(JSON.stringify(list), /仅详情可见|detailUrl|taskId|newsId|tenant/);
+  const key = list.items[0].key;
+  partial = false;
+  assert.deepEqual(await first.open(key), { approvalRef: 'dingtalk-oa://instances/order' });
+  assert.equal((await first.open(list.items[1].key)).url, undefined);
+  for (target of [base + '&corpid=other' + tail, base.replace('org', 'other') + tail]) {
+    await assert.rejects(first.open(key), /无法核实/);
+    assert.deepEqual((await session().list()).items.map(item => item.category), ['other']);
+  }
+  for (target of [base.replace('.com/', '.com.invalid/') + tail, base + tail + '&procInstId=bad', 'javascript:alert(1)']) {
+    assert.deepEqual(await session().open(key), { description: '仅详情可见' });
+  }
+  for (target of ['dingtalk://dingtalkclient/action/open_mini_app?query=corpId%3Dother',
+    'dingtalk://dingtalkclient/action/openapp?corpid=org&redirect_url=' + encodeURIComponent('https://example.org/?corpid=other')]) {
+    await assert.rejects(session().open(key), /无法核实/);
+  }
+  target = 'dingtalk://dingtalkclient/action/open_mini_app?query=corpId%3Dorg';
+  flags = { bizTag: 'DingtalkAttendance' };
+  assert.deepEqual(await session().open(key), { description: '仅详情可见' });
+  flags = { bizTag: 'todo_open_suite0vlzk2isjaykbwrj' };
+  await assert.rejects(session().open(key), /无法核实/);
+  assert.deepEqual((await session().list()).items, []);
+  target = base + tail;
+  for (flags of [{ isDone: true }, { tenantId: '9' }, { taskId: 'another' }, { tenantType: 'personal' }]) {
+    await assert.rejects(first.open(key));
+  }
+  flags = {};
+  await assert.rejects(first.open('41'));
+  mutate = () => { rows = []; };
+  assert.deepEqual((await session().list()).items, []);
+  rows = [card];
+  await assert.rejects(first.open(key));
+  rows = [card];
+  mutate = () => { user = 'other'; };
+  await assert.rejects(session().list());
+  await assert.rejects(new NativeTodos(client, 'org:other', () => true).open(key));
+  user = 'me';
+  mutate = () => { active = false; };
+  await assert.rejects(session().list());
+  active = true;
+  mutate = () => { throw Error('当前钉钉授权已失效，请重新授权。'); };
+  await assert.rejects(session().list(), /授权已失效/);
+});
+
+test('today and home count verified tasks once per document, with exclusive Shanghai deadline filters', async () => {
+  const bundle = join(directory, 'today-todos.mjs');
+  await build({ stdin: { contents: `export { NativeTodos } from './src/ledger/native-todos.ts';
+    export { todoCounts } from './src/ledger/todo-groups.ts';
+    export { mergeToday } from './src/ledger/brief.ts';`, resolveDir: process.cwd() },
+    outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { NativeTodos, todoCounts, mergeToday } = await import(pathToFileURL(bundle).href);
+  const now = Date.parse('2026-12-14T15:58Z');
+  const rows = ['1','2','3','4','5','6','7','8','9'].map((taskId, index) => ({
+    taskId, subject: '【表单】差旅费报销单', finalStatusStage: 0,
+    dueTime: [now + 500, now - 10, now + 120000, null, now + 60000][index] ?? null,
+  }));
+  const client = {
+    account: async () => ({ authenticated: true, corp_id: 'org', user_id: 'me' }),
+    executorTodos: async () => ({ ok: true, data: { todos: rows, count: rows.length, complete: true } }),
+    todoDetail: async (_, taskId) => {
+      const doc = taskId === '2' ? '1' : taskId;
+      const app = new URL('https://yongyou.simbalink.cn/seeyon/wechat/dingding.do');
+      app.search = new URLSearchParams({
+        method: 'newIndex', clientType: 'pc', corpId: taskId === '6' ? 'other' : 'org',
+        html: encodeURIComponent('/seeyon/collaboration/collaboration.do?method=summary&affairId=-' + doc +
+          '&openFrom=listPending' + (taskId === '7' ? '&url=evil' : '')),
+      });
+      const url = ['8','9'].includes(taskId)
+        ? 'https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?corpid=org&procInstId=one' : app.href;
+      const pcUrl = 'dingtalk://dingtalkclient/page/link?url=' + encodeURIComponent(url);
+      return { success: true, result: { todoDetailModel: {
+        ...rows.find(row => row.taskId === taskId), orgId: 1, tenantId: '1', tenantType: 'org', isDone: false,
+        bizTag: taskId === '4' ? 'other' : taskId === '5' ? 'DingtalkAttendance' : 'todo_open_dingklxrikuxr6hk1s1c',
+        detailUrl: { pcUrl },
+      } } };
+    },
+  };
+  const native = new NativeTodos(client, 'org:me', () => true);
+  const list = await native.list();
+  assert.match(list.warning, /1 项来源待核实/);
+  assert.equal(list.items.length, 6);
+  assert.deepEqual(todoCounts(list.items, now), {
+    approval: 1, finance: 2, attendance: 1, other: 2, overdue: 1, today: 1,
+  });
+  assert.equal(list.items[0].dueAt, now - 10);
+  assert.doesNotMatch(JSON.stringify(list), /affairId|seeyon|simbalink/);
+  const opened = await native.open(list.items[0].key);
+  assert.equal(new URL(opened.url).origin, 'https://applink.dingtalk.com');
+  for (const row of list.items.filter(item => item.category === 'other')) {
+    assert.equal((await native.open(row.key)).url, undefined);
+  }
+  const order = { ref: 'dingtalk-oa://instances/one', title: '审批', detail: '' };
+  const merged = mergeToday({pending:[order,order],followUp:[order],warning:''},list);
+  assert.equal(merged.flows.pending.length, 1);
+  assert.equal(merged.flows.followUp.length, 0);
+  assert.equal(merged.native.items.length, 5);
+  assert.equal(merged.native.counts.approval, 1);
+  assert.equal(mergeToday(merged.flows, { items: [], warning: 'offline' }).native.counts, undefined);
 });

@@ -5,6 +5,8 @@
  * 保证三处看到的是同一天、同一批任务。
  */
 import { longestFlowWait, timingDay, type ApprovalOverview, type ApprovalTimingRow } from '../overview-contract.js';
+import { todoCounts } from './todo-groups.js';
+import type { NativeList } from './native-todos.js';
 import type { TaskRow } from './types.ts';
 
 export interface BriefTask {
@@ -20,7 +22,7 @@ export interface BriefTask {
   summary: string;
 }
 
-export type TodayApproval = { ref: string; title: string; detail: string };
+export type TodayApproval = { dueAt?: number; ref: string; title: string; detail: string };
 export type TodayFlows = { pending: TodayApproval[]; followUp: TodayApproval[]; warning: string };
 
 const reminderDate = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour:'2-digit', minute:'2-digit' });
@@ -48,8 +50,29 @@ export function todayFlows(data: ApprovalOverview): TodayFlows {
   return { pending: pending.map(item), followUp: followUp.map(item), warning };
 }
 
+// 同一审批在日清只渲染一次。保留原生待办的最早截止时间，避免逾期提示随去重丢失。
+export function mergeToday(flows: TodayFlows, list: NativeList) {
+  const deadlines = new Map<string, number>();
+  for (const item of list.items) {
+    if (item.approvalRef && item.dueAt) deadlines.set(item.approvalRef, item.dueAt);
+  }
+  const shown = new Set<string>();
+  const unique = (rows: TodayApproval[]) => rows.flatMap(row => {
+    if (shown.has(row.ref)) return [];
+    shown.add(row.ref);
+    const dueAt = deadlines.get(row.ref);
+    return [dueAt ? { ...row, dueAt } : row];
+  }).sort((a, b) => (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity));
+  const pending = unique(flows.pending);
+  const followUp = unique(flows.followUp);
+  const items = list.items.filter(row => !row.approvalRef || !shown.has(row.approvalRef));
+  const counts = list.warning && !list.items.length ? undefined : todoCounts(list.items);
+  return { flows: { ...flows, pending, followUp }, native: { ...list, items, counts } };
+}
+
 export interface Brief {
   flows?: TodayFlows;
+  native?: NativeList;
   day: string;
   generatedAt: string;
   meetings: BriefTask[];
