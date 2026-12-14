@@ -6,6 +6,7 @@ import type { Field, Pending } from './live-data.js';
 import type { ReviewReport, ReviewRow } from './review.js';
 import { batchPrefix, type BatchView } from './batch-contract.js';
 import { renderBatch } from './batch-page.js';
+import { columnName } from './attachment-sheet.js';
 import { parseAttachmentPosition, splitAttachmentView, type AttachmentPosition } from './attachment-position.js';
 import { overviewRecordsView } from './overview-contract.js';
 import { approvalReadDenied, approvalReadUnconfirmed, needsDingTalkReauthorization, reauthorizationRequired } from './dingtalk-read-status.js';
@@ -483,6 +484,7 @@ function renderFile(file: FileItem, position?: AttachmentPosition): HTMLDetailsE
   heading.append(node('span', file.name));
   if (position) {
     const location = position.page ? '第 ' + position.page + ' 页'
+      : position.row && position.column ? columnName(position.column) + position.row
       : position.row ? '第 ' + position.row + ' 行' : '已定位';
     heading.append(node('span', location, 'evidence-chip attachment-location'));
   }
@@ -533,6 +535,9 @@ function renderFile(file: FileItem, position?: AttachmentPosition): HTMLDetailsE
       notice.textContent = '';
     } catch (error) {
       preview.replaceChildren();
+      excerpt.hidden = true;
+      if (needsDingTalkReauthorization(error) || (error instanceof Error &&
+        [approvalReadDenied, approvalReadUnconfirmed].includes(error.message))) { fail(error); return; }
       notice.textContent = error instanceof Error ? error.message : '预览失败，可以保存原文件查看。';
     } finally { loading = false; }
   };

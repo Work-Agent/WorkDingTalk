@@ -19,7 +19,7 @@ export type LoginState = {
 const profileId = /^[A-Za-z0-9_-]{1,160}:[A-Za-z0-9_-]{1,160}$/;
 type ApprovalListOptions = { profile?: string; status?: 'RUNNING' | 'COMPLETED'; finishedFrom?: string; unread?: boolean;
   createdFrom?: string; processCode?: string; originatorId?: string };
-class TemporaryDingTalkReadError extends Error {}
+export class TemporaryDingTalkReadError extends Error {}
 
 function responseProfile(response: Record<string, unknown>): DingTalkProfile | undefined {
   const profile = `${response.corp_id}:${response.user_id}`;
@@ -110,7 +110,7 @@ export class DingTalkReader {
       if (!write && temporaryRead(detail)) throw new TemporaryDingTalkReadError('钉钉暂时无法连接，请稍后重试。');
       throw new Error(write
         ? '钉钉没有返回成功回执。请核对单据状态后再决定是否重试。'
-        : '钉钉返回读取失败，请核对访问权限。');
+        : '钉钉未返回有效的查询结果，请刷新重试。');
     }
     return response;
   }
@@ -241,8 +241,8 @@ export class DingTalkReader {
     return this.json(['contact', 'user', 'get', '--ids', ids.join(','), '--profile', profile]);
   }
 
-  downloadLink(id: string, file: string): Promise<Record<string, unknown>> {
-    return this.json(['oa', 'approval', 'attachment', 'download-url', '--instance-id', id, '--file-id', file]);
+  downloadLink(id: string, file: string, profile: string): Promise<Record<string, unknown>> {
+    return this.json(['oa', 'approval', 'attachment', 'download-url', '--instance-id', id, '--file-id', file, '--profile', profile]);
   }
 
   dispose(): void {

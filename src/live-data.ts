@@ -1,4 +1,5 @@
-import { object, type DingTalkReader } from './dws.js';
+import { setTimeout as delay } from 'node:timers/promises';
+import { object, TemporaryDingTalkReadError, type DingTalkReader } from './dws.js';
 import { approvalReadDenied, approvalReadUnconfirmed, needsDingTalkReauthorization } from './dingtalk-read-status.js';
 import { displayField, masked, visibleFiles, type Field } from './approval-values.js';
 
@@ -43,11 +44,47 @@ export async function currentApprovalAccount(client: Pick<DingTalkReader, 'accou
   return { profile: corp_id + ':' + user_id, id: user_id, corpName: typeof corp_name === 'string' ? corp_name : '' };
 }
 
+class IncompleteEmployeeRead extends Error {}
+
+// 仅合并同一客户端、账号和原单正在进行的展示查询。完成后不缓存权限或附件。
+const verifying = new WeakMap<DingTalkReader, Map<string, ReturnType<typeof verifyDisplay>>>();
+
+export function readForDisplay(client: DingTalkReader, profile: string, id: string) {
+  let requests = verifying.get(client);
+  if (!requests) verifying.set(client, requests = new Map());
+  const key = JSON.stringify([profile, id]);
+  const pending = requests.get(key);
+  if (pending) return pending;
+  const request = verifyDisplay(client, profile, id).finally(() => requests.delete(key));
+  requests.set(key, request);
+  return request;
+}
+
+async function verifyDisplay(client: DingTalkReader, profile: string, id: string) {
+  const checkAccount = async () => {
+    if ((await currentApprovalAccount(client)).profile !== profile) throw new Error('账号已切换，请重新打开原单。');
+  };
+  for (let attempt = 0; ; attempt++) {
+    try {
+      const verified = await readEmployeeApproval(client, profile, id);
+      await checkAccount();
+      return verified;
+    } catch (error) {
+      if (!(error instanceof IncompleteEmployeeRead || error instanceof TemporaryDingTalkReadError)) throw error;
+      if (attempt) throw new Error(approvalReadUnconfirmed);
+      await delay(300);
+      await checkAccount();
+    }
+  }
+}
+
 export async function readEmployeeApproval(client: Pick<DingTalkReader, 'detail' | 'list'>, profile: string, id: string) {
   // The per-user detail lookup can return unrelated orders. Use its metadata only to narrow the employee-list queries.
   const payload = await client.detail(id, profile);
   const detail = object(payload.result);
-  if (payload.ok === false || payload.success === false || detail?.processInstanceId !== id ||
+  if (payload.ok === false || payload.success === false) throw new Error(approvalReadDenied);
+  if (!detail?.processInstanceId) throw new IncompleteEmployeeRead(approvalReadUnconfirmed);
+  if (detail.processInstanceId !== id ||
       (detail.corpId !== undefined && detail.corpId !== profile.split(':')[0])) throw new Error(approvalReadDenied);
   const created = valueAt(detail, ['createTime']);
   const timestamp = created && /^\d{13}$/.test(created) ? Number(created) : Date.parse(created ?? '');
@@ -60,7 +97,8 @@ export async function readEmployeeApproval(client: Pick<DingTalkReader, 'detail'
     for (let page = 1; page <= 10; page++) {
       const response = await client.list(source, '', page, day, options);
       const result = object(response.result);
-      if (response.success === false || response.ok === false || !Array.isArray(result?.values)) break;
+      if (response.success === false || response.ok === false) throw new Error(approvalReadUnconfirmed);
+      if (!Array.isArray(result?.values)) break;
       for (const value of result.values) {
         const row = object(value);
         if (row && valueAt(row, instanceKeys) === id && (row.corpId === undefined || row.corpId === profile.split(':')[0])) return row;
@@ -68,7 +106,7 @@ export async function readEmployeeApproval(client: Pick<DingTalkReader, 'detail'
       if (result.hasMore === false || (response.success === true && result.hasMore === undefined && !result.values.length)) return;
       if (result.hasMore !== true || !result.values.length) break;
     }
-    throw new Error(approvalReadUnconfirmed);
+    throw new IncompleteEmployeeRead(approvalReadUnconfirmed);
   }));
   for (const result of results) {
     if (result.status === 'fulfilled' && result.value) return { payload, detail, row: result.value };
@@ -76,10 +114,13 @@ export async function readEmployeeApproval(client: Pick<DingTalkReader, 'detail'
   for (const result of results) {
     if (result.status === 'rejected' && needsDingTalkReauthorization(result.reason)) throw result.reason;
   }
-  if (results.some((result) => result.status === 'rejected')) {
-    throw new Error(approvalReadUnconfirmed);
+  // list 已在传输层重试过网络故障，不再重复整组请求。
+  for (const result of results) {
+    if (result.status === 'rejected' && !(result.reason instanceof IncompleteEmployeeRead)) throw new Error(approvalReadUnconfirmed);
   }
-  throw new Error(approvalReadDenied);
+  if (results.some(result => result.status === 'rejected')) throw new IncompleteEmployeeRead(approvalReadUnconfirmed);
+  // 列表查无此单时仍然拒绝访问。展示路径区分无法核实与钉钉明确拒绝。
+  throw new IncompleteEmployeeRead(approvalReadDenied);
 }
 
 const summaryEntities: Record<string, string> = {
