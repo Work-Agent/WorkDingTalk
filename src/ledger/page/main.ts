@@ -9,7 +9,10 @@ import { reauthorizationRequired } from '../../dingtalk-read-status.js';
 import type { ManualItem } from '../note.js';
 import type { TodayFlows } from '../brief.js';
 import { reviewDialog } from '../../review-dialog.js';
-import { overviewRef, pendingRef } from '../../approval.js';
+import type { NativeList } from '../native-todos.js';
+import { totalTodos } from '../todo-groups.js';
+import { checkNativeDetail, dueLabel, filterTitle, esc, nativeSections, nativeView, showNativeDetail } from './native.js';
+import { todosRef, overviewRef, pendingRef } from '../../approval.js';
 
 interface LabelDef {
   key: string;
@@ -99,6 +102,7 @@ interface StatusPayload {
 interface Brief {
   day: string;
   flows?: TodayFlows;
+  native?: NativeList;
   meetings: TaskRow[];
   mentions: TaskRow[];
   tasks: TaskRow[];
@@ -158,14 +162,9 @@ const detail = must('detail');
 const detailMask = must('detail-mask');
 const toast = must('toast');
 
-function esc(value: unknown): string {
-  return String(value ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
+const ref = new URLSearchParams(location.search).get('ref');
+const preset = filterTitle(ref);
+const nativePage = ref === todosRef || preset ? nativeView(preset) : null;
 
 function pad(value: number): string {
   return String(value).padStart(2, '0');
@@ -269,7 +268,7 @@ function renderViews(): void {
   const todayTasks = new Set([...(brief?.meetings ?? []), ...(brief?.mentions ?? []),
     ...(brief?.tasks ?? []), ...(brief?.overdue ?? [])].map((task) => task.id));
   const bucket: Record<View, number> = {
-    today: todayTasks.size + state.notes.filter((item) => !item.done).length + (state.brief?.flows?.pending.length ?? 0) + (state.brief?.flows?.followUp.length ?? 0),
+    today: todayTasks.size + (brief?.native?.items.length ?? 0) + state.notes.filter((item) => !item.done).length + (state.brief?.flows?.pending.length ?? 0) + (state.brief?.flows?.followUp.length ?? 0),
     inbox: open,
     meetings: openMeetings().length,
     done,
@@ -345,7 +344,8 @@ function approvalSection(title: string, rows: TodayFlows['pending'], more: strin
   const cards = rows.slice(0, 4).map((row) => {
     const open = `<button class="task oa-row" type="button" data-oa="${esc(row.ref)}">
        <span class="body"><span class="task-title">${esc(row.title)}</span>
-       ${row.detail ? `<span class="task-meta">${esc(row.detail)}</span>` : ''}</span>
+       ${row.detail ? `<span class="task-meta">${esc(row.detail)}</span>` : ''}
+       ${row.dueAt ? `<span class="task-meta">${dueLabel(row.dueAt, Date.now())}</span>` : ''}</span>
        <span class="oa-open">查看原单 ›</span>
      </button>`;
     if (more !== overviewRef) return open;
@@ -369,15 +369,21 @@ function renderToday(): void {
   }
   const parts: string[] = [];
   const agenda: string[] = [];
+  const counts = brief.native?.counts;
+  const lateIds = new Set(brief.overdue.map(task => task.id));
+  const mentions = brief.mentions.filter(item => !lateIds.has(item.id));
+  const remaining = brief.tasks.filter(task => !lateIds.has(task.id));
   const day = brief.day.replace(/^(\d+)-(\d+)/, '$1 月 $2 日');
   parts.push(
     `<div class="today-head"><h2 class="today-day">${esc(day)}</h2>
      <div class="today-stats">
-       ${brief.flows && !brief.flows.warning ? `<span><b>${brief.flows.pending.length}</b> 待审批</span>` : ''}
        <span><b>${brief.meetings.length}</b> 场会议</span>
-       <span><b>${brief.mentions.length}</b> 条@我</span>
-       <span><b>${brief.tasks.length}</b> 件待办</span>
-       <span class="${brief.overdue.length ? 'warn' : ''}"><b>${brief.overdue.length}</b> 件逾期</span>
+       <span><b>${mentions.length}</b> 条@我</span>
+       ${counts ? `<button class="btn small" type="button" data-oa="${todosRef}">钉钉待办 ${totalTodos(counts)}${brief.native?.warning ? '（部分）' : ''}</button>` : ''}
+       ${counts?.today ? `<button class="btn small" type="button" data-oa="${todosRef}/today">今日截止 ${counts.today}</button>` : ''}
+       ${counts?.overdue ? `<button class="btn small native-late" type="button" data-oa="${todosRef}/overdue">钉钉逾期 ${counts.overdue}</button>` : ''}
+       <span><b>${remaining.length + lateIds.size}</b> 本地待办</span>
+
      </div></div>`,
   );
   const flows = brief.flows;
@@ -393,6 +399,8 @@ function renderToday(): void {
   const queue: string[] = [];
   if (flows?.pending.length) approvals.push(approvalSection('待我审批', flows.pending, pendingRef));
   if (flows?.followUp.length) approvals.push(approvalSection('需要我跟进', flows.followUp, overviewRef));
+  const native = nativeSections(brief.native);
+  if (native) approvals.push(native);
   if (brief.meetings.length > 0) {
     agenda.push(sectionHead('今日日程', brief.meetings.length));
     agenda.push(
@@ -405,16 +413,16 @@ function renderToday(): void {
       `<div class="today-list">${brief.overdue.map((task) => taskCard(task)).join('')}</div>`,
     );
   }
-  if (brief.mentions.length > 0) {
-    agenda.push(sectionHead('@我的消息', brief.mentions.length, '来自钉钉'));
+  if (mentions.length > 0) {
+    agenda.push(sectionHead('@我的消息', mentions.length, '来自钉钉'));
     agenda.push(
-      `<div class="today-list">${brief.mentions.map((task) => taskCard(task)).join('')}</div>`,
+      `<div class="today-list">${mentions.map((task) => taskCard(task)).join('')}</div>`,
     );
   }
-  if (brief.tasks.length > 0) {
-    queue.push(sectionHead('待办', brief.tasks.length, ''));
+  if (remaining.length > 0) {
+    queue.push(sectionHead('本地待办', remaining.length, ''));
     queue.push(
-      `<div class="today-list">${brief.tasks.map((task) => taskCard(task)).join('')}</div>`,
+      `<div class="today-list">${remaining.map((task) => taskCard(task)).join('')}</div>`,
     );
   }
   if (state.notes.length) {
@@ -903,7 +911,7 @@ async function toggleManualNote(text: string, done: boolean): Promise<void> {
   try {
     await call('note.toggleManual', { text, done });
     state.noteMarkdown = '';
-    if (state.view === 'today') await refresh(true, state.brief?.flows);
+    if (state.view === 'today') await refresh(true, state.brief?.flows, state.brief?.native);
     else if (state.view === 'note') renderNote();
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
@@ -991,19 +999,23 @@ function visibleTasks(): TaskRow[] {
   return [];
 }
 
-async function refresh(quiet = true, syncedFlows?: TodayFlows): Promise<void> {
+async function refresh(quiet = true, syncedFlows?: TodayFlows, syncedNative?: NativeList): Promise<void> {
   const version = ++refreshVersion;
+  if (nativePage) return nativePage.load(() => call('nativeTodos'), () => version === refreshVersion);
   try {
     const [status, tasks, today] = await Promise.all([
       call<StatusPayload>('status'), call<TasksPayload>('tasks.list', { status: 'all', limit: 200 }),
       call<TodayPayload>('today', { localOnly: true }),
     ]);
     if (version !== refreshVersion) return;
-    state.status = status;
     applyTasks(tasks);
     today.brief.flows = status.dingtalk?.message === reauthorizationRequired
       ? { pending: [], followUp: [], warning: reauthorizationRequired }
-      : syncedFlows ?? state.brief?.flows;
+      : syncedFlows;
+    // 只使用本次同步的结果。组织和员工的显示名称可能相同。
+    today.brief.native = status.dingtalk?.authorized ? syncedNative
+      : { items: [], warning: status.dingtalk?.message || '请在流程总览连接钉钉' };
+    state.status = status;
     state.brief = today.brief;
     state.notes = today.notes ?? [];
     state.noteMarkdown = '';
@@ -1012,6 +1024,7 @@ async function refresh(quiet = true, syncedFlows?: TodayFlows): Promise<void> {
     const full = await call<TodayPayload>('today');
     if (version !== refreshVersion) return;
     state.brief = full.brief;
+    checkNativeDetail(full.brief.native);
     if (full.brief.flows?.warning === reauthorizationRequired && state.status?.dingtalk) {
       Object.assign(state.status.dingtalk, { authorized: false, profile: '', message: reauthorizationRequired });
     }
@@ -1021,6 +1034,8 @@ async function refresh(quiet = true, syncedFlows?: TodayFlows): Promise<void> {
     const message = error instanceof Error ? error.message : String(error);
     if (state.brief) {
       state.brief.flows = { pending: [], followUp: [], warning: message };
+      state.brief.native = { items: [], warning: message };
+      checkNativeDetail();
       if (state.view === 'today') renderToday();
     }
     if (!quiet || state.loaded) toastMessage(message, 'err');
@@ -1040,17 +1055,20 @@ async function syncNow(): Promise<void> {
       added: number;
       errors: string[];
       flows: TodayFlows;
+      native: NativeList;
       calendar: { ok: boolean; error: string; events: number };
     }>('sync', {});
     if (version !== refreshVersion) return;
-    await refresh(true, result.flows);
+    await refresh(true, result.flows, result.native);
+    if (version + 1 !== refreshVersion) return;
     const sources = [
+      result.native.warning || `钉钉待办 ${result.native.counts ? totalTodos(result.native.counts) : result.native.items.length} 项（含关联审批）`,
       result.flows.warning || `待审批 ${result.flows.pending.length} 项`,
       result.calendar.ok ? `日程 ${result.calendar.events} 条` : result.calendar.error,
       result.errors[0] || `邮件新增 ${result.added} 项`,
     ];
     toastMessage([...new Set(sources)].join(' · '),
-      result.errors.length || result.flows.warning || !result.calendar.ok ? 'err' : 'ok');
+      result.errors.length || result.native.warning || result.flows.warning || !result.calendar.ok ? 'err' : 'ok');
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
   } finally {
@@ -1311,8 +1329,33 @@ async function setType(taskType: string): Promise<void> {
 
 /* ---------- 事件绑定 ---------- */
 
+async function openNative(button: HTMLButtonElement) {
+  const version = refreshVersion;
+  button.disabled = true;
+  const title = button.querySelector('.task-title')?.textContent || '钉钉待办';
+  try {
+    const result = await call<{ url?: string; approvalRef?: string; description?: string }>(
+      'openNativeTodo', { key: button.dataset.native });
+    if (version !== refreshVersion || !button.isConnected) {
+      if (button.isConnected) toastMessage('待办列表已更新，请重新选择。', 'err');
+      return;
+    }
+    if (result.approvalRef) await openApproval(result.approvalRef, title);
+    else if (result.url) {
+      const opened = await bridge.command('shell', 'native', 'openExternal', { url: result.url });
+      if (!opened.ok) throw new Error('请在当前组织的钉钉待办中打开原单。');
+    } else showNativeDetail(button.dataset.native!, title, result.description ?? '');
+  } catch (error) {
+    if (version !== refreshVersion) return;
+    toastMessage(error instanceof Error ? error.message : '请刷新后重试', 'err');
+    void refresh();
+  } finally { button.disabled = false; }
+}
+
 function bindEvents(): void {
   document.addEventListener('click', (event) => {
+    const native = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-native]');
+    if (native) { void openNative(native); return; }
     const reminder = (event.target as HTMLElement).closest<HTMLElement>('[data-remind]');
     if (reminder) {
       const row = state.brief?.flows?.followUp.find(item => item.ref === reminder.dataset.remind);
@@ -1323,10 +1366,22 @@ function bindEvents(): void {
     const button = (event.target as HTMLElement).closest<HTMLElement>('[data-oa]');
     const ref = button?.dataset.oa;
     if (!ref) return;
-    const title = ref === overviewRef ? '流程总览' : ref === pendingRef ? '待我审批'
-      : button.querySelector('.task-title')?.textContent || '审批原单';
+    const title = filterTitle(ref) || (ref === todosRef ? '钉钉原生待办'
+      : ref === overviewRef ? '流程总览' : ref === pendingRef ? '待我审批'
+      : button.querySelector('.task-title')?.textContent || '审批原单');
     void openApproval(ref, title);
   });
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden && (nativePage || state.view === 'today') && !state.busy &&
+        !document.querySelector('dialog[open], [data-native]:disabled, #sync-button:disabled')) void refresh();
+  });
+  if (nativePage) {
+    must('sync-button').addEventListener('click', () => void refresh());
+    window.setInterval(() => {
+      if (!document.hidden && !document.querySelector('[data-native]:disabled, #sync-button:disabled')) void refresh();
+    }, 60_000);
+    return;
+  }
   must('sync-button').addEventListener('click', () => void syncNow());
   must('copy-today').addEventListener('click', () => void copyToday());
   must('send-today').addEventListener('click', () => void sendToday());
@@ -1459,21 +1514,29 @@ function bindEvents(): void {
   });
 
   window.setInterval(() => {
-    if (document.hidden || state.busy || state.view === 'settings' || state.view === 'note') return;
+    if (document.hidden || state.busy || state.view === 'settings' || state.view === 'note' ||
+        document.querySelector('[data-native]:disabled')) return;
     void refresh();
   }, 30_000);
 }
 
 async function boot(): Promise<void> {
   bindEvents();
-  list.innerHTML = '<p class="empty">正在读取今日清单…</p>';
+  if (!nativePage) list.innerHTML = '<p class="empty">正在读取今日清单…</p>';
   try {
     if (bridge) {
       bridge.onUpdate?.((update) => {
         if (update.type !== 'event' || update.domain !== 'dingtalk-oa' || update.resource !== 'events') return;
-        if (update.event === 'accountChanging') {
+        if (['accountChanging', 'nativeSwitching', 'nativeReset'].includes(update.event)) {
+          toast.hidden = true;
+          toast.textContent = '';
+          checkNativeDetail();
           document.querySelector<HTMLDialogElement>('.review-dialog[open]')?.close();
           refreshVersion++;
+          if (nativePage) {
+            nativePage.clear(update.event === 'nativeReset' ? reauthorizationRequired : '正在切换钉钉账号…');
+            return;
+          }
           state.tasks = [];
           state.notes = [];
           state.counts = {};
@@ -1486,10 +1549,10 @@ async function boot(): Promise<void> {
           state.noteMarkdown = '';
           chips.replaceChildren();
           closeDetail();
-          list.innerHTML = '<p class="empty">正在切换钉钉账号…</p>';
-        } else if (update.event === 'accountChanged') {
+          list.textContent = update.event === 'nativeReset' ? reauthorizationRequired : '正在切换钉钉账号…';
+        } else if (update.event === 'accountChanged' || update.event === 'nativeConnected') {
           void refresh();
-        } else if (['changed', 'overviewChanged', 'synced'].includes(update.event) &&
+        } else if (!nativePage && ['changed', 'overviewChanged', 'synced'].includes(update.event) &&
                    !state.busy && state.view !== 'settings' && state.view !== 'note') {
           void refresh();
         }

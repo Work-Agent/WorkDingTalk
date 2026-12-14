@@ -1,6 +1,7 @@
 import type { Item } from '@work-studio/sdk';
 
 export const domain = 'dingtalk-oa';
+export const todosRef = 'dingtalk-oa://ledger/todos';
 export const pendingRef = 'dingtalk-oa://pending';
 export const copiedRef = 'dingtalk-oa://cc';
 export const submittedRef = 'dingtalk-oa://submitted';

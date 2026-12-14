@@ -22,10 +22,12 @@ import {
 import { onAccountTransition, reader, withApprovalAccount } from '../live-engine.js';
 import { needsDingTalkReauthorization, reauthorizationRequired } from '../dingtalk-read-status.js';
 import { activeOverview } from '../live-approval-engine.js';
-import { briefMarkdown, buildBrief, todayFlows, type TodayFlows } from './brief.ts';
+import { briefMarkdown, buildBrief, mergeToday, todayFlows, type TodayFlows } from './brief.ts';
 import { createClassifier } from './classifier.ts';
 import { ingestCalendar, ingestMessage } from './dingtalk-source.ts';
 import { DwsClient, parseJsonOutput } from './dws.ts';
+import { todoCounts } from './todo-groups.js';
+import { NativeTodos, type NativeList } from './native-todos.js';
 import { instructionFor } from './handoff.ts';
 import {
   addManualItem,
@@ -71,6 +73,7 @@ let reminderTimers = new Map<string, ReturnType<typeof setTimeout>>();
 let attendeeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 let dws: DwsClient | null = null;
+let nativeTodos: NativeTodos | undefined;
 let calendarTimer: ReturnType<typeof setInterval> | null = null;
 let briefTimer: ReturnType<typeof setInterval> | null = null;
 let listener: { stop(): void } | null = null;
@@ -474,6 +477,7 @@ function disconnect() {
   calendarRequest = undefined;
   connecting = undefined;
   dws = null;
+  nativeTodos = undefined;
   store?.selectProfile(null);
   connectionMessage = '正在切换钉钉账号';
 }
@@ -491,6 +495,8 @@ async function connect(active: PluginScope, version: number) {
     const [binary, env] = await Promise.all([oa.runtime(), oa.initialize()]);
     if (version !== generation) return;
     dws = new DwsClient(binary, env, state.profile, active.log);
+    const session = dws;
+    nativeTodos = new NativeTodos(oa, session.account.profile, () => session === dws);
     store?.selectProfile(state.profile.profile);
     connectionMessage = '已连接';
     listenerRetryDelay = 5000;
@@ -508,6 +514,7 @@ async function connect(active: PluginScope, version: number) {
     stopBrief();
     stopReminderTimers();
     dws = null;
+    nativeTodos = undefined;
     store?.selectProfile(null);
     connectionMessage = error instanceof Error && /授权|连接|权限/.test(error.message)
       ? error.message : '钉钉运行程序异常，请检查插件安装';
@@ -524,9 +531,11 @@ function expireSession(client: DwsClient) {
   stopReminderTimers();
   calendarRequest = undefined;
   dws = null;
+  nativeTodos = undefined;
   store?.selectProfile(null);
   connectionMessage = reauthorizationRequired;
   activeOverview().invalidate();
+  scope?.events.emit('nativeReset');
   void refreshNote(true);
   emitChanged({ source: 'account' });
 }
@@ -561,8 +570,10 @@ async function checkConnection() {
   } catch {
     if (version !== generation || !dws) return;
   }
+  scope.events.emit('nativeSwitching');
   accountTransition(false);
   await connecting;
+  scope?.events.emit('nativeConnected');
 }
 
 async function readFlows(force = false): Promise<TodayFlows> {
@@ -577,6 +588,31 @@ async function readFlows(force = false): Promise<TodayFlows> {
     if (needsDingTalkReauthorization(error)) expireSession(client);
     return { ...empty, warning: error instanceof Error ? error.message : '审批读取失败，请重试' };
   }
+}
+
+async function readNative(): Promise<NativeList> {
+  const session = dws;
+  const tasks = nativeTodos;
+  if (session && tasks) {
+    try {
+      const list = await withApprovalAccount(() => tasks.list());
+      if (session === dws) return list;
+    } catch (error) {
+      if (needsDingTalkReauthorization(error)) expireSession(session);
+      if (session === dws) return { items: [], warning: '钉钉原生待办暂时无法核实，请刷新重试。' };
+    }
+  }
+  return { items: [], warning: connectionMessage };
+}
+
+async function todaySources(force = false) {
+  const session = dws;
+  const [flows, native] = await Promise.all([readFlows(force), readNative()]);
+  if (session !== dws || expiredProfile) return {
+    flows: { pending: [], followUp: [], warning: connectionMessage },
+    native: { items: [], warning: connectionMessage },
+  };
+  return mergeToday(flows, native);
 }
 
 function stopCalendar(): void {
@@ -1108,18 +1144,64 @@ const plugin = definePlugin({
         return { task, text: instructionFor(task) };
       },
     },
+    'ledger.todoSummary': {
+      summary: '首页只读取当前执行人的待办分类数和截止时间统计',
+      args: {},
+      expose: { agent: false },
+      run: async () => {
+        await checkConnection();
+        const session = dws;
+        if (!session) return { state: 'disconnected' };
+        const list = await readNative();
+        if (session !== dws) return { state: 'disconnected' };
+        if (list.warning && !list.items.length) return { state: 'unavailable' };
+        return { state: list.warning ? 'partial' : 'ready', counts: todoCounts(list.items) };
+      },
+    },
+    'ledger.nativeTodos': {
+      summary: '读取当前组织分配给我的未完成钉钉待办',
+      args: {},
+      expose: { agent: false },
+      run: async () => {
+        await checkConnection();
+        const session = dws;
+        const result = await readNative();
+        if (session !== dws) throw new Error(connectionMessage);
+        const account = session?.account;
+        return { ...result, account: account ? [account.userName, account.corpName].filter(Boolean).join(' · ') : '' };
+      },
+    },
+    'ledger.openNativeTodo': {
+      summary: '重新核实当前执行人并读取待办详情或原单入口',
+      args: { key: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: async (input) => {
+        await checkConnection();
+        const session = dws;
+        const tasks = nativeTodos;
+        if (!session || !tasks) throw new Error(connectionMessage);
+        try {
+          const result = await withApprovalAccount(() => tasks.open(String(input.key)));
+          if (session === dws) return result;
+        } catch (error) {
+          if (needsDingTalkReauthorization(error)) expireSession(session);
+        }
+        throw new Error(expiredProfile ? reauthorizationRequired : '无法核实当前账号仍是待办执行人，请刷新后重试。');
+      },
+    },
     'ledger.today': {
-      summary: '今天的待审批、跟进、日程、@我、待办与已完成',
+      summary: '今天的待审批、跟进、钉钉原生待办、日程、@我、待办与已完成',
       args: { localOnly: { type: 'boolean' } },
       expose: { agent: true },
       run: async (input, ctx) => {
         access = ctx.access;
-        await connecting;
+        if (input.localOnly === true) await connecting;
+        else await checkConnection();
         const version = generation;
-        const flows = input.localOnly === true ? undefined : await readFlows();
+        const sources = input.localOnly === true ? undefined : await todaySources();
         if (version !== generation) throw new Error('钉钉账号已切换，请刷新');
         const brief = buildBrief(requireStore().list({ status: 'all', limit: 500 }));
-        brief.flows = flows;
+        if (sources) Object.assign(brief, sources);
         // 首页显示手动便签，复制清单和钉钉推送只使用工作清单。
         const notes = input.localOnly === true && scope
           ? readManualItems(join(scope.dataDir, 'notes'), localDateKey()) : undefined;
@@ -1238,7 +1320,7 @@ const plugin = definePlugin({
       },
     },
     'ledger.sync': {
-      summary: '同步钉钉审批、日程和邮件，分别返回各来源状态',
+      summary: '同步钉钉审批、原生待办、日程和邮件，分别返回各来源状态',
       args: { maxNewPerSync: { type: 'number' } },
       expose: { agent: true },
       run: async (input, ctx) => {
@@ -1248,14 +1330,18 @@ const plugin = definePlugin({
         if (!active) throw new Error('插件尚未激活');
         await checkConnection();
         const version = generation;
-        const [mail, calendar, flows] = await Promise.all([
+        const [mail, calendar, sources] = await Promise.all([
           runSync(ctx, override).catch((error) => ({
             added: 0, scanned: 0, errors: [error instanceof Error ? error.message : '邮件同步失败'],
           })),
-          refreshCalendar(active), readFlows(true),
+          refreshCalendar(active), todaySources(true),
         ]);
         if (version !== generation) throw new Error('钉钉账号已切换，请刷新');
-        return { ...mail, calendar, flows: expiredProfile ? { pending: [], followUp: [], warning: connectionMessage } : flows };
+        if (expiredProfile) return {
+          ...mail, calendar, flows: { pending: [], followUp: [], warning: connectionMessage },
+          native: { items: [], warning: connectionMessage },
+        };
+        return { ...mail, calendar, ...sources };
       },
     },
     'ledger.status': {
@@ -1463,7 +1549,6 @@ const plugin = definePlugin({
       store = null;
       scope = null;
       access = null;
-      dws = null;
       running = false;
     },
   },

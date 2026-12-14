@@ -1,5 +1,5 @@
 import { definePlugin, type PluginCommand, type PluginResourceGroup } from '@work-studio/sdk';
-import { overviewRef, pendingRef, relatedRef, submittedRef } from './approval.js';
+import { todosRef, overviewRef, pendingRef, relatedRef, submittedRef } from './approval.js';
 import { approvalFolderBadge } from './live-engine.js';
 import { workstudio as approval } from './live-approval-engine.js';
 import { workstudio as ledger } from './ledger/engine.js';
@@ -16,7 +16,7 @@ function renameLedgerCommands(commands: Record<string, PluginCommand>): Record<s
 }
 
 /**
- * 侧栏统一入口：一个「今日待办」分组，日清页与审批三个视图并列。
+ * 侧栏统一入口：一个「今日待办」分组，日清、原生待办与审批视图并列。
  * 审批文件夹是 `dingtalk-oa://folder/...`，日清占用 `dingtalk-oa://ledger/...`，都交给页面路由分流。
  */
 const todayGroup: PluginResourceGroup = {
@@ -40,10 +40,11 @@ const todayGroup: PluginResourceGroup = {
         key: ledgerEntryRef,
         type: 'item',
         title: '今日日清',
-        subtitle: '审批 · 跟进 · 会议 · @我 · 邮件',
+        subtitle: '审批 · 待办 · 会议 · @我 · 邮件',
         meta: { ref: ledgerEntryRef },
         actions: ['open'],
       },
+      { key: todosRef, type: 'item', title: '钉钉原生待办', meta: { ref: todosRef, todoSummary: true }, actions: ['open'] },
       { key: overviewRef, type: 'item', title: '流程总览', meta: { ref: overviewRef }, actions: ['open'] },
       { key: submittedRef, type: 'item', title: '我发起的', badge: approvalFolderBadge(submittedRef), meta: { ref: submittedRef }, actions: ['open'] },
       { key: relatedRef, type: 'item', title: '与我相关', badge: approvalFolderBadge(pendingRef), meta: { ref: relatedRef }, actions: ['open'] },

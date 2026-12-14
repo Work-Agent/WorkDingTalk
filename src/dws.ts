@@ -205,6 +205,15 @@ export class DingTalkReader {
     return this.json(['auth', 'status', '--readonly']);
   }
 
+  executorTodos(profile: string) {
+    return this.json(['todo', '+get-my-tasks', '--status', 'false', '--role-types', 'executor',
+      '--all', '--max-pages', '40', '--profile', profile]);
+  }
+
+  todoDetail(profile: string, taskId: string) {
+    return this.json(['todo', 'task', 'get', '--task-id', taskId, '--profile', profile]);
+  }
+
   async list(source: 'list-pending' | 'list-submitted' | 'list-cc' | 'list-executed', query: string, page: number,
     until?: string, options: ApprovalListOptions = {}): Promise<Record<string, unknown>> {
     const args = ['oa', 'approval', source, '--limit', '20', '--page', String(page),
