@@ -142,11 +142,17 @@ export function ingestCalendar(
     const externalRef = `dingtalk:event:${event.eventId}`;
     const existing = store.findByRef(externalRef);
     if (existing) {
-      if (existing.dueAt !== event.startAt || existing.title !== event.title) {
+      const deepLink = event.detailUrl ?? event.meetingUrl;
+      if (
+        existing.dueAt !== event.startAt ||
+        existing.title !== event.title ||
+        existing.deepLink !== deepLink
+      ) {
         store.updateByRef(externalRef, {
           title: event.title,
           dueAt: event.startAt,
           summary: event.summary || existing.summary,
+          deepLink,
         });
         result.updated += 1;
       }
@@ -157,7 +163,7 @@ export function ingestCalendar(
       sourceType: 'dingtalk',
       sourceName: '钉钉日程',
       channel: null,
-      deepLink: null,
+      deepLink: event.detailUrl ?? event.meetingUrl,
       eventId: event.eventId,
       fromName: '钉钉日程',
       fromAddr: '',

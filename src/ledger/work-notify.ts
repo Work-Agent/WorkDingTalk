@@ -8,6 +8,7 @@
 
 import { createHash } from 'node:crypto';
 import type { PluginScope } from '@work-studio/sdk';
+import type { NotifyButton } from './notify.ts';
 
 export interface WorkNotifyConfig {
   enabled: boolean;
@@ -79,24 +80,33 @@ export async function sendWorkNotify(
   title: string,
   markdown: string,
   stillActive: () => boolean,
+  button?: NotifyButton | null,
 ): Promise<WorkNotifyResult> {
   const users = cleanUserIds(userIds);
   if (!users.length || users.some((id) => /[,\s]/.test(id))) return { ok: false, error: '没有可通知的 userid' };
   if (!config.appKey || !config.appSecret || !config.agentId) {
     return { ok: false, error: 'AppKey/AppSecret/AgentId 未配置完整' };
   }
-  const link = config.link.trim();
-  const text = link ? `${markdown}\n\n[打开日清工作台](${link})` : markdown;
   try {
     const token = await fetchAccessToken(config);
     if (!stillActive()) return { ok: false, error: '账号或提醒设置已变更' };
+    // action_card 带按钮，点击打开日程详情；没有可跳转链接时退回 markdown。
+    const msg =
+      button && /^(?:https?|dingtalk):\/\//i.test(button.url)
+        ? {
+            msgtype: 'action_card',
+            action_card: {
+              title: title.slice(0, 60),
+              markdown,
+              single_title: button.title.slice(0, 24),
+              single_url: button.url,
+            },
+          }
+        : { msgtype: 'markdown', markdown: { title, text: markdown } };
     const body = {
       agent_id: Number(config.agentId),
       userid_list: users.join(','),
-      msg: {
-        msgtype: 'markdown',
-        markdown: { title, text },
-      },
+      msg,
     };
     const url = `${SEND_URL}?access_token=${encodeURIComponent(token)}`;
     const response = await fetch(url, {

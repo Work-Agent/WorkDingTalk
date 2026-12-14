@@ -231,8 +231,7 @@ export function briefMarkdown(brief: Brief): string {
   if (lines.length === 2) lines.push('', '今天没有需要跟进的事项。');
   lines.push(
     '',
-    '---',
-    `> WorkStudio 日清工作台 · ${pad(now.getMonth() + 1)}-${pad(now.getDate())} ` +
+    `WorkStudio 日清工作台 · ${pad(now.getMonth() + 1)}-${pad(now.getDate())} ` +
       `${pad(now.getHours())}:${pad(now.getMinutes())} 发送`,
   );
   return lines.join('\n').slice(0, 3500);

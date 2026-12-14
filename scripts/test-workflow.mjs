@@ -1747,7 +1747,8 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.deepEqual(todos.map(item => item[1]).sort(), ['invitee', 'same']);
   assert.ok(todos.every(item => item[0] === 'second:same' && item[3] === due));
   assert.deepEqual(cards.slice(1).map(item => item.userid_list).sort(), ['invitee', 'same', 'same']);
-  assert.deepEqual(sent, ['second:same']);
+  // @我 推送与会议邀请都走单聊回退：first 期间 1 条 @我，second 期间 @我 + 会议邀请 2 条。
+  assert.deepEqual([...sent].sort(), ['first:same', 'second:same', 'second:same']);
   calendar = null;
   await run('switchProfile', { profile: 'first:same' });
   await run('dws.status');
@@ -1771,7 +1772,8 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.equal((await run('dws.status')).message, reauthorizationRequired);
   assert.equal(listeners.at(-1).stopped, true);
   assert.equal((await run('brief.send')).sent, false);
-  assert.deepEqual(sent, ['second:same']);
+  // 通知只随当前账号（second），切换后不回补已发记录。
+  assert.deepEqual([...sent].sort(), ['first:same', 'second:same', 'second:same']);
   DingTalkReader.prototype.json = originalJson;
   await run('switchProfile', { profile: 'first:same' });
   assert.equal((await run('status')).dingtalk.authorized, true);
@@ -2752,4 +2754,35 @@ test('PPTX uses slide order and joins runs without notes, skipped images or exte
   assert.throws(() => deck.read(3), /页码/);
   assert.throws(() => openSlides(zipSync({ ...fixture, 'ppt/presentation.xml': strToU8('<!DOCTYPE x><x/>') })), /异常/);
   assert.throws(() => openSlides(zipSync({ ...fixture, 'ppt/_rels/presentation.xml.rels':strToU8('<Relationships><Relationship Id="b" Type="doc/slide" TargetMode="External" Target="https://example.com/slide2.xml"/></Relationships>') })), /不一致/);
+});
+
+test('meeting invites parse .ics text and prefer the real meeting title', async () => {
+  const bundle = join(directory, 'meeting.mjs');
+  await build({ entryPoints: ['src/ledger/meeting.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { extractMeeting, parseIcs } = await import(pathToFileURL(bundle).href);
+  const ics = [
+    'BEGIN:VCALENDAR', 'BEGIN:VEVENT', 'SUMMARY:飞书项目同步会',
+    'DTSTART;TZID=Asia/Shanghai:20261215T143000', 'DTEND;TZID=Asia/Shanghai:20261215T153000',
+    'END:VEVENT', 'END:VCALENDAR',
+  ].join('\r\n');
+  const fromIcs = extractMeeting('转发：会议邀请', ics, '2026-12-14T03:00:00.000Z');
+  assert.equal(fromIcs.isInvite, true);
+  assert.equal(fromIcs.startAt, '2026-12-15T06:30:00.000Z');
+  assert.equal(fromIcs.title, '飞书项目同步会');
+  assert.equal(parseIcs('普通邮件') , null);
+  // 邮件插件把换行折成空格：单行 ICS 仍要能解析。
+  const collapsed = 'BEGIN:VCALENDAR BEGIN:VEVENT SUMMARY:飞书周会（ICS 解析测试） DTSTART;TZID=Asia/Shanghai:20261216T100000 DTEND;TZID=Asia/Shanghai:20261216T110000 LOCATION:线上 END:VEVENT END:VCALENDAR';
+  const fromCollapsed = parseIcs(collapsed);
+  assert.equal(fromCollapsed?.title, '飞书周会（ICS 解析测试）');
+  assert.equal(fromCollapsed?.startAt, '2026-12-16T02:00:00.000Z');
+  assert.equal(fromCollapsed?.location, '线上');
+  // 正文标题优先于邮件主题；发送时间头不当作会议时间。
+  const body = ['发件人：张三', '发送时间：2026年12月13日(周日) 13:22', '', '会议主题：产品周会评审', '会议时间：12月15日 14:30'].join('\n');
+  const fromBody = extractMeeting('Fwd: 产品周会评审邀请', body, '2026-12-14T03:00:00.000Z');
+  assert.equal(fromBody.title, '产品周会评审');
+  assert.equal(fromBody.startAt, '2026-12-15T06:30:00.000Z');
+  // 飞书转发句式。
+  const feishu = extractMeeting('Fwd: 张三 邀请你参加会议', '张三 邀请你参加「季度复盘」\n时间：明天 10:00', '2026-12-14T03:00:00.000Z');
+  assert.equal(feishu.title, '季度复盘');
+  assert.equal(feishu.startAt, '2026-12-15T02:00:00.000Z');
 });

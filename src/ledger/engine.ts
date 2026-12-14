@@ -38,10 +38,13 @@ import {
 } from './note.ts';
 import { syncMail } from './mail-source.ts';
 import {
+  meetingCardButton,
   meetingDetectedCard,
   meetingReminderMarkdown,
   meetingReminderTitle,
+  mentionCard,
 } from './notify.ts';
+import type { NotifyButton } from './notify.ts';
 import { readWorkNotify, saveWorkNotify, sendWorkNotify } from './work-notify.ts';
 import { LedgerStore } from './store.ts';
 import {
@@ -184,18 +187,28 @@ function schedule(active: PluginScope): void {
 }
 
 async function tryWorkNotice(
-  active: PluginScope, client: DwsClient, ids: string[], message: { title: string; text: string },
+  active: PluginScope,
+  client: DwsClient,
+  ids: string[],
+  message: { title: string; text: string; button?: NotifyButton },
   stillActive: () => boolean,
 ) {
   const robot = await readWorkNotify(active, client.account.profile).catch(() => null);
   if (!robot?.enabled || !stillActive()) return null;
-  return sendWorkNotify(robot, ids, message.title, message.text, stillActive);
+  return sendWorkNotify(
+    robot,
+    ids,
+    message.title,
+    message.text,
+    stillActive,
+    message.button,
+  );
 }
 
 // 会前提醒创建待办，日清和会议邀请保留完整正文。
 async function notify(
   active: PluginScope,
-  message: { title: string; text: string },
+  message: { title: string; text: string; button?: NotifyButton },
   mode: 'summary' | 'meeting' | 'test' = 'summary',
   dueAt?: string,
 ) {
@@ -228,7 +241,10 @@ async function announceMeeting(task: TaskRow): Promise<void> {
   const marker = `detected:${task.id}`;
   const sent = store?.meta(marker);
   if (sent === task.dueAt || sent === '1') return;
-  const result = await notify(active, meetingDetectedCard(task));
+  const result = await notify(active, {
+    ...meetingDetectedCard(task),
+    button: meetingCardButton(task) ?? undefined,
+  });
   if (client !== dws) return;
   if (result.ok) store?.setMeta(marker, task.dueAt ?? '1');
 }
@@ -278,14 +294,41 @@ async function sendSoon(active: PluginScope, task: TaskRow): Promise<void> {
   if (Date.parse(task.dueAt) <= Date.now()) return;
   const client = dws;
   const leadMinutes = Math.round((Date.parse(task.dueAt) - Date.now()) / 60_000);
-  const result = await notify(active, {
-    title: meetingReminderTitle(task), text: meetingReminderMarkdown(task, { leadMinutes }),
-  }, 'meeting', task.dueAt);
+  const result = await notify(
+    active,
+    {
+      title: meetingReminderTitle(task),
+      text: meetingReminderMarkdown(task, { leadMinutes }),
+      button: meetingCardButton(task) ?? undefined,
+    },
+    'meeting',
+    task.dueAt,
+  );
   if (client !== dws) return;
   if (result.ok) store?.setMeta(marker, task.dueAt);
 }
 
 /** 仅在当前账号开启后给其他参会人排提醒。 */
+
+async function announceMention(task: TaskRow): Promise<void> {
+  const active = scope;
+  if (!active) return;
+  const marker = `mention:${task.id}`;
+  if (store?.meta(marker)) return;
+  try {
+    const result = await notify(active, mentionCard(task));
+    if (!result.ok) {
+      active.log.warn(`@我 通知发送失败：${result.error ?? '未知错误'}`);
+      return;
+    }
+    store?.setMeta(marker, '1');
+  } catch (error) {
+    active.log.warn(
+      `@我 通知发送失败：${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 function scheduleAttendees(active: PluginScope, task: TaskRow): void {
   const config = resolveConfig(rawSettingsFromScope(active), dws?.account.profile);
   if (!config.attendeeNotifyEnabled) return;
@@ -352,9 +395,17 @@ async function sendAttendees(active: PluginScope, task: TaskRow): Promise<void> 
   const title = meetingReminderTitle(task);
   const stillActive = () => client === dws && Date.now() < start &&
     resolveConfig(rawSettingsFromScope(active), client.account.profile).attendeeNotifyEnabled;
-  const work = await tryWorkNotice(active, client, recipients.map((item) => item.userId), {
-    title, text: meetingReminderMarkdown(task, { leadMinutes: minutes }),
-  }, stillActive);
+  const work = await tryWorkNotice(
+    active,
+    client,
+    recipients.map((item) => item.userId),
+    {
+      title,
+      text: meetingReminderMarkdown(task, { leadMinutes: minutes }),
+      button: meetingCardButton(task) ?? undefined,
+    },
+    stillActive,
+  );
   if (client !== dws) return;
   let failed = 0;
   let sent = 0;
@@ -592,6 +643,20 @@ async function syncCalendar(
     active.log.warn(`[dws] 日程同步失败：${result.error}`);
     return { ok: false, added: 0, updated: 0, events: 0, error: result.error };
   }
+  // +week 只返回标题/起止；临近日程补一次详情，拿到线上会议与详情链接。
+  const horizon = Date.now() + 12 * 60 * 60 * 1000;
+  await Promise.all(
+    result.events.map(async (event) => {
+      if (!event.startAt) return;
+      const start = Date.parse(event.startAt);
+      if (Number.isNaN(start) || start > horizon) return;
+      const links = await client.eventLinks(event.eventId).catch(() => null);
+      if (!links) return;
+      event.detailUrl = event.detailUrl ?? links.detailUrl;
+      event.meetingUrl = event.meetingUrl ?? links.meetingUrl;
+    }),
+  );
+  if (client !== dws) return { ...failed, error: '钉钉账号已切换' };
   const ingested = ingestCalendar(
     ledger,
     result.events,
@@ -716,6 +781,8 @@ function startListener(active: PluginScope): void {
       if (result.added) {
         active.log.info(`[dws] 新增 @我 待办：${result.title}`);
         emitChanged({ source: 'dingtalk', id: result.id });
+        const task = result.id ? ledger.get(result.id) : null;
+        if (task) void announceMention(task);
       }
     },
     exit: (code, stderr) => {
@@ -1267,11 +1334,71 @@ const plugin = definePlugin({
         const active = scope;
         if (!active) throw new Error('插件尚未激活');
         await checkConnection();
+        const client = dws;
+        const link = client
+          ? (await readWorkNotify(active, client.account.profile).catch(() => null))?.link.trim()
+          : '';
         const result = await notify(active, {
-          title: '【测试】WorkStudio 日清工作台', text: '### 工作通知测试\n\nWorkStudio 日清工作台已接通。',
+          title: '【测试】WorkStudio 日清工作台',
+          text: '### 工作通知测试\n\nWorkStudio 日清工作台已接通。',
+          button:
+            link && /^https:\/\/[^/]*dingtalk(apps)?\.com(\/|$)/i.test(link)
+              ? { title: '查看今日日程', url: link }
+              : undefined,
         }, 'test');
         if (!result.ok) throw new Error(result.error ?? '发送失败');
         return result;
+      },
+    },
+    'ledger.notify.preview': {
+      summary: '发送示例卡片（email-invite / meeting-reminder / mention）',
+      args: { scenario: { type: 'string', required: true } },
+      expose: { agent: true },
+      run: async (input) => {
+        const active = scope;
+        if (!active) throw new Error('插件尚未激活');
+        const scenario = String(input.scenario ?? '');
+        const now = Date.now();
+        const leadMinutes = 10;
+        const dueAt = new Date(now + 2 * 60 * 60 * 1000).toISOString();
+        const t = { id: `preview-${scenario}`, dueAt } as unknown as TaskRow;
+        if (scenario === 'email-invite') {
+          const card = meetingDetectedCard({
+            ...t,
+            title: '飞书项目同步会（邮件邀请）',
+            fromName: 'meeting-demo@outlook.com',
+            summary: '来自邮件：For Monday 11:00-12:00 KSA，线上会议链接。',
+          } as unknown as TaskRow);
+          const result = await notify(active, card, 'test');
+          if (!result.ok) throw new Error(result.error ?? '发送失败');
+          return result;
+        }
+        if (scenario === 'meeting-reminder') {
+          const reminder = {
+            ...t,
+            title: '飞书项目同步会（会前提醒）',
+            channel: '邮件邀请',
+          } as unknown as TaskRow;
+          const result = await notify(
+            active,
+            { title: meetingReminderTitle(reminder), text: meetingReminderMarkdown(reminder, { leadMinutes }) },
+            'test',
+          );
+          if (!result.ok) throw new Error(result.error ?? '发送失败');
+          return result;
+        }
+        if (scenario === 'mention') {
+          const card = mentionCard({
+            id: 'preview-mention',
+            title: '把方案文档发我一下',
+            channel: '产品讨论群',
+            summary: '@你：方案文档发我一下，我下午同步一下进度。',
+          });
+          const result = await notify(active, card, 'test');
+          if (!result.ok) throw new Error(result.error ?? '发送失败');
+          return result;
+        }
+        throw new Error('未知场景，可用：email-invite / meeting-reminder / mention');
       },
     },
   },

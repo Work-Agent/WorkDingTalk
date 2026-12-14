@@ -17,6 +17,10 @@ export interface CalendarEvent {
   summary: string;
   startAt: string | null;
   endAt: string | null;
+  /** 钉钉日历详情页链接（extendedProperties.privateProperties.dingtalkDetailUrl）。 */
+  detailUrl: string | null;
+  /** 线上会议地址（onlineMeetingInfo.url）。 */
+  meetingUrl: string | null;
 }
 
 /** 日程参会人：dws calendar +attendee-list 的字段。 */
@@ -90,6 +94,10 @@ function normTime(value: unknown): string | null {
   );
 }
 
+function isJumpLink(value: string): boolean {
+  return /^https?:\/\//i.test(value) || /^dingtalk:\/\//i.test(value);
+}
+
 /** 从 +week/agenda 的返回里挑出「有 id、有标题、有开始时间」的日程。 */
 export function collectCalendarEvents(payload: unknown): CalendarEvent[] {
   const events: CalendarEvent[] = [];
@@ -115,6 +123,16 @@ export function collectCalendarEvents(payload: unknown): CalendarEvent[] {
       ]).toLowerCase();
       if (!seen.has(id) && !/cancel|delete|remove/.test(status)) {
         seen.add(id);
+        const extended = asRecord(record['extendedProperties']);
+        const privateProps = extended
+          ? asRecord(extended['privateProperties'])
+          : null;
+        const detail = pickString(privateProps, [
+          'dingtalkDetailUrl',
+          'detailUrl',
+        ]);
+        const online = asRecord(record['onlineMeetingInfo']);
+        const meeting = pickString(online, ['url', 'meetingUrl']);
         events.push({
           eventId: id,
           title,
@@ -124,6 +142,8 @@ export function collectCalendarEvents(payload: unknown): CalendarEvent[] {
             normTime(record['end']) ??
             normTime(record['endTime']) ??
             normTime(record['end_time']),
+          detailUrl: isJumpLink(detail) ? detail : null,
+          meetingUrl: isJumpLink(meeting) ? meeting : null,
         });
       }
     }
@@ -304,6 +324,16 @@ export class DwsClient {
         child.kill('SIGTERM');
       },
     };
+  }
+
+  /** 读取单个日程的完整链接（+week 不返回线上会议与详情地址）。 */
+  async eventLinks(eventId: string): Promise<{ detailUrl: string | null; meetingUrl: string | null }> {
+    const result = await this.run(['calendar', '+get', '--event', eventId, '-f', 'json'], 30_000);
+    if (!result.stdout) return { detailUrl: null, meetingUrl: null };
+    const found = collectCalendarEvents(parseJsonOutput(result.stdout)).find(
+      (event) => event.eventId === eventId,
+    );
+    return { detailUrl: found?.detailUrl ?? null, meetingUrl: found?.meetingUrl ?? null };
   }
 
   /** 拉取本周（含今天）的主日历日程。 */
