@@ -11,7 +11,10 @@ export interface MeetingInfo {
 }
 
 const INVITE =
-  /(会议邀请|邀请您参加|邀请您出席|邀请函|日程邀请|日历邀请|敬请出席|请出席|meeting invitation|calendar invitation|you are invited)/i;
+  /(会议邀请|邀请您参加|邀请您出席|邀请函|日程邀请|日历邀请|敬请出席|请出席|meeting invitation|calendar invitation|meeting invite|invite you|you are invited|you'?re invited)/i;
+/** 会议系统链接：转发/国际邀请里没有「会议邀请」字样，但带加入链接，同样按邀请处理。 */
+const CONFERENCE =
+  /https?:\/\/(?:teams\.microsoft\.com\/(?:meet|meeting|_)|[\w.-]*zoom\.us\/(?:j|my|wc)\/|meet\.google\.com\/[\w-]+|[\w.-]*webex\.com\/(?:meet|join)|[\w.-]*voovmeeting\.com\/|meeting\.tencent\.com\/)/i;
 const MEETING =
   /(会议|会晤|meeting|webex|zoom|teams|腾讯会议|钉钉会议|飞书会议|日程邀请)/i;
 const EXCLUDE = /(纪要|记录|回顾|minutes|recap)/i;
@@ -126,6 +129,67 @@ function parseStart(text: string, receivedIso: string | null): string | null {
     if (iso) return iso;
   }
 
+  // For Monday from 11:00 to 12:00 AM KSA / tomorrow 11:00 AM
+  const weekday =
+    /\b(?:(?:on|for)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday|today|tomorrow)\b[^\n]{0,80}?\b(\d{1,2}):(\d{2})\s*(?:(?:to|-|–)\s*\d{1,2}:\d{2}\s*)?(am|pm)?/i.exec(
+      text,
+    );
+  if (weekday) {
+    const base = new Date(received);
+    if (Number.isNaN(base.getTime())) base.setTime(Date.now());
+    const label = weekday[1]!.toLowerCase();
+    let dayOffset = 0;
+    if (label === 'tomorrow') dayOffset = 1;
+    else if (label !== 'today') {
+      const names = [
+        'sunday',
+        'monday',
+        'tuesday',
+        'wednesday',
+        'thursday',
+        'friday',
+        'saturday',
+      ];
+      dayOffset = (names.indexOf(label) - base.getDay() + 7) % 7;
+    }
+    let hour = Number(weekday[2]);
+    const period = (weekday[4] ?? '').toUpperCase();
+    if (period === 'PM' && hour < 12) hour += 12;
+    if (period === 'AM' && hour === 12) hour = 0;
+    const tail = text.slice(
+      weekday.index + weekday[0].length,
+      weekday.index + weekday[0].length + 24,
+    );
+    let iso: string | null = null;
+    if (/(KSA|Riyadh|UTC\+?3)/i.test(tail)) {
+      // 沙特时间（UTC+3）换算成绝对时刻。
+      const utc = Date.UTC(
+        base.getFullYear(),
+        base.getMonth(),
+        base.getDate() + dayOffset,
+        hour - 3,
+        Number(weekday[3]),
+        0,
+      );
+      iso = new Date(utc).toISOString();
+    } else {
+      iso = makeDate(
+        base.getFullYear(),
+        base.getMonth() + 1,
+        base.getDate() + dayOffset,
+        hour,
+        Number(weekday[3]),
+      );
+    }
+    if (iso) {
+      // 当天但时刻已过：按下一周同一时间处理。
+      if (new Date(iso).getTime() - base.getTime() < -60 * 60 * 1000) {
+        iso = new Date(new Date(iso).getTime() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      }
+      return iso;
+    }
+  }
+
   // June 5, 2026 2:00 PM / Jun 5 at 14:00
   const en =
     /\b(Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+(\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(\d{4}))?\s*(?:at\s+)?(\d{1,2}):(\d{2})\s*(AM|PM)?/i.exec(
@@ -164,6 +228,20 @@ function parseStart(text: string, receivedIso: string | null): string | null {
 }
 
 /** 判断是否会议邀请，并尽量解析开始时间。 */
+/** 去掉邮件头/转发头里的时间行，避免把「发送时间：12月13日 13:22」当成会议时间。 */
+function stripMailHeaders(text: string): string {
+  return text
+    .split('\n')
+    .filter(
+      (line) =>
+        !/^\s*>?\s*(发件人|发送时间|收件人|抄送|密送|主题|日期|From|Sent|To|Cc|Bcc|Subject|Date)\s*[:：]/i.test(
+          line,
+        ),
+    )
+    .filter((line) => !/^\s*>?\s*-{6,}\s*$/.test(line))
+    .join('\n');
+}
+
 export function extractMeeting(
   subject: string,
   text: string,
@@ -173,9 +251,10 @@ export function extractMeeting(
   if (EXCLUDE.test(subject) && !INVITE.test(subject)) {
     return { isInvite: false, startAt: null };
   }
-  const haystack = `${subject}\n${text}`;
+  const haystack = `${subject}\n${stripMailHeaders(text)}`;
   const invite =
     INVITE.test(haystack) ||
+    CONFERENCE.test(haystack) ||
     (/(邀请|出席|参加)/.test(haystack) && MEETING.test(haystack));
   if (!invite) return { isInvite: false, startAt: null };
   return { isInvite: true, startAt: parseStart(haystack, receivedAt) };

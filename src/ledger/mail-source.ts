@@ -45,6 +45,61 @@ function accountIdOf(ref: string): string {
   return ref.replace(/^email:\/\//, '').split('/')[0] ?? '';
 }
 
+const UPGRADE_AT = 'mailUpgradeAt';
+
+/**
+ * 历史待办复核：邮件规则升级后（如新增英文邀请识别），把最近仍打开、
+ * 由启发式判定为待办的邮件重新读一遍，识别为会议的升级成会议。
+ * 每天最多跑一次，只读前 10 条，避免频繁拉正文。
+ */
+async function upgradeRecentTodos(deps: SyncDeps): Promise<void> {
+  const last = deps.store.meta(UPGRADE_AT);
+  if (last && Date.now() - Date.parse(last) < 24 * 60 * 60 * 1000) return;
+  const cutoff = Date.now() - deps.config.scanDays * 24 * 60 * 60 * 1000;
+  const tasks = deps.store
+    .list({ status: 'open', source: 'email', limit: 100 })
+    .filter(
+      (task) =>
+        task.externalRef &&
+        task.confidence < 0.9 &&
+        (!task.receivedAt || Date.parse(task.receivedAt) >= cutoff) &&
+        (task.kind === 'todo' ||
+          (task.kind === 'meeting' && (!task.dueAt || Date.parse(task.dueAt) < Date.now()))),
+    )
+    .slice(0, 10);
+  for (const task of tasks) {
+    let body = '';
+    try {
+      const full = await deps.access.read(task.externalRef!);
+      body = full.map((item) => text(item.text)).find(Boolean) ?? '';
+    } catch {
+      continue;
+    }
+    if (!body) continue;
+    try {
+      const decision = await deps.classify({
+        fromName: task.fromName,
+        fromAddr: task.fromAddr,
+        subject: task.subject,
+        text: body.slice(0, 4000),
+        date: task.receivedAt,
+      });
+      if (decision.needsAction && decision.kind === 'meeting') {
+        const promoted = deps.store.promoteMeeting(task.id, {
+          dueAt: decision.dueAt,
+          title: decision.title,
+          summary: decision.summary,
+        });
+        if (promoted) deps.log.info(`历史邮件待办升级为会议：${decision.title}`);
+      }
+    } catch {
+      // 判定失败留到下次同步。
+    }
+    await sleep(120);
+  }
+  deps.store.setMeta(UPGRADE_AT, new Date().toISOString());
+}
+
 /** 邮件插件是软依赖：它没装/没激活时返回可读的错误，而不是让同步崩掉。 */
 export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
   const result: SyncResult = {
@@ -68,16 +123,17 @@ export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
     return result;
   }
 
+  await upgradeRecentTodos(deps);
   const merged = deps.store.collapseThreads();
   if (merged > 0) deps.log.info(`同一会话的重复待办已合并 ${merged} 条`);
   // 同一会话只落一条待办：已有的打开/已忽略线程不再重复建。
-  const seenThreads = new Set(
-    deps.store
-      .list({ status: 'all', limit: 500 })
-      .filter((task) => task.status !== 'done')
-      .map((task) => threadKey(task.subject))
-      .filter(Boolean),
-  );
+  // 若同一会话里的新邮件被识别为会议邀请，则把原有待办升级为会议。
+  const seenThreads = new Map<string, string>();
+  for (const task of deps.store.list({ status: 'all', limit: 500 })) {
+    if (task.status === 'done') continue;
+    const key = threadKey(task.subject);
+    if (key && !seenThreads.has(key)) seenThreads.set(key, task.id);
+  }
   const cutoff = Date.now() - deps.config.scanDays * 24 * 60 * 60 * 1000;
   const wanted = new Set(deps.config.folders.map((name) => name.toLowerCase()));
   wanted.add('inbox');
@@ -187,7 +243,16 @@ export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
         }
 
         const key = threadKey(subject);
-        if (seenThreads.has(key)) {
+        const existing = seenThreads.get(key);
+        if (existing) {
+          if (decision.kind === 'meeting') {
+            const promoted = deps.store.promoteMeeting(existing, {
+              dueAt: decision.dueAt,
+              title: decision.title,
+              summary: decision.summary,
+            });
+            if (promoted) deps.log.info(`同会话邮件已升级为会议：${decision.title}`);
+          }
           lastUid = entry.uid;
           result.skipped += 1;
           continue;
@@ -215,7 +280,7 @@ export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
           classification: decision.source,
         });
         if (inserted) {
-          seenThreads.add(key);
+          seenThreads.set(key, inserted);
           result.added += 1;
           result.newTaskIds.push(inserted);
         } else result.skipped += 1;

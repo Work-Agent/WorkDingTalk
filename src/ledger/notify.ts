@@ -10,6 +10,13 @@ import type { TaskRow } from './types.ts';
 export interface MarkdownMessage {
   title: string;
   text: string;
+  /** 工作通知卡片按钮：只有 http(s) 链接才可点击。 */
+  button?: NotifyButton;
+}
+
+export interface NotifyButton {
+  title: string;
+  url: string;
 }
 
 export interface NotifyResult {
@@ -26,7 +33,7 @@ function stamp(now: Date = new Date()): string {
 
 /** 通知落款：和真实应用通知一样带来源与时间。 */
 function footer(note: string): string {
-  return `\n\n---\n> WorkStudio 日清工作台 · ${stamp()}${note ? ` · ${note}` : ''}`;
+  return `\n\nWorkStudio 日清工作台 · ${stamp()}${note ? ` · ${note}` : ''}`;
 }
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -76,7 +83,7 @@ export function meetingDetectedCard(task: TaskRow): MarkdownMessage {
   if (task.summary) {
     lines.push('', `内容简介：${task.summary}`);
   }
-  lines.push(`\n已加入待办工作台，原文：${task.externalRef ?? '—'}`);
+  lines.push('', '已加入待办工作台，可在工作台里查看并处理。');
   lines.push(footer(`任务 ${task.id}`));
   return {
     title: `会议邀请：${task.title}`,
@@ -84,9 +91,36 @@ export function meetingDetectedCard(task: TaskRow): MarkdownMessage {
   };
 }
 
+
+/** 检测到「@我」时的卡片。 */
+export function mentionCard(
+  task: Pick<TaskRow, 'id' | 'title' | 'channel' | 'summary'>,
+): MarkdownMessage {
+  const lines = [
+    '### 📩 收到「@我」',
+    '',
+    `**${task.title}**`,
+    '',
+    `来源：${task.channel || '钉钉消息'}  `,
+  ];
+  if (task.summary) lines.push('', `内容：${task.summary}`);
+  lines.push('', '已加入待办工作台，可在工作台里查看并处理。');
+  lines.push(footer(`任务 ${task.id}`));
+  return { title: `@我：${task.title}`, text: lines.join('\n') };
+}
+
 /** 会前待办的标题：钉钉待办卡片上显示的就是这一行。 */
 export function meetingReminderTitle(task: TaskRow): string {
   return `会议提醒：${task.title}`;
+}
+
+/** 日历任务是否有可跳转的详情/会议链接。 */
+export function meetingCardButton(task: Pick<TaskRow, 'deepLink'>): NotifyButton | null {
+  const url = task.deepLink?.trim() ?? '';
+  const isClient = /^dingtalk:\/\//i.test(url);
+  const isWeb = /^https?:\/\//i.test(url);
+  if (!isClient && !isWeb) return null;
+  return { title: isClient ? '加入会议' : '查看日程', url };
 }
 
 /** 会前提醒的工作通知正文（markdown 卡片）。 */
@@ -103,10 +137,7 @@ export function meetingReminderMarkdown(
     `🕒 时间：${fmtWhenLong(task.dueAt)}`,
   ];
   if (task.channel) lines.push(`📌 来源：${task.channel}`);
-  lines.push(
-    '',
-    `> 距会议开始约 ${lead} 分钟。`,
-  );
+  lines.push('', `距会议开始约 ${lead} 分钟。`);
   lines.push(footer(`任务 ${task.id}`));
   return lines.join('\n');
 }

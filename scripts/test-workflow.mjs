@@ -1723,7 +1723,8 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.deepEqual(todos.map(item => item[1]).sort(), ['invitee', 'same']);
   assert.ok(todos.every(item => item[0] === 'second:same' && item[3] === due));
   assert.deepEqual(cards.slice(1).map(item => item.userid_list).sort(), ['invitee', 'same', 'same']);
-  assert.deepEqual(sent, ['second:same']);
+  // @我 推送与会议邀请都走单聊回退：first 期间 1 条 @我，second 期间 @我 + 会议邀请 2 条。
+  assert.deepEqual([...sent].sort(), ['first:same', 'second:same', 'second:same']);
   calendar = null;
   await run('switchProfile', { profile: 'first:same' });
   await run('dws.status');
@@ -1746,7 +1747,8 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.equal((await run('dws.status')).message, reauthorizationRequired);
   assert.equal(listeners.at(-1).stopped, true);
   assert.equal((await run('brief.send')).sent, false);
-  assert.deepEqual(sent, ['second:same']);
+  // 通知只随当前账号（second），切换后不回补已发记录。
+  assert.deepEqual([...sent].sort(), ['first:same', 'second:same', 'second:same']);
   DingTalkReader.prototype.json = originalJson;
   await run('switchProfile', { profile: 'first:same' });
   assert.equal((await run('status')).dingtalk.authorized, true);

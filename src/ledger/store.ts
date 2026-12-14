@@ -326,7 +326,12 @@ export class LedgerStore {
   /** 日程变更：只更新标题/时间/摘要，不覆盖用户状态。 */
   updateByRef(
     externalRef: string,
-    patch: { title?: string; summary?: string; dueAt?: string | null },
+    patch: {
+      title?: string;
+      summary?: string;
+      dueAt?: string | null;
+      deepLink?: string | null;
+    },
   ): TaskRow | null {
     const now = new Date().toISOString();
     const result = this.db
@@ -335,6 +340,7 @@ export class LedgerStore {
            title = COALESCE(?, title),
            summary = COALESCE(?, summary),
            due_at = COALESCE(?, due_at),
+           deep_link = COALESCE(?, deep_link),
            updated_at = ?
          WHERE external_ref = ?`,
       )
@@ -342,10 +348,38 @@ export class LedgerStore {
         patch.title ?? null,
         patch.summary ?? null,
         patch.dueAt ?? null,
+        patch.deepLink ?? null,
         now,
         this.scopedRef(externalRef),
       ) as { changes: number };
     return Number(result.changes) > 0 ? this.findByRef(externalRef) : null;
+  }
+
+  /** 同会话先落成待办、后续邮件确认为会议时升级类型与时间（不覆盖用户状态）。 */
+  promoteMeeting(
+    id: string,
+    patch: { dueAt?: string | null; title?: string; summary?: string },
+  ): TaskRow | null {
+    const now = new Date().toISOString();
+    const result = this.db
+      .prepare(
+        `UPDATE tasks SET
+           kind = 'meeting',
+           type_label = '会议',
+           title = COALESCE(?, title),
+           summary = COALESCE(?, summary),
+           due_at = COALESCE(?, due_at),
+           updated_at = ?
+         WHERE id = ? AND status = 'open'`,
+      )
+      .run(
+        patch.title ?? null,
+        patch.summary ?? null,
+        patch.dueAt ?? null,
+        now,
+        id,
+      ) as { changes: number };
+    return Number(result.changes) > 0 ? this.get(id) : null;
   }
 
   /** 人工改类型：同时更新展示标签。 */
