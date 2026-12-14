@@ -5,7 +5,9 @@ const recordsRoot = 'dingtalk-oa://overview/';
 export type OverviewPeriod = 7 | 30;
 export type OverviewKind = 'handled' | 'active' | 'finished';
 export type FlowRole = 'started' | 'pending' | 'handled';
+export type ReminderEntry = { at: number; count: number; accepted: boolean };
 export type ApprovalTimingRow = {
+  lastReminder?: ReminderEntry;
   ref: string;
   title: string;
   subject?: string;
@@ -80,4 +82,31 @@ export function overviewRecordsView(ref: string): { kind: OverviewKind; period?:
   if (extra !== undefined || (kind !== 'handled' && kind !== 'active' && kind !== 'finished')) return;
   if (days === undefined) return { kind };
   if (kind !== 'active' && (days === '7' || days === '30')) return { kind, period: days === '7' ? 7 : 30 };
+}
+
+export type DurationSample = { ref: string; title: string; template: string; elapsed: number; finishedAt: number };
+export type ApprovalDurations = {
+  from: string; readAt: number; partial: boolean; unmeasured: number;
+  count: number; average?: number; median?: number; overDay: number;
+  groups: Array<{ template: string; count: number; average: number }>;
+  longest: DurationSample[];
+};
+
+export function summarizeDurations(rows: DurationSample[], from: string, readAt: number, partial: boolean, unmeasured: number): ApprovalDurations {
+  const sorted = [...rows].sort((a,b) => b.elapsed - a.elapsed);
+  const count = sorted.length;
+  const grouped = new Map<string, { count: number; total: number }>();
+  let total = 0;
+  for (const { template, elapsed } of sorted) {
+    total += elapsed;
+    const entry = grouped.get(template) ?? { count: 0, total: 0 };
+    entry.count++;
+    entry.total += elapsed;
+    grouped.set(template, entry);
+  }
+  const groups = [...grouped].map(([template, item]) => ({ template, count: item.count, average: item.total / item.count }))
+    .sort((a,b) => b.average - a.average);
+  const median = count ? (sorted[Math.floor((count-1)/2)]!.elapsed + sorted[Math.floor(count/2)]!.elapsed) / 2 : undefined;
+  return { from, readAt, partial, unmeasured, count, average: count ? total / count : undefined, median,
+    overDay: sorted.filter(row => row.elapsed > timingDay).length, groups, longest: sorted.slice(0,3) };
 }

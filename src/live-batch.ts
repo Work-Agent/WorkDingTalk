@@ -1,3 +1,8 @@
+import type { PluginScope } from '@work-studio/sdk';
+import { reminderJournal, mayRequireEdit } from './approval-followup.js';
+import { readWorkNotify } from './ledger/work-notify.js';
+import { allowedOperations, operationChoices, operationContext, planOperation, runOperation, checkOperation, type OperationReceipt } from './review-operations.js';
+import { operationLabels, type Operation, type OperationInput, type ReviewOptions } from './single-review-contract.js';
 import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { DingTalkReader, object } from './dws.js';
@@ -33,8 +38,14 @@ class ApprovalClient extends DingTalkReader {
       : [action, '--instance-id', instance, '--task-id', task];
     return this.json(['oa', 'approval', ...args, '--profile', profile, '--yes', ...(remark ? ['--remark', remark] : [])], true);
   }
-  searchPerson(profile: string, name: string) {
-    return this.json(['aisearch', 'person', '--query', name, '--dimension', 'name', '--profile', profile]);
+  taskInfo(profile: string, command: 'revert-activities' | 'ding-info', task: string) {
+    return this.json(['oa', 'approval', command, '--task-id', task, '--profile', profile]);
+  }
+  executeOperation(profile: string, args: string[]) {
+    return this.json([...args, '--profile', profile, '--yes'], true);
+  }
+  searchPerson(profile: string, name: string, dimension = 'name') {
+    return this.json(['aisearch', 'person', '--query', name, '--dimension', dimension, '--profile', profile]);
   }
   person(profile: string, id: string) {
     return this.json(['contact', 'user', 'get', '--ids', id, '--profile', profile]);
@@ -42,7 +53,7 @@ class ApprovalClient extends DingTalkReader {
 }
 
 type LiveApprovalClient = Pick<ApprovalClient, 'account' | 'forms' | 'pending' | 'instance' | 'tasks' | 'approve'>;
-type SingleClient = Pick<ApprovalClient, 'account' | 'instance' | 'tasks' | 'review' | 'searchPerson' | 'person'>;
+type SingleClient = Pick<ApprovalClient, 'account' | 'instance' | 'tasks' | 'review' | 'searchPerson' | 'person' | 'taskInfo' | 'executeOperation' | 'detail' | 'list'>;
 type Owner = { profile: string; userId: string; corpId: string; corpName: string };
 const validId = /^[A-Za-z0-9_-]{1,160}$/;
 
@@ -65,14 +76,17 @@ async function account(client: Pick<ApprovalClient, 'account'>): Promise<Owner> 
 }
 
 async function verifyTask(client: Pick<ApprovalClient, 'instance' | 'tasks'>, owner: Owner, instance: string,
-  code?: string, taskId?: string) {
-  const detail = object((await client.instance(owner.profile, instance)).result);
-  if (!detail || detail.processInstanceId !== instance || detail.status !== 'RUNNING'
+  code?: string, taskId?: string, known?: Record<string, unknown>) {
+  const detail = known ?? object((await client.instance(owner.profile, instance)).result);
+  if (!detail || (detail.corpId !== undefined && detail.corpId !== owner.corpId) || detail.processInstanceId !== instance || detail.status !== 'RUNNING'
     || (code !== undefined && detail.processCode !== code)) return;
+  if (mayRequireEdit(detail, owner.userId)) return;
   const candidates = rows(detail.tasks).filter((task) => task.userId === owner.userId && task.taskStatus === 'RUNNING' && task.taskResult === 'NONE');
   const id = idOf(candidates[0]?.taskId);
   if (candidates.length !== 1 || !/^\d+$/.test(id) || (taskId !== undefined && id !== taskId)) return;
-  const list = rows(object((await client.tasks(owner.profile, instance)).result)?.taskIdList);
+  const response = await client.tasks(owner.profile, instance);
+  if (response.success === false || response.ok === false) return;
+  const list = rows(object(response.result)?.taskIdList);
   if (!list.some((item) => idOf(item.taskId) === id)) return;
   const title = detail.processInstanceTitle ?? detail.title;
   return { taskId: id, title: typeof title === 'string' && title !== instance ? title : '钉钉审批单' };
@@ -170,8 +184,12 @@ export function activateLiveBatch(dataDir: string) {
   return makeLiveBatchBackend(new ApprovalClient(join(dataDir, 'dws')), batchTaskReservation(dataDir));
 }
 
-export function makeSingleReview(client: SingleClient, reserve: ReturnType<typeof batchTaskReservation>, changed: () => void) {
-  const pending = new Map<string, { owner: Owner; expires: number; id: string; taskId: string; recipientId?: string; view: SingleReviewPreview }>();
+export function makeSingleReview(client: SingleClient, reserve: ReturnType<typeof batchTaskReservation>, changed: () => void,
+  robot: (profile: string) => Promise<string | undefined> = async () => undefined,
+  journal?: ReturnType<typeof reminderJournal>) {
+  type Extra = { action: Operation; input: OperationInput; plan: Awaited<ReturnType<typeof planOperation>> };
+  const receipts = new Map<string, { profile: string; id: string; expires: number; action: Operation; proof: OperationReceipt }>();
+  const pending = new Map<string, { owner: Owner; expires: number; id: string; taskId: string; recipientId?: string; extra?: Extra; view: SingleReviewPreview }>();
 
   function instance(ref: string) {
     const id = ref.startsWith(instancePrefix) ? ref.slice(instancePrefix.length) : '';
@@ -180,6 +198,7 @@ export function makeSingleReview(client: SingleClient, reserve: ReturnType<typeo
   }
 
   function sweep() {
+    for (const [secret, receipt] of receipts) if (receipt.expires <= Date.now()) receipts.delete(secret);
     for (const [secret, intent] of pending) {
       if (intent.expires <= Date.now()) pending.delete(secret);
     }
@@ -192,15 +211,62 @@ export function makeSingleReview(client: SingleClient, reserve: ReturnType<typeo
     return id;
   }
 
+  function context(owner: Owner, id: string, action: Operation) {
+    return operationContext(client, owner, id, action, detail => verifyTask(client, owner, id, undefined, undefined, detail));
+  }
+
+  async function prepareExtra(owner: Owner, id: string, action: Operation, input: OperationInput, note: string) {
+    const current = await context(owner, id, action);
+    const plan = await planOperation(client, owner, id, action, note, input, current, () => robot(owner.profile));
+    if ((await account(client)).profile !== owner.profile) throw new Error('账号已切换，请重新打开。');
+    return plan;
+  }
+
   return {
-    async options(ref: string) {
+    clear() { pending.clear(); receipts.clear(); },
+    async recheck(ref: string, secret: string): Promise<SingleReviewResult> {
+      sweep();
+      const receipt = receipts.get(secret);
+      if (!receipt || receipt.id !== instance(ref)) throw new Error('核验已过期，请在原单中查看流转记录。');
+      const result = await checkOperation(client, receipt.profile, receipt.id, receipt.action, receipt.proof);
+      if (result.confirmed) receipts.delete(secret);
+      return result;
+    },
+    async options(ref: string): Promise<ReviewOptions> {
       if (!ref.startsWith(instancePrefix)) return { available: false };
       const owner = await account(client);
-      const task = await verifyTask(client, owner, instance(ref));
-      return { available: Boolean(task) };
+      const id = instance(ref);
+      const response = await client.instance(owner.profile, id);
+      const detail = object(response.result);
+      if (!detail || response.success === false || response.ok === false || detail.processInstanceId !== id) return { available: false };
+      const task = await verifyTask(client, owner, id, undefined, undefined, detail);
+      const operations = allowedOperations(detail, owner, task?.taskId);
+      if ((await account(client)).profile !== owner.profile) throw new Error('账号已切换，请重新打开。');
+      return { available: Boolean(task), ...(operations.length ? { operations } : {}) };
     },
-    async prepare(ref: string, action: string, remark: string, recipient: string): Promise<SingleReviewPreview> {
+    async choices(ref: string, action: string, query: string) {
+      if (action !== 'revert' && action !== 'append' && action !== 'cc') throw new Error('审批动作无效。');
+      const owner = await account(client);
+      const current = await context(owner, instance(ref), action);
+      const list = await operationChoices(client, owner, action, current.task, query.trim());
+      if ((await account(client)).profile !== owner.profile) throw new Error('账号已切换，请重新打开。');
+      return list;
+    },
+    async prepare(ref: string, action: string, remark: string, recipient: string, input: OperationInput = {}): Promise<SingleReviewPreview> {
       sweep();
+      if (Object.hasOwn(operationLabels, action)) {
+        const operation = action as Operation;
+        const note = remark.trim();
+        if (note.length > 500 || note.includes('\0') || (note && ['append','cc'].includes(action))) throw new Error('请核对操作内容，文字最多 500 字。');
+        const id = instance(ref);
+        const owner = await account(client);
+        const plan = await prepareExtra(owner, id, operation, input, note);
+        const confirmationSecret = randomUUID();
+        const view = { confirmationSecret, title: plan.context.title, action: operation, remark: note, details: plan.details };
+        pending.set(confirmationSecret, { owner, id, taskId: plan.context.task ?? '', view, expires: Date.now() + 180000,
+          extra: { action: operation, input: structuredClone(input), plan } });
+        return view;
+      }
       if (action !== 'approve' && action !== 'reject' && action !== 'transfer') throw new Error('审批动作无效。');
       const note = remark.trim();
       if (note.length > 500 || (action === 'reject' && !note)) throw new Error('拒绝需要填写理由，意见最多 500 字。');
@@ -225,12 +291,40 @@ export function makeSingleReview(client: SingleClient, reserve: ReturnType<typeo
       const intent = pending.get(secret);
       if (!intent || intent.id !== instance(ref)) throw new Error('确认页已失效，请重新核对。');
       const owner = await account(client);
+      if (intent.extra) {
+        if (owner.profile !== intent.owner.profile) throw new Error('账号或组织已变化，请重新核对。');
+        if (pending.get(secret) !== intent) throw new Error('确认页已失效，请重新核对。');
+        const { action, input, plan } = intent.extra;
+        pending.delete(secret);
+        const fresh = await prepareExtra(owner, intent.id, action, input, intent.view.remark);
+        if (intent.expires <= Date.now() || JSON.stringify(plan) !== JSON.stringify(fresh)) {
+          throw new Error('审批、对象或配置已变化，请重新核对。');
+        }
+        if (!await reserve(owner.profile, plan.lock)) throw new Error(action === 'remind'
+          ? '此节点今天已有催办尝试，请先核对钉钉消息。' : '该操作已有提交尝试，请先核对原单。');
+        if ((await account(client)).profile !== owner.profile) throw new Error('账号已切换，请核对原单。');
+        try {
+          const proof = { plan: fresh, sentAt: Date.now() };
+          let accepted: (() => Promise<void>) | undefined;
+          if (action === 'remind' && journal) {
+            try { accepted = await journal.begin(owner.profile, intent.id, proof.sentAt, fresh.identities.length); }
+            catch { throw new Error('无法保存催办记录，本次未发送。请检查本地存储。'); }
+          }
+          const result: SingleReviewResult = await runOperation(client, owner.profile, intent.id, action, proof);
+          if (result.confirmed && accepted) {
+            try { await accepted(); }
+            catch { result.message += '本地记录未能更新，请以钉钉为准。'; }
+          }
+          if (result.recheck) receipts.set(secret, { profile: owner.profile, id: intent.id, action, proof, expires: Date.now() + 180000 });
+          return result;
+        } finally { changed(); }
+      }
       if (owner.profile !== intent.owner.profile || !await verifyTask(client, owner, intent.id, undefined, intent.taskId)) {
         throw new Error('当前账号或待办状态已变化，请重新打开原单。');
       }
       if (pending.get(secret) !== intent) throw new Error('确认页已失效，请重新核对。');
       pending.delete(secret);
-      const action = intent.view.action;
+      const action = intent.view.action as SingleReviewAction;
       if (intent.view.recipient && await verifyRecipient(owner, intent.view.recipient) !== intent.recipientId) {
         throw new Error('转交对象已变化，请重新核对。');
       }
@@ -258,6 +352,7 @@ export function makeSingleReview(client: SingleClient, reserve: ReturnType<typeo
   };
 }
 
-export function activateSingleReview(dataDir: string, changed: () => void) {
-  return makeSingleReview(new ApprovalClient(join(dataDir, 'dws')), batchTaskReservation(dataDir), changed);
+export function activateSingleReview(scope: PluginScope, changed: () => void) {
+  return makeSingleReview(new ApprovalClient(join(scope.dataDir, 'dws')), batchTaskReservation(scope.dataDir), changed,
+    async profile => (await readWorkNotify(scope, profile))?.dingRobotCode, reminderJournal(scope.dataDir));
 }

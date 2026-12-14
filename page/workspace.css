@@ -1,0 +1,120 @@
+/* Shared by the approval and daily workspaces, including their standalone builds. */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f4f7fb, #101621);
+  --surface: light-dark(#fff, #192231);
+  --surface-2: light-dark(#f7f9fc, #202c3d);
+  --border: light-dark(#dfe6ef, #303e52);
+  --border-strong: light-dark(#cbd6e5, #485b74);
+  --text: light-dark(#15263f, #edf4ff);
+  --text-2: light-dark(#425572, #c2cee0);
+  --text-3: light-dark(#60728b, #9eb0c9);
+  --accent: light-dark(#125bcc, #86baff);
+  --accent-soft: light-dark(#eaf3ff, #1c365a);
+  --accent-ink: light-dark(#104fae, #aed1ff);
+  --action: light-dark(#1163df, #1763ce);
+  --action-hover: light-dark(#084ebc, #1057b9);
+  --ok: light-dark(#08765f, #63dac1);
+  --ok-soft: light-dark(#e3f7f1, #153d39);
+  --warn: light-dark(#995000, #ffc277);
+  --warn-soft: light-dark(#fff2dc, #432f1d);
+  --danger: light-dark(#b12c39, #ff99a2);
+  --danger-soft: light-dark(#ffebed, #46252e);
+  --radius: 12px;
+  --radius-sm: 8px;
+  --shadow: 0 2px 5px light-dark(#17365b06, #0002);
+  --mono: 'SF Mono', Consolas, monospace;
+  --heading: 'SF Pro Display', 'PingFang SC', 'Microsoft YaHei UI', sans-serif;
+  --gutter: clamp(14px, 3.2vw, 36px);
+  background: var(--bg);
+  color: var(--text);
+  font: 14px/1.55 -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  font-variant-numeric: tabular-nums;
+  -webkit-font-smoothing: antialiased;
+  accent-color: var(--action);
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; }
+[hidden] { display: none !important; }
+h1, h2, h3 { font-family: var(--heading); text-wrap: balance; overflow-wrap: anywhere; }
+button, input, textarea, select { font: inherit; color: inherit; }
+button, summary { touch-action: manipulation; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+:where(input:not([type="checkbox"], [type="radio"]), select, textarea):focus-visible {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+::placeholder { color: var(--text-3); opacity: 1; }
+.page-context, .topbar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 10px;
+  min-height: 42px; margin-bottom: 14px;
+}
+.page-context > span:first-child, .brand-title {
+  display: flex; align-items: center; gap: 10px; margin: 0 auto 0 0;
+  font: 680 19px/1.4 var(--heading); white-space: nowrap; color: var(--text);
+}
+/* A folded checklist, drawn locally so the two pages share a mark offline. */
+.page-context > span:first-child::before, .brand-title::before {
+  content: ""; width: 32px; height: 32px; border-radius: 9px;
+  background: var(--action) center / 24px 24px no-repeat url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='white' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9l-6-6v6h6'/%3E%3Cpath d='m8.5 14 2.4 2.4 4.8-5'/%3E%3C/svg%3E");
+}
+.oa-account, .chip.account {
+  display: inline-flex; align-items: center; gap: 7px;
+  max-width: 100%; min-width: 0; min-height: 32px; padding: 5px 10px;
+  border-radius: var(--radius-sm); border: 1px solid var(--border);
+  font-weight: 500; line-height: 1.5; font-size: 12px; color: var(--text-2); background: var(--surface);
+  overflow-wrap: anywhere; cursor: pointer;
+}
+.oa-account::before, .chip.account .dot {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex: none;
+}
+.chip.account.warn .dot { background: var(--warn); }
+.views, .oa-nav {
+  display: flex; flex-wrap: wrap; gap: 0 clamp(12px, 2.4vw, 26px);
+}
+.views-row, .oa-nav { border-bottom: 1px solid var(--border-strong); margin-bottom: 20px; }
+.views .view, .oa-nav button {
+  display: inline-flex; align-items: center; gap: 6px; padding: 8px 1px 11px;
+  color: var(--text-2); font-size: 14px; background: transparent; cursor: pointer;
+  border: 0; border-bottom: 2px solid transparent; border-radius: 0; margin-bottom: -1px;
+}
+.views .view:hover, .oa-nav button:hover:not(:disabled) { background: transparent; color: var(--accent); }
+.views .view.active, .oa-nav button[aria-current] {
+  color: var(--accent); border-color: var(--accent); font-weight: 650;
+}
+@media (max-width: 540px) {
+  .page-context, .topbar { gap: 8px; margin-bottom: 10px; }
+  .views .view, .oa-nav button { font-size: 13px; }
+  .views-row, .oa-nav { margin-bottom: 14px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
+}
+
+dialog.review-dialog {
+  width: min(460px, calc(100% - 28px)); max-height: 90dvh; padding: 20px;
+  color: var(--text); background: var(--surface); border: 1px solid var(--border);
+  border-radius: 15px; box-shadow: 0 20px 55px #05183533;
+  overflow-wrap: anywhere; overscroll-behavior: contain;
+}
+.review-dialog::backdrop { background: #08193266; backdrop-filter: blur(2px); }
+.review-dialog h2 { font-size: 18px; margin: 0 0 6px; }
+.review-dialog p { margin: 0; }
+.review-fields { margin-top: 16px; display: grid; gap: 10px; grid-template-columns: minmax(0, 1fr); }
+.review-fields label { display: grid; gap: 5px; }
+.review-fields :is(input, textarea, select) {
+  min-width: 0; width: 100%; padding: 8px 10px; border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm); background: var(--surface); resize: vertical;
+}
+.review-search { display: flex; gap: 8px; }
+.review-search input { flex: 1; }
+.review-search button { flex: none; white-space: nowrap; }
+.review-dialog[aria-busy="true"] .review-error { color: var(--text-3); }
+.review-error { margin-top: 10px !important; color: var(--danger); }
+.review-results { display: grid; gap: 5px; max-height: 180px; overflow: auto; }
+.review-picked, .review-controls { display: flex; gap: 7px; flex-wrap: wrap; }
+.review-controls { margin-top: 18px; justify-content: flex-end; }
+.review-message { white-space: pre-wrap; background: var(--surface-2); padding: 12px; border-radius: var(--radius-sm); }
+.review-dialog :is(.review-results,.review-picked) button { white-space: normal; text-align: start; }
+.review-picked button { background: var(--accent-soft); color: var(--accent-ink); }
+.review-dialog :is(.review-results,.review-picked,.review-error):empty { display: none; }

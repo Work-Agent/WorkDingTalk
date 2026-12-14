@@ -13,6 +13,8 @@ description: 汇总待我审批、需跟进申请、今天的日程、钉钉@我
 2. 查看审批原单使用 `open` 打开条目的 `ref`。审批状态以钉钉为准，不使用日清任务命令修改。
 3. 需要最新数据时，`dingtalk-oa.sync` 会同时更新审批、日程与邮件。`dingtalk-oa.dws.status` 返回钉钉连接、监听与日程同步状态。
 
+「需要我跟进」中的催办由用户点击并核对收件人和消息后确认。仅发送应用内 DING。需在今日日清设置中为当前组织和账号配置催办机器人编码。不能用个人消息、短信或电话替代。跟进项只显示当前账号在本机插件中记录的最近一次催办。钉钉已受理不代表送达或已读，回执不明时请先核对。
+
 ## 跟进任务
 
 - 列表：`dingtalk-oa.tasks.list`，参数 `status`（open/doing/done/ignored/all）、`source`（email/dingtalk/manual）、`kind`（meeting/todo）、`q`、`limit`。

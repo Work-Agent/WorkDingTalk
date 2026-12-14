@@ -2,7 +2,7 @@ import { copiedRef, overviewRef, pendingRef, relatedRef, submittedRef } from './
 import { applicationPrefix } from './application-contract.js';
 import { button, call, node, openResource, showDingTalkReauthorization, showList } from './live-page.js';
 import { flowElapsed, longestFlowWait, overviewRecordsRef, overviewRecordsView, relatedFlowQueue, timingDay,
-  type ApprovalOverview, type ApprovalProgress, type ApprovalTimingRow, type FlowRole,
+  type ApprovalDurations, type OverviewPeriod, type ApprovalOverview, type ApprovalProgress, type ApprovalTimingRow, type FlowRole,
   type OverviewRecords } from './overview-contract.js';
 
 const localDate = new Intl.DateTimeFormat('zh-CN', {
@@ -45,7 +45,7 @@ export function approvalNavigation(ref: string): void {
     if (destination === current) control.setAttribute('aria-current', destination === ref ? 'page' : 'location');
     nav.append(control);
   }
-  home.append(nav);
+  home.querySelector('.page-context')?.after(nav);
 }
 
 export function approvalSubNavigation(ref: string, mount: HTMLElement): void {
@@ -237,7 +237,7 @@ function followUpPanel(mine: ApprovalTimingRow[], waiting: ApprovalTimingRow[], 
   }
   if (!list.childElementCount) return;
   const panel = node('section', undefined, 'flow-advice');
-  panel.append(node('h2', 'AI 跟进提示'), list);
+  panel.append(node('h2', '跟进提示'), list);
   return panel;
 }
 
@@ -276,7 +276,10 @@ function flowTable(rows: ApprovalTimingRow[], scope: FlowScope, label: string, r
         : current?.assigneeIsApplicant ? undefined : '钉钉未返回处理人';
       if (handler) detail.append(node('small', handler, 'muted'));
     }
+    if (running && row.lastReminder) detail.append(node('small', '本机催办 ' + localDate.format(row.lastReminder.at)
+      + (row.lastReminder.accepted ? ' · 已受理' : ' · 待核对'), 'muted'));
     const timing = line.insertCell();
+    for (const cell of line.cells) cell.dataset.label = columns[cell.cellIndex]!;
     const elapsed = running ? flowElapsed(row, readAt) : undefined;
     if (elapsed) {
       timing.append(node('strong', duration(elapsed.ms), elapsed.type === 'node' && elapsed.ms > timingDay ? 'flow-late' : undefined),
@@ -331,6 +334,79 @@ function dashboard(mount: HTMLElement, data: ApprovalOverview, firstSeen: Readon
   const arrivals = newPendingRows(data.pending?.rows ?? [], data.readAt, firstSeen);
   const advice = followUpPanel(mine, waiting, data.readAt, arrivals);
   mount.replaceChildren(...(advice ? [advice, sections] : [sections]));
+}
+
+function durationPanel() {
+  const panel = node('details', undefined, 'duration-panel');
+  const summary = node('summary');
+  summary.append(node('strong', '审批耗时统计'), node('span', '我发起的 · 按办结日期', 'muted'));
+  const toolbar = node('div', undefined, 'duration-tools');
+  const results = node('div', undefined, 'duration-results');
+  const note = node('p', undefined, 'muted');
+  note.setAttribute('role','status');
+  let selected: OverviewPeriod = 7;
+  let version = 0;
+  const periods = [7,30] as const;
+  const controls = periods.map(days => button('近 ' + days + ' 天', () => load(days)));
+  toolbar.append(...controls, button('刷新统计', () => load(selected), 'oa-text-button'));
+  panel.append(summary, toolbar, note, results);
+
+  async function load(period: OverviewPeriod) {
+    selected = period;
+    const request = ++version;
+    controls.forEach((control,i) => control.setAttribute('aria-pressed', String(periods[i] === selected)));
+    results.replaceChildren();
+    note.textContent = '正在核对本人办结记录…';
+    try {
+      const data = await call<ApprovalDurations>('approvalDurations', { period });
+      if (!panel.isConnected || request !== version) return;
+      note.textContent = [data.from + ' 至 ' + localDate.format(data.readAt) + '（北京时间）',
+        '按提交到办结的自然耗时计算', data.partial ? '仅统计已成功核验的部分记录' : '',
+        data.unmeasured ? data.unmeasured + ' 件时间缺失或异常，未计入' : ''].filter(Boolean).join(' · ');
+      if (!data.count || data.average === undefined || data.median === undefined) {
+        results.append(node('p', '所选时间内暂无可统计的办结申请。', 'flow-empty muted'));
+        return;
+      }
+      const metrics = node('div', undefined, 'duration-metrics');
+      for (const [name, value] of [['有效办结',data.count + ' 件'],['平均耗时',duration(data.average)],
+        ['中位耗时',duration(data.median)],['超过 24 小时',data.overDay + ' 件']] as const) {
+        const cell = node('div');
+        cell.append(node('span', name, 'muted'), node('strong',value));
+        metrics.append(cell);
+      }
+      const types = node('div');
+      types.append(node('h2','各类平均耗时'));
+      const maximum = data.groups[0]?.average || 1;
+      for (const group of data.groups) {
+        const line = node('div', undefined, 'duration-group');
+        const bar = node('progress');
+        bar.max = maximum;
+        bar.value = group.average;
+        bar.setAttribute('aria-label',group.template + '平均耗时');
+        bar.setAttribute('aria-valuetext',duration(group.average));
+        line.append(node('span',group.template + ' · ' + group.count + ' 件'), bar, node('strong',duration(group.average)));
+        types.append(line);
+      }
+      const slow = node('div');
+      slow.append(node('h2','耗时最长的申请'));
+      for (const order of data.longest) {
+        const open = link(order.title,order.ref,'duration-link');
+        open.append(node('small',localDate.format(order.finishedAt) + ' 办结 · ' + duration(order.elapsed), 'muted'));
+        slow.append(open);
+      }
+      const split = node('div', undefined, 'duration-columns');
+      split.append(types,slow);
+      results.append(metrics,split);
+    } catch (error) {
+      if (request !== version || !panel.isConnected || showDingTalkReauthorization(error)) return;
+      note.textContent = error instanceof Error ? error.message : '读取统计失败，请刷新重试。';
+    }
+  }
+  panel.ontoggle = () => {
+    if (panel.open) void load(selected);
+    else { version++; results.replaceChildren(); }
+  };
+  return panel;
 }
 
 async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promise<void> {
@@ -391,7 +467,8 @@ async function showOverview(mount: HTMLElement, initialScope?: FlowScope): Promi
   const relatedPanel = node('section', undefined, 'flow-related');
   relatedPanel.append(scopeBar, list);
   if (related) display.append(relatedPanel);
-  mount.replaceChildren(heading, notice, display);
+  heading.append(notice);
+  mount.replaceChildren(heading, ...(related ? [] : [durationPanel()]), display);
 
   function changed() {
     page = 0;

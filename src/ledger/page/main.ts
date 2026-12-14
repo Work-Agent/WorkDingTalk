@@ -8,6 +8,7 @@
 import { reauthorizationRequired } from '../../dingtalk-read-status.js';
 import type { ManualItem } from '../note.js';
 import type { TodayFlows } from '../brief.js';
+import { reviewDialog } from '../../review-dialog.js';
 import { overviewRef, pendingRef } from '../../approval.js';
 
 interface LabelDef {
@@ -36,6 +37,7 @@ interface LedgerConfig {
   workNotifyAppKey: string;
   workNotifyHasSecret: boolean;
   workNotifyAgentId: string;
+  dingRobotCode?: string;
   workNotifyLink: string;
 }
 
@@ -201,7 +203,7 @@ function countdownOf(iso: string | null): string {
   const minutes = Math.round(diff / 60_000);
   if (minutes < 60) return `${minutes} 分钟后`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return `${hours} 小时 ${minutes % 60} 分后`;
+  if (hours < 24) return minutes % 60 ? `${hours} 小时 ${minutes % 60} 分后` : `${hours} 小时后`;
   return `${Math.floor(hours / 24)} 天后`;
 }
 
@@ -237,10 +239,11 @@ function statusLabel(status: TaskRow['status']): string {
 }
 
 function sourceIcon(task: TaskRow): string {
-  if (task.sourceType === 'dingtalk')
-    return task.kind === 'meeting' ? '📅' : '💬';
-  if (task.sourceType === 'manual') return '✍️';
-  return task.kind === 'meeting' ? '📅' : '✉️';
+  const path = task.kind === 'meeting' ? 'M4 6h16v14H4zM8 3v5m8-5v5M4 11h16m-12 4h3'
+    : task.sourceType === 'dingtalk' ? 'M3 4h18v13H10l-5 4v-4H3zM8 9h8m-8 4h4'
+    : task.sourceType === 'manual' ? 'M5 3h14v18H5zM9 9h6m-6 4h4' : 'M3 5h18v14H3zM3 6l9 7 9-7';
+  return `<svg class="source-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+    stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="${path}"/></svg>`;
 }
 
 function todayKey(): string {
@@ -278,6 +281,7 @@ function renderViews(): void {
   )) {
     const view = button.dataset.view as View;
     button.classList.toggle('active', view === state.view);
+    button.setAttribute('aria-pressed', String(view === state.view));
     const count = button.querySelector<HTMLElement>('.count');
     if (count) count.textContent = bucket[view] > 0 ? String(bucket[view]) : '';
   }
@@ -306,7 +310,7 @@ function taskCard(task: TaskRow, compact = false): string {
         meeting ? ` · ${esc(countdownOf(task.dueAt))}` : ''
       }</span>`
     : '';
-  const badge = `<span class="badge kind-${task.kind}">${esc(task.typeLabel || '待办')}</span>`;
+  const badge = task.typeLabel === '待办' && task.status !== 'open' ? '' : `<span class="badge kind-${task.kind}">${esc(task.typeLabel || '待办')}</span>`;
   const source = `<span class="badge source-${task.sourceType}">${esc(task.sourceName || '邮件')}</span>`;
   const status =
     task.status !== 'open'
@@ -314,11 +318,11 @@ function taskCard(task: TaskRow, compact = false): string {
       : '';
   return `<article class="task ${meeting ? 'meeting' : ''} ${task.status === 'done' ? 'done' : ''} ${
     task.id === state.selectedId ? 'active' : ''
-  } ${compact ? 'compact' : ''}" data-id="${esc(task.id)}" tabindex="0">
-    <span class="priority ${task.priority}"></span>
+  } ${compact ? 'compact' : ''}" data-id="${esc(task.id)}" role="button" tabindex="0">
+    <span class="priority ${task.priority}"></span>${sourceIcon(task)}
     <div class="body">
       <div class="task-head">
-        <span class="task-title">${sourceIcon(task)} ${esc(task.title)}</span>
+        <span class="task-title">${esc(task.title)}</span>
         <span class="task-badges">${badge}${source}${status}</span>
       </div>
       <div class="task-meta">
@@ -338,12 +342,15 @@ function sectionHead(title: string, count: number, hint = ''): string {
 
 function approvalSection(title: string, rows: TodayFlows['pending'], more: string): string {
   if (!rows.length) return '';
-  const cards = rows.slice(0, 4).map((row) =>
-    `<button class="task oa-row" type="button" data-oa="${esc(row.ref)}">
+  const cards = rows.slice(0, 4).map((row) => {
+    const open = `<button class="task oa-row" type="button" data-oa="${esc(row.ref)}">
        <span class="body"><span class="task-title">${esc(row.title)}</span>
        ${row.detail ? `<span class="task-meta">${esc(row.detail)}</span>` : ''}</span>
        <span class="oa-open">查看原单 ›</span>
-     </button>`).join('');
+     </button>`;
+    if (more !== overviewRef) return open;
+    return `<div class="follow-up-row">${open}<button class="btn small" type="button" data-remind="${esc(row.ref)}">催办</button></div>`;
+  }).join('');
   return sectionHead(title, rows.length, more === overviewRef ? '我发起的 · 当前节点超过 24 小时' : '') +
     `<div class="today-list">${cards}</div>` +
     (rows.length > 4 ? `<button class="btn small" type="button" data-oa="${more}">查看全部 ${rows.length} 项</button>` : '');
@@ -361,14 +368,16 @@ function renderToday(): void {
     return;
   }
   const parts: string[] = [];
+  const agenda: string[] = [];
+  const day = brief.day.replace(/^(\d+)-(\d+)/, '$1 月 $2 日');
   parts.push(
-    `<div class="today-head"><div><p class="today-day">${esc(brief.day)}</p><h1 class="today-title">今日日清</h1></div>
+    `<div class="today-head"><h2 class="today-day">${esc(day)}</h2>
      <div class="today-stats">
        ${brief.flows && !brief.flows.warning ? `<span><b>${brief.flows.pending.length}</b> 待审批</span>` : ''}
        <span><b>${brief.meetings.length}</b> 场会议</span>
        <span><b>${brief.mentions.length}</b> 条@我</span>
        <span><b>${brief.tasks.length}</b> 件待办</span>
-       <span class="warn"><b>${brief.overdue.length}</b> 件逾期</span>
+       <span class="${brief.overdue.length ? 'warn' : ''}"><b>${brief.overdue.length}</b> 件逾期</span>
      </div></div>`,
   );
   const flows = brief.flows;
@@ -380,46 +389,52 @@ function renderToday(): void {
     parts.push(`<p class="oa-warning" role="status">${esc(flows.warning)}
       <button class="btn small" type="button" data-oa="${overviewRef}">打开流程总览</button></p>`);
   }
-  if (flows?.pending.length) parts.push(approvalSection('待我审批', flows.pending, pendingRef));
-  if (flows?.followUp.length) parts.push(approvalSection('需要我跟进', flows.followUp, overviewRef));
+  const approvals: string[] = [];
+  const queue: string[] = [];
+  if (flows?.pending.length) approvals.push(approvalSection('待我审批', flows.pending, pendingRef));
+  if (flows?.followUp.length) approvals.push(approvalSection('需要我跟进', flows.followUp, overviewRef));
   if (brief.meetings.length > 0) {
-    parts.push(sectionHead('今日日程', brief.meetings.length, '会前会提醒'));
-    parts.push(
+    agenda.push(sectionHead('今日日程', brief.meetings.length));
+    agenda.push(
       `<div class="today-list">${brief.meetings.map((task) => taskCard(task)).join('')}</div>`,
     );
   }
   if (brief.overdue.length > 0) {
-    parts.push(sectionHead('逾期待办', brief.overdue.length, '过了截止时间'));
-    parts.push(
+    queue.push(sectionHead('逾期待办', brief.overdue.length, '过了截止时间'));
+    queue.push(
       `<div class="today-list">${brief.overdue.map((task) => taskCard(task)).join('')}</div>`,
     );
   }
   if (brief.mentions.length > 0) {
-    parts.push(sectionHead('@我的消息', brief.mentions.length, '来自钉钉'));
-    parts.push(
+    agenda.push(sectionHead('@我的消息', brief.mentions.length, '来自钉钉'));
+    agenda.push(
       `<div class="today-list">${brief.mentions.map((task) => taskCard(task)).join('')}</div>`,
     );
   }
   if (brief.tasks.length > 0) {
-    parts.push(sectionHead('待办', brief.tasks.length, ''));
-    parts.push(
+    queue.push(sectionHead('待办', brief.tasks.length, ''));
+    queue.push(
       `<div class="today-list">${brief.tasks.map((task) => taskCard(task)).join('')}</div>`,
     );
   }
   if (state.notes.length) {
-    parts.push(sectionHead('个人便签', state.notes.length, '仅本地显示'));
-    parts.push(`<div class="note-box">${state.notes.map((item) =>
+    agenda.push(sectionHead('个人便签', state.notes.length, '仅本地显示'));
+    agenda.push(`<div class="note-box">${state.notes.map((item) =>
       `<label class="note-item ${item.done ? 'done' : ''}">
         <input type="checkbox" data-manual="${esc(item.text)}" ${item.done ? 'checked' : ''}>
         <span>${esc(item.text)}</span></label>`).join('')}</div>`);
   }
   if (brief.done.length > 0) {
-    parts.push(sectionHead('今天已完成', brief.done.length, ''));
-    parts.push(
+    queue.push(sectionHead('今天已完成', brief.done.length, ''));
+    queue.push(
       `<div class="today-list done-list">${brief.done.map((task) => taskCard(task, true)).join('')}</div>`,
     );
   }
-  if (parts.length === 1) {
+  if (approvals.length || queue.length || agenda.length) {
+    const column = (items: string[], style: string) => items.length ? `<div class="${style}">${items.join('')}</div>` : '';
+    const work = column(approvals, 'approvals') + column(queue, 'queue');
+    parts.push(`<div class="today-columns">${work ? `<div class="work">${work}</div>` : ''}${column(agenda, 'agenda')}</div>`);
+  } else if (parts.length === 1) {
     parts.push(
       '<p class="empty">今天没有安排。点「收件箱」看看有什么新消息，或手动加一条待办。</p>',
     );
@@ -616,6 +631,15 @@ function renderSettings(): void {
     </section>
 
     <section class="settings-section">
+      <h2 class="section-head">审批催办<span class="section-hint">仅当前组织和账号</span></h2>
+      ${configField(
+        '催办机器人编码',
+        `<input id="config-ding-code" class="input" type="text" autocomplete="off" value="${esc(config.dingRobotCode ?? '')}" placeholder="RobotCode，留空停用" />`,
+        '仅本人点击确认后发送应用内 DING。编码可在钉钉应用管理的机器人设置中查看。',
+      )}
+    </section>
+
+    <section class="settings-section">
       <h2 class="section-head">钉钉工作通知<span class="section-hint">仅当前组织和账号，默认只提醒本人</span></h2>
       ${toggleField('config-wn-enabled', '启用工作通知', '优先发送工作通知。失败时会前提醒改建待办，日清全文改发本人单聊', config.workNotifyEnabled)}
       ${configField(
@@ -674,13 +698,28 @@ function renderSettings(): void {
   must<HTMLInputElement>('config-attendee-enabled').disabled = !dws?.authorized;
 }
 
+function setDetailOpen(open: boolean): void {
+  detailMask.hidden = !open;
+  for (const element of document.querySelectorAll<HTMLElement>('.topbar, .views-row, #task-list')) {
+    element.inert = open;
+  }
+}
+
 function closeDetail(): void {
-  detailMask.hidden = true;
-  detail.innerHTML = '';
+  const active = list.querySelector<HTMLElement>('.task.active');
+  state.selectedId = '';
+  if (detailMask.hidden) return;
+  setDetailOpen(false);
+  detail.replaceChildren();
+  active?.classList.remove('active');
+  active?.focus({ preventScroll: true });
 }
 
 function renderDetail(view: TaskRow): void {
-  detailMask.hidden = false;
+  const focused = document.activeElement instanceof HTMLElement && detail.contains(document.activeElement)
+    ? document.activeElement.dataset.action : undefined;
+  const editingType = document.activeElement?.id === 'detail-type';
+  setDetailOpen(true);
   const meeting = view.kind === 'meeting';
   const canAct = view.status !== 'done' && view.status !== 'ignored';
   const sourceText =
@@ -693,10 +732,10 @@ function renderDetail(view: TaskRow): void {
         : '邮件';
   detail.innerHTML = `<div class="detail-head">
       <div class="detail-heading">
-        <p class="detail-kicker">${sourceText} · ${esc(view.typeLabel)}</p>
+        <p class="detail-kicker">${sourceText}</p>
         <h2 class="detail-title">${esc(view.title)}</h2>
         <div class="detail-badges">
-          <span class="badge kind-${view.kind}">${esc(view.typeLabel)}</span>
+          ${view.typeLabel && view.typeLabel !== statusLabel(view.status) ? `<span class="badge kind-${view.kind}">${esc(view.typeLabel)}</span>` : ''}
           <span class="badge status-${view.status}">${esc(statusLabel(view.status))}</span>
           <span class="badge source-${view.sourceType}">${esc(view.sourceName)}</span>
         </div>
@@ -750,6 +789,9 @@ function renderDetail(view: TaskRow): void {
         </select>
       </label>
     </div>`;
+  const focus = editingType ? detail.querySelector('#detail-type') :
+    [...detail.querySelectorAll('button[data-action]')].find((element) => element.getAttribute('data-action') === focused);
+  (focus instanceof HTMLElement ? focus : detail.querySelector<HTMLElement>('.detail-close'))?.focus({ preventScroll: true });
 }
 
 function detailField(label: string, value: string): string {
@@ -833,7 +875,7 @@ function renderNote(): void {
       .join('');
     list.innerHTML = `<div class="note-box">
       <div class="note-tools">
-        <input class="note-input" id="note-input" placeholder="加一条便签，回车保存" />
+        <input class="note-input" id="note-input" aria-label="添加便签" placeholder="加一条便签，回车保存" />
         <button class="btn small primary" id="note-add" type="button">添加</button>
         <button class="btn small" id="note-refresh" type="button">重新生成</button>
       </div>
@@ -909,6 +951,7 @@ function renderAll(): void {
   }
   const now = new Date();
   const hm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+  subtitle.classList.toggle('compact', state.view !== 'settings' && state.view !== 'note');
   if (state.view === 'settings') {
     subtitle.textContent =
       state.status?.email.state === 'missing'
@@ -917,7 +960,7 @@ function renderAll(): void {
   } else if (state.view === 'note') {
     subtitle.textContent = '写下今天的手记，勾选即回写任务';
   } else {
-    subtitle.textContent = `更新于 ${hm} · 审批 · 日程 · @我 · 邮件`;
+    subtitle.textContent = `更新于 ${hm}`;
   }
 }
 
@@ -1118,11 +1161,13 @@ async function saveConfig(): Promise<void> {
     appKey: must<HTMLInputElement>('config-wn-appkey').value.trim(),
     appSecret: secret,
     agentId: must<HTMLInputElement>('config-wn-agentid').value.trim(),
+    dingRobotCode: must<HTMLInputElement>('config-ding-code').value.trim(),
     link: must<HTMLInputElement>('config-wn-link').value.trim(),
   };
   try {
     if (secret || robot.enabled !== !!current?.workNotifyEnabled ||
         robot.appKey !== (current?.workNotifyAppKey ?? '') ||
+        robot.dingRobotCode !== (current?.dingRobotCode ?? '') ||
         robot.agentId !== (current?.workNotifyAgentId ?? '') ||
         robot.link !== (current?.workNotifyLink ?? '')) {
       await call('notify.configure', { ...robot, profile: patch.attendeeNotifyProfile });
@@ -1268,6 +1313,13 @@ async function setType(taskType: string): Promise<void> {
 
 function bindEvents(): void {
   document.addEventListener('click', (event) => {
+    const reminder = (event.target as HTMLElement).closest<HTMLElement>('[data-remind]');
+    if (reminder) {
+      const row = state.brief?.flows?.followUp.find(item => item.ref === reminder.dataset.remind);
+      if (row) reviewDialog(document.body, 'remind', row.title,
+        (action, args) => call(action, { ...args, ref: row.ref }), () => void refresh());
+      return;
+    }
     const button = (event.target as HTMLElement).closest<HTMLElement>('[data-oa]');
     const ref = button?.dataset.oa;
     if (!ref) return;
@@ -1291,6 +1343,12 @@ function bindEvents(): void {
   }
 
   document.addEventListener('keydown', (event) => {
+    if (event.isComposing) return;
+    if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof HTMLElement && event.target.matches('.task[data-id]')) {
+      event.preventDefault();
+      event.target.click();
+      return;
+    }
     if (event.key !== 'Enter') return;
     const target = event.target as HTMLElement | null;
     if (target?.id !== 'note-input') return;
@@ -1352,10 +1410,7 @@ function bindEvents(): void {
     const card = target.closest<HTMLElement>('.task');
     if (card?.dataset.id) {
       state.selectedId = card.dataset.id;
-      const task =
-        state.tasks.find((item) => item.id === state.selectedId) ?? null;
       renderAll();
-      if (task) renderDetail(task);
     }
   });
 
@@ -1384,7 +1439,17 @@ function bindEvents(): void {
   });
 
   document.addEventListener('keydown', (event) => {
-    if (event.key === 'Escape' && !detailMask.hidden) closeDetail();
+    if (detailMask.hidden) return;
+    if (event.key === 'Escape') closeDetail();
+    if (event.key === 'Tab') {
+      const controls = detail.querySelectorAll<HTMLElement>('button:enabled, select:enabled');
+      const first = controls[0];
+      const last = controls[controls.length - 1];
+      if (document.activeElement === (event.shiftKey ? first : last)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first)?.focus();
+      }
+    }
   });
 
   detail.addEventListener('change', (event) => {
@@ -1407,6 +1472,7 @@ async function boot(): Promise<void> {
       bridge.onUpdate?.((update) => {
         if (update.type !== 'event' || update.domain !== 'dingtalk-oa' || update.resource !== 'events') return;
         if (update.event === 'accountChanging') {
+          document.querySelector<HTMLDialogElement>('.review-dialog[open]')?.close();
           refreshVersion++;
           state.tasks = [];
           state.notes = [];

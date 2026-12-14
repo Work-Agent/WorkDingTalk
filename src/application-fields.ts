@@ -1,3 +1,4 @@
+import { nativeMaterials } from './application-native.js';
 import { parseOvertimeSuite } from './application-overtime.js';
 import { attendanceTime, normalizeAttendanceTimes } from './application-time.js';
 import { normalizeLeaveValues, parseLeaveSuite } from './application-leave.js';
@@ -30,10 +31,25 @@ const basicInputs: Partial<Record<string, ApplicationField['input']>> = {
   DepartmentField: 'department', InnerContactField: 'person', RelateField: 'related', AddressField: 'address',
 };
 
+const suiteNames: Record<string, string> = {
+  'open.com.dd.suite.icontract': '智能合同',
+  'open.com.dd.suite.seal': '用印资料与签署',
+  'dingtalk.businessFinance.payment': '付款信息',
+  'hrm.hire': '入职信息',
+  'hrm.termination': '离职信息',
+  'dingtalk.hrm.integratedSuite': '人事档案',
+};
+
 export function formFields(raw: unknown, topLevel = true): ApplicationField[] {
   const content: unknown = typeof raw === 'string' ? JSON.parse(raw) : raw;
   const items = Array.isArray(content) ? content : object(content)?.items;
   if (!Array.isArray(items)) throw new Error('钉钉表单结构无法识别。');
+  const ids = new Map<ApplicationField, string>();
+  const occurrences = new Map<string, number>();
+  for (const item of items) {
+    const id = object(object(item)?.props)?.id;
+    if (typeof id === 'string') occurrences.set(id, (occurrences.get(id) ?? 0) + 1);
+  }
   const fields = items.flatMap((item): ApplicationField[] => {
     const row = object(item);
     const props = object(row?.props) ?? {};
@@ -42,21 +58,28 @@ export function formFields(raw: unknown, topLevel = true): ApplicationField[] {
       || required(props.readOnly) || required(props.readonly) || required(props.hidden)) return [];
     const labels = strings(props.label);
     const knownLabel = typeof props.label === 'string' ? props.label : labels?.[0];
-    const name = knownLabel || (type === 'DDBizSuite' ? String(props.bizType || '钉钉专用表单') : type || '未知控件');
+    const suiteName = typeof props.bizType === 'string' && Object.hasOwn(suiteNames, props.bizType)
+      ? suiteNames[props.bizType] : undefined;
+    const name = knownLabel || (type === 'DDBizSuite' ? suiteName || '钉钉专用表单' : type || '未知控件');
     const field: ApplicationField = {
       name,
       input: basicInputs[type] ?? 'unavailable',
       required: required(props.required) || (Array.isArray(props.validate) &&
         props.validate.some((rule) => required(object(rule)?.required) || object(rule)?.type === 'required')),
     };
+    if (topLevel && typeof props.id === 'string' && /^[A-Za-z0-9_-]{1,160}$/.test(props.id) &&
+      occurrences.get(props.id) === 1 && ['MoneyField', 'NumberField', 'DDAttachment', 'DDPhotoField'].includes(type)) {
+      ids.set(field, props.id);
+    }
     if (type === 'DDHolidayField' && topLevel) {
       const leave = parseLeaveSuite(props);
       if (leave) return [{ ...field, name: '请假', input: 'leave', required: true, leave }];
     }
     if (topLevel && knownLabel && (type === 'DDPhotoField' || type === 'DDAttachment')) {
       const cap = Number(props.maxUpload);
-      return [{ ...field, input: type === 'DDPhotoField' ? 'image' : 'attachment',
-        fileLimit: Number.isInteger(cap) && cap > 0 ? Math.min(cap, 50) : 20 }];
+      field.input = type === 'DDPhotoField' ? 'image' : 'attachment';
+      field.fileLimit = Number.isInteger(cap) && cap > 0 ? Math.min(cap, 50) : 20;
+      return [field];
     }
     if (row && type === 'DDBizSuite' && topLevel) {
       if (isTripSuite(row)) {
@@ -71,7 +94,9 @@ export function formFields(raw: unknown, topLevel = true): ApplicationField[] {
       if (repair) return [{ ...field, name: knownLabel || repair.name, input: 'repair', required: true, repair }];
     }
     if (type === 'DDBizSuite' || type === 'DDHolidayField') {
-      return [{ ...field, required: true, reason: '此控件需要钉钉的专用业务校验' }];
+      return [{ ...field, required: true, reason: '请在钉钉原表单核验并提交',
+        ...(typeof props.bizType === 'string' ? { suiteType: props.bizType } : {}),
+        materials: row ? nativeMaterials(row, type) : [] }];
     }
     if (type === 'DDDateField' || type === 'DDDateRangeField') {
       const format = props.format ?? (props.unit === 'hour' ? 'yyyy-MM-dd HH:mm' : 'yyyy-MM-dd');
@@ -100,15 +125,44 @@ export function formFields(raw: unknown, topLevel = true): ApplicationField[] {
         if (field.children.some((child) => child.input !== 'unavailable')) field.input = 'table';
       }
     }
+    if (row && ['FormRelateField', 'CRMCustomerField', 'SignatureField'].includes(type)) {
+      return [{ ...field, input: 'unavailable', suiteType: type, materials: nativeMaterials(row, type),
+        reason: type === 'SignatureField' ? '请在钉钉签字' : '请在钉钉选择有权查看的档案' }];
+    }
     if (!knownLabel || field.input === 'unavailable') {
       return [{ ...field, input: 'unavailable', reason: field.reason ?? '需在钉钉填写' }];
     }
     return [field];
   });
-  const duplicates = new Set(fields.filter((field, index) => fields.findIndex(({ name }) => name === field.name) !== index).map(({ name }) => name));
-  return fields.map((field) => duplicates.has(field.name)
-    ? { ...field, input: 'unavailable', reason: '模板中有同名字段，需在钉钉区分' }
-    : field);
+  // 只有整组都有可核对的唯一控件编号才可区分。同名附件不能按文件顺序猜测归属。
+  const labels = new Set(fields.map((field) => field.name));
+  const groups = new Map<string, ApplicationField[]>();
+  for (const field of fields) {
+    const group = groups.get(field.name) ?? [];
+    group.push(field);
+    groups.set(field.name, group);
+  }
+  for (const [label, group] of groups) {
+    if (group.length < 2) continue;
+    // 金额明细优先标明所属总额，避免申请金额和核准金额混在一起。
+    const totals = group.map((field) => field.input === 'number' && /^其中[：:]/.test(label)
+      ? fields.slice(0, fields.indexOf(field)).reverse().find((item) => item.input === 'number' && /总额/.test(item.name))?.name
+      : undefined);
+    const contextual = totals.every(Boolean) && new Set(totals).size === group.length;
+    const names = group.map((_, index) => contextual ? `${totals[index]} · ${label}` : `${label}（第 ${index + 1} 项）`);
+    const distinct = group.every((field) => field.input !== 'unavailable' && ids.has(field)) &&
+      names.every((name) => !labels.has(name));
+    group.forEach((field, index) => {
+      if (distinct) {
+        field.component = { id: ids.get(field)!, label };
+        field.name = names[index]!;
+      } else {
+        field.input = 'unavailable';
+        field.reason = '模板中有同名字段，需在钉钉区分';
+      }
+    });
+  }
+  return fields;
 }
 
 function fail(field: ApplicationField, reason: string): never {
@@ -201,7 +255,7 @@ export function fieldDefaults(fields: ApplicationField[], applicant: string, dep
     if (field.defaultValue !== undefined) return [[field.name, field.defaultValue]];
     const name = field.name.replace(/\s/g, '');
     if (field.input === 'text' && /^(?:实际)?(?:申请人|发起人)(?:姓名)?$/.test(name)) return [[field.name, applicant]];
-    if (field.input === 'person' && /^(?:申请人|发起人)$/.test(name)) return [[field.name, [applicant]]];
+    if (field.input === 'person' && /^(?:申请人|发起人)$/.test(name)) return [[field.name, ['本人']]];
     if (department && /^(?:发起部门|所在部门|所属部门|申请部门|部门)$/.test(name)) {
       if (field.input === 'department') return [[field.name, field.multiple ? [department.name] : department.name]];
       if (field.input === 'text') return [[field.name, department.name]];
