@@ -1634,7 +1634,6 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   const ctx = { log: runtime.log, settings: { get: () => settings }, access: { async ls() { throw Error('offline'); } } };
   const run = (name, args = {}) => workstudio.commands['dingtalk-oa.' + name].run(args, ctx);
   for (const name of ['dws.login', 'dws.cancelLogin', 'dws.setPath']) assert.ok(!workstudio.commands['dingtalk-oa.' + name]);
-  const listeners = [];
   const sent = [];
   let corp = 'first';
   let pending = true;
@@ -1650,15 +1649,6 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
     if (group === 'profile' && action === 'switch') { corp = name.split(':')[0]; return {}; }
     if (name === 'detail') return { result: { ...order, tasks: [] } };
     return { result: { values: name === 'list-pending' && pending ? [order] : [], hasMore: false } };
-  };
-  DwsClient.prototype.startListener = function (handlers) {
-    assert.equal(this.binary, 'shared-runtime');
-    for (const dir of ['config', 'cache', 'keychain']) {
-      assert.equal(this.env['DWS_' + dir.toUpperCase() + '_DIR'], join(dataDir, 'dws', dir));
-    }
-    const handle = { handlers, profile: this.account.profile, stop() { this.stopped = true; } };
-    listeners.push(handle);
-    return handle;
   };
   DwsClient.prototype.calendarWeek = async () => calendar ?? { ok: true, events: [], error: '' };
   DwsClient.prototype.sendSelf = async function () { sent.push(this.account.profile); return { ok: true }; };
@@ -1677,8 +1667,6 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.equal(status.config.attendeeNotifyEnabled, false);
   assert.equal(resolveConfig({ ...settings, attendeeNotifyProfile: 'first:same' }, 'first:same').attendeeNotifyEnabled, true);
   assert.equal(resolveConfig({ ...settings, attendeeNotifyProfile: 'first:same' }, 'second:same').attendeeNotifyEnabled, false);
-  const event = (index, content) => listeners[index].handlers.event({ message_id: 'shared', content });
-  event(0, '组织一');
   await run('note.add', { text: '本地便签' });
   assert.deepEqual((await run('today', { localOnly: true })).notes, [{ text: '本地便签', done: false }]);
   await run('note.toggleManual', { text: '本地便签', done: true });
@@ -1735,8 +1723,7 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assigned = true;
   assert.equal(initial.brief.flows.pending[0].ref, ref('order'));
   assert.match(initial.text, /采购申请/);
-  assert.equal(initial.brief.mentions[0].title, '组织一');
-  const original = initial.brief.mentions[0].id;
+  assert.equal(initial.brief.mentions, undefined);
   pending = false;
   const synced = await run('sync');
   assert.match(synced.errors[0], /offline/);
@@ -1751,21 +1738,15 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   await setImmediate();
   await run('switchProfile', { profile: 'second:same' });
   assert.equal((await run('dws.status')).profile, '员工 · second');
-  assert.equal(listeners[0].stopped, true);
   await assert.rejects(run('openNativeTodo', { key: reminder.key }), /执行人/);
   assert.notEqual((await run('nativeTodos')).items[0].key, reminder.key);
   await assert.rejects(run('confirmNativeTodoDelete', { key: reminder.key, ...oldDelete }), /失效/);
   assert.equal(deleted, false);
-  event(0, '延迟的消息');
-  listeners[0].handlers.exit(1, 'old');
   finish({ ok: true, events: [{ eventId: 'old', title: '旧会议', startAt: new Date().toISOString() }] });
   assert.equal((await oldSync).ok, false);
   assert.equal((await run('tasks.list')).tasks.length, 0);
   assert.equal((await run('tasks.list')).counts.open, 0);
-  await assert.rejects(run('tasks.setStatus', { id: original, status: 'done' }), /任务不存在/);
-  event(1, '组织二');
-  assert.equal((await run('tasks.list')).tasks[0].title, '组织二');
-  assert.doesNotMatch((await run('note.today')).markdown, /组织一|旧会议/);
+  assert.doesNotMatch((await run('note.today')).markdown, /旧会议/);
   assert.equal((await run('notify.test')).channel, 'todo');
   assert.deepEqual(todos.shift().slice(0, 2), ['second:same', 'same']);
   const robot = { profile: 'second:same', enabled: true, appKey: 'demo', agentId: '32', appSecret: 'test-only-secret' };
@@ -1802,12 +1783,11 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.deepEqual(todos.map(item => item[1]).sort(), ['invitee', 'same']);
   assert.ok(todos.every(item => item[0] === 'second:same' && item[3] === due));
   assert.deepEqual(cards.slice(1).map(item => item.userid_list).sort(), ['invitee', 'same', 'same']);
-  // @我 推送与会议邀请都走单聊回退：first 期间 1 条 @我，second 期间 @我 + 会议邀请 2 条。
-  assert.deepEqual([...sent].sort(), ['first:same', 'second:same', 'second:same']);
+  // 会议邀请走单聊回退：仅 second 期间 1 条。
+  assert.deepEqual([...sent].sort(), ['second:same']);
   calendar = null;
   await run('switchProfile', { profile: 'first:same' });
   await run('dws.status');
-  assert.equal((await run('tasks.list')).tasks[0].id, original);
 
   assert.equal((await run('status')).config.workNotifyEnabled, false);
   assert.equal((await run('status')).config.dingRobotCode, '');
@@ -1828,14 +1808,12 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.deepEqual((await run('nativeTodos')).items, []);
   assert.equal((await run('status')).dingtalk.authorized, false);
   assert.equal((await run('dws.status')).message, reauthorizationRequired);
-  assert.equal(listeners.at(-1).stopped, true);
   assert.equal((await run('brief.send')).sent, false);
   // 通知只随当前账号（second），切换后不回补已发记录。
-  assert.deepEqual([...sent].sort(), ['first:same', 'second:same', 'second:same']);
+  assert.deepEqual([...sent].sort(), ['second:same']);
   DingTalkReader.prototype.json = originalJson;
   await run('switchProfile', { profile: 'first:same' });
   assert.equal((await run('status')).dingtalk.authorized, true);
-  assert.equal((await run('tasks.list')).tasks[0].id, original);
 
   for (const action of ['prepareNativeTodoDelete', 'confirmNativeTodoDelete']) {
     assert.equal(workstudio.commands['dingtalk-oa.' + action].expose.agent, false);

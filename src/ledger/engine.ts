@@ -1,5 +1,5 @@
 /**
- * 日清工作台：把邮件、钉钉「@我」与钉钉日程汇成一份待办，并给出每日清单。
+ * 日清工作台：把邮件、钉钉日程与钉钉原生待办汇成一份待办，并给出每日清单。
  *
  * 设计要点：
  * - 邮件内容通过宿主资源面（`email://`，由邮件插件提供）读取，本插件不碰 IMAP 与密码。
@@ -24,7 +24,7 @@ import { needsDingTalkReauthorization, reauthorizationRequired } from '../dingta
 import { activeOverview } from '../live-approval-engine.js';
 import { briefMarkdown, buildBrief, mergeToday, todayFlows, type TodayFlows } from './brief.ts';
 import { createClassifier } from './classifier.ts';
-import { ingestCalendar, ingestMessage } from './dingtalk-source.ts';
+import { ingestCalendar } from './dingtalk-source.ts';
 import { DwsClient, parseJsonOutput } from './dws.ts';
 import { todoCounts } from './todo-groups.js';
 import { NativeTodos, type NativeList } from './native-todos.js';
@@ -44,7 +44,6 @@ import {
   meetingDetectedCard,
   meetingReminderMarkdown,
   meetingReminderTitle,
-  mentionCard,
 } from './notify.ts';
 import type { NotifyButton } from './notify.ts';
 import { readWorkNotify, saveWorkNotify, sendWorkNotify } from './work-notify.ts';
@@ -76,9 +75,6 @@ let dws: DwsClient | null = null;
 let nativeTodos: NativeTodos | undefined;
 let calendarTimer: ReturnType<typeof setInterval> | null = null;
 let briefTimer: ReturnType<typeof setInterval> | null = null;
-let listener: { stop(): void } | null = null;
-let listenerRetry: ReturnType<typeof setTimeout> | null = null;
-let listenerRetryDelay = 5_000;
 let stopping = false;
 let generation = 0;
 let connectionMessage = '正在检查钉钉连接';
@@ -313,25 +309,6 @@ async function sendSoon(active: PluginScope, task: TaskRow): Promise<void> {
 
 /** 仅在当前账号开启后给其他参会人排提醒。 */
 
-async function announceMention(task: TaskRow): Promise<void> {
-  const active = scope;
-  if (!active) return;
-  const marker = `mention:${task.id}`;
-  if (store?.meta(marker)) return;
-  try {
-    const result = await notify(active, mentionCard(task));
-    if (!result.ok) {
-      active.log.warn(`@我 通知发送失败：${result.error ?? '未知错误'}`);
-      return;
-    }
-    store?.setMeta(marker, '1');
-  } catch (error) {
-    active.log.warn(
-      `@我 通知发送失败：${error instanceof Error ? error.message : String(error)}`,
-    );
-  }
-}
-
 function scheduleAttendees(active: PluginScope, task: TaskRow): void {
   const config = resolveConfig(rawSettingsFromScope(active), dws?.account.profile);
   if (!config.attendeeNotifyEnabled) return;
@@ -470,7 +447,6 @@ function cancelReminder(id: string): void {
 
 function disconnect() {
   generation++;
-  stopListener();
   stopCalendar();
   stopBrief();
   stopReminderTimers();
@@ -499,7 +475,6 @@ async function connect(active: PluginScope, version: number) {
     nativeTodos = new NativeTodos(oa, session.account.profile, () => session === dws);
     store?.selectProfile(state.profile.profile);
     connectionMessage = '已连接';
-    listenerRetryDelay = 5000;
     startSources(active);
     scheduleReminders();
     if (resolveConfig(rawSettingsFromScope(active)).dingtalkCalendar) {
@@ -509,7 +484,6 @@ async function connect(active: PluginScope, version: number) {
     } else void maybeSendBrief(active);
   } catch (error) {
     if (version !== generation) return;
-    stopListener();
     stopCalendar();
     stopBrief();
     stopReminderTimers();
@@ -525,7 +499,6 @@ async function connect(active: PluginScope, version: number) {
 function expireSession(client: DwsClient) {
   if (dws !== client) return;
   expiredProfile = client.account.profile;
-  stopListener();
   stopCalendar();
   stopBrief();
   stopReminderTimers();
@@ -626,18 +599,6 @@ function stopBrief(): void {
   if (briefTimer) {
     clearInterval(briefTimer);
     briefTimer = null;
-  }
-}
-
-function stopListener(): void {
-  if (listenerRetry) {
-    clearTimeout(listenerRetry);
-    listenerRetry = null;
-  }
-  if (listener) {
-    const previous = listener;
-    listener = null;
-    previous.stop();
   }
 }
 
@@ -782,68 +743,10 @@ function scheduleBrief(active: PluginScope): void {
   briefTimer.unref?.();
 }
 
-function scheduleListenerRetry(active: PluginScope): void {
-  if (stopping) return;
-  if (listenerRetry) clearTimeout(listenerRetry);
-  const delay = listenerRetryDelay;
-  listenerRetryDelay = Math.min(60_000, listenerRetryDelay * 2);
-  listenerRetry = setTimeout(() => {
-    listenerRetry = null;
-    startListener(active);
-  }, delay);
-  listenerRetry.unref?.();
-}
-
-function startListener(active: PluginScope): void {
-  const config = resolveConfig(rawSettingsFromScope(active), dws?.account.profile);
-  stopListener();
-  const client = dws;
-  if (!client || stopping) return;
-  const ledger = requireStore();
-  ledger.setMeta('listenerReadyAt', '');
-  ledger.setMeta('listenerLastError', '');
-  if (!config.dingtalkListen) return;
-  const handle = client.startListener({
-    ready: () => {
-      if (listener !== handle) return;
-      listenerRetryDelay = 5000;
-      ledger.setMeta('listenerReadyAt', new Date().toISOString());
-      ledger.setMeta('listenerLastError', '');
-      active.log.info('[dws] 已开始监听钉钉 @ 我的消息');
-    },
-    event: (raw) => {
-      if (listener !== handle) return;
-      const result = ingestMessage(ledger, raw, active.log);
-      if (result.added) {
-        active.log.info(`[dws] 新增 @我 待办：${result.title}`);
-        emitChanged({ source: 'dingtalk', id: result.id });
-        const task = result.id ? ledger.get(result.id) : null;
-        if (task) void announceMention(task);
-      }
-    },
-    exit: (code, stderr) => {
-      if (listener !== handle) return;
-      listener = null;
-      ledger.setMeta('listenerReadyAt', '');
-      // 插件停用/应用退出时，监听子进程也会退出：此时数据库可能已关闭，不再写状态。
-      if (stopping) return;
-      ledger.setMeta(
-        'listenerLastError',
-        stderr.slice(-300) || `监听进程退出码 ${code}`,
-      );
-      active.log.warn(`[dws] 消息监听退出（${code}），准备重试`);
-      if (stderr === reauthorizationRequired) expireSession(client);
-      else scheduleListenerRetry(active);
-    },
-  });
-  listener = handle;
-}
-
 function startSources(active: PluginScope): void {
   if (!dws) return;
   scheduleCalendar(active);
   scheduleBrief(active);
-  startListener(active);
 }
 
 /* ---------- 同步与状态 ---------- */
@@ -961,8 +864,6 @@ function dingtalkStatus() {
     authorized: !!account,
     profile: account ? [account.userName, account.corpName].filter(Boolean).join(' · ') || account.profile : '',
     message: connectionMessage,
-    listenerReadyAt: ledger.meta('listenerReadyAt'),
-    listenerLastError: ledger.meta('listenerLastError'),
     calendarLastAt: ledger.meta('calendarLastAt'),
     calendarLastError: ledger.meta('calendarLastError'),
     calendarLastCount: ledger.meta('calendarLastCount'),
@@ -1118,7 +1019,6 @@ const plugin = definePlugin({
             'PAY',
             'REPORT',
             'MEETING',
-            'MENTION',
             'OTHER',
           ].includes(taskType);
         if (!known) throw new Error(`未知类型：${taskType}`);
@@ -1229,7 +1129,7 @@ const plugin = definePlugin({
       },
     },
     'ledger.today': {
-      summary: '今天的待审批、跟进、钉钉原生待办、日程、@我、待办与已完成',
+      summary: '今天的待审批、跟进、钉钉原生待办、日程、待办与已完成',
       args: { localOnly: { type: 'boolean' } },
       expose: { agent: true },
       run: async (input, ctx) => {
@@ -1476,7 +1376,7 @@ const plugin = definePlugin({
       },
     },
     'ledger.notify.preview': {
-      summary: '发送示例卡片（email-invite / meeting-reminder / mention）',
+      summary: '发送示例卡片（email-invite / meeting-reminder）',
       args: { scenario: { type: 'string', required: true } },
       expose: { agent: true },
       run: async (input) => {
@@ -1512,18 +1412,7 @@ const plugin = definePlugin({
           if (!result.ok) throw new Error(result.error ?? '发送失败');
           return result;
         }
-        if (scenario === 'mention') {
-          const card = mentionCard({
-            id: 'preview-mention',
-            title: '把方案文档发我一下',
-            channel: '产品讨论群',
-            summary: '@你：方案文档发我一下，我下午同步一下进度。',
-          });
-          const result = await notify(active, card, 'test');
-          if (!result.ok) throw new Error(result.error ?? '发送失败');
-          return result;
-        }
-        throw new Error('未知场景，可用：email-invite / meeting-reminder / mention');
+        throw new Error('未知场景，可用：email-invite / meeting-reminder');
       },
     },
   },
@@ -1543,7 +1432,6 @@ const plugin = definePlugin({
         'reminderMinutes',
         'attendeeNotifyEnabled',
         'attendeeNotifyMinutes',
-        'dingtalkListen',
         'dingtalkCalendar',
         'calendarMinutes',
         'briefTime',
@@ -1566,7 +1454,6 @@ const plugin = definePlugin({
             return;
           }
           if (!dws) return;
-          if (key === 'dingtalkListen') startListener(next);
           if (key === 'dingtalkCalendar' || key === 'calendarMinutes') {
             scheduleCalendar(next);
             if (key === 'dingtalkCalendar' && next.settings.get(key, true)) void refreshCalendar(next);

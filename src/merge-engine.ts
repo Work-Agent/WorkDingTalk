@@ -40,7 +40,7 @@ const todayGroup: PluginResourceGroup = {
         key: ledgerEntryRef,
         type: 'item',
         title: '今日日清',
-        subtitle: '审批 · 待办 · 会议 · @我 · 邮件',
+        subtitle: '审批 · 待办 · 会议 · 邮件',
         meta: { ref: ledgerEntryRef },
         actions: ['open'],
       },

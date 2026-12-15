@@ -10,8 +10,17 @@ import type { ManualItem } from '../note.js';
 import type { TodayFlows } from '../brief.js';
 import { reviewDialog } from '../../review-dialog.js';
 import type { NativeList } from '../native-todos.js';
-import { totalTodos } from '../todo-groups.js';
-import { checkNativeDetail, confirmNativeDelete, dueLabel, filterTitle, esc, nativeSections, nativeView, showNativeDetail } from './native.js';
+import { categoryLabels, totalTodos } from '../todo-groups.js';
+import {
+  checkNativeDetail,
+  confirmNativeDelete,
+  dueLabel,
+  filterTitle,
+  esc,
+  nativeRows,
+  nativeView,
+  showNativeDetail,
+} from './native.js';
 import { todosRef, overviewRef, pendingRef } from '../../approval.js';
 
 interface LabelDef {
@@ -30,7 +39,6 @@ interface LedgerConfig {
   reminderMinutes: number;
   attendeeNotifyEnabled: boolean;
   attendeeNotifyMinutes: number;
-  dingtalkListen: boolean;
   dingtalkCalendar: boolean;
   calendarMinutes: number;
   briefEnabled: boolean;
@@ -77,8 +85,6 @@ interface DingTalkState {
   authorized: boolean;
   profile: string;
   message: string;
-  listenerReadyAt: string;
-  listenerLastError: string;
   calendarLastAt: string;
   calendarLastError: string;
   calendarLastCount: string;
@@ -104,7 +110,6 @@ interface Brief {
   flows?: TodayFlows;
   native?: NativeList;
   meetings: TaskRow[];
-  mentions: TaskRow[];
   tasks: TaskRow[];
   overdue: TaskRow[];
   done: TaskRow[];
@@ -202,7 +207,10 @@ function countdownOf(iso: string | null): string {
   const minutes = Math.round(diff / 60_000);
   if (minutes < 60) return `${minutes} 分钟后`;
   const hours = Math.floor(minutes / 60);
-  if (hours < 24) return minutes % 60 ? `${hours} 小时 ${minutes % 60} 分后` : `${hours} 小时后`;
+  if (hours < 24)
+    return minutes % 60
+      ? `${hours} 小时 ${minutes % 60} 分后`
+      : `${hours} 小时后`;
   return `${Math.floor(hours / 24)} 天后`;
 }
 
@@ -219,7 +227,12 @@ toastMessage.timer = 0;
 
 async function call<T>(action: string, input: unknown = {}): Promise<T> {
   if (!bridge) throw new Error('页面未在 WorkStudio 中运行');
-  const result = await bridge.command<T>('dingtalk-oa', 'dingtalk-oa', action, input);
+  const result = await bridge.command<T>(
+    'dingtalk-oa',
+    'dingtalk-oa',
+    action,
+    input,
+  );
   if (!result.ok) throw new Error(result.error.message);
   return result.data;
 }
@@ -238,9 +251,14 @@ function statusLabel(status: TaskRow['status']): string {
 }
 
 function sourceIcon(task: TaskRow): string {
-  const path = task.kind === 'meeting' ? 'M4 6h16v14H4zM8 3v5m8-5v5M4 11h16m-12 4h3'
-    : task.sourceType === 'dingtalk' ? 'M3 4h18v13H10l-5 4v-4H3zM8 9h8m-8 4h4'
-    : task.sourceType === 'manual' ? 'M5 3h14v18H5zM9 9h6m-6 4h4' : 'M3 5h18v14H3zM3 6l9 7 9-7';
+  const path =
+    task.kind === 'meeting'
+      ? 'M4 6h16v14H4zM8 3v5m8-5v5M4 11h16m-12 4h3'
+      : task.sourceType === 'dingtalk'
+        ? 'M3 4h18v13H10l-5 4v-4H3zM8 9h8m-8 4h4'
+        : task.sourceType === 'manual'
+          ? 'M5 3h14v18H5zM9 9h6m-6 4h4'
+          : 'M3 5h18v14H3zM3 6l9 7 9-7';
   return `<svg class="source-icon" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor"
     stroke-width="1.7" stroke-linejoin="round" stroke-linecap="round"><path d="${path}"/></svg>`;
 }
@@ -265,10 +283,20 @@ function renderViews(): void {
   const open = (counts.open ?? 0) + (counts.doing ?? 0);
   const done = (counts.done ?? 0) + (counts.ignored ?? 0);
   const brief = state.brief;
-  const todayTasks = new Set([...(brief?.meetings ?? []), ...(brief?.mentions ?? []),
-    ...(brief?.tasks ?? []), ...(brief?.overdue ?? [])].map((task) => task.id));
+  const todayTasks = new Set(
+    [
+      ...(brief?.meetings ?? []),
+      ...(brief?.tasks ?? []),
+      ...(brief?.overdue ?? []),
+    ].map((task) => task.id),
+  );
   const bucket: Record<View, number> = {
-    today: todayTasks.size + (brief?.native?.items.length ?? 0) + state.notes.filter((item) => !item.done).length + (state.brief?.flows?.pending.length ?? 0) + (state.brief?.flows?.followUp.length ?? 0),
+    today:
+      todayTasks.size +
+      (brief?.native?.items.length ?? 0) +
+      state.notes.filter((item) => !item.done).length +
+      (state.brief?.flows?.pending.length ?? 0) +
+      (state.brief?.flows?.followUp.length ?? 0),
     inbox: open,
     meetings: openMeetings().length,
     done,
@@ -285,6 +313,21 @@ function renderViews(): void {
     if (count) count.textContent = bucket[view] > 0 ? String(bucket[view]) : '';
   }
   document.body.dataset.view = state.view;
+  const dateEl = document.getElementById('today-date');
+  if (dateEl) {
+    const now = new Date();
+    const day = todayKey().replace(/^\d{4}-(\d+)-(\d+)$/, '$1 月 $2 日');
+    const weekday = [
+      '星期日',
+      '星期一',
+      '星期二',
+      '星期三',
+      '星期四',
+      '星期五',
+      '星期六',
+    ][now.getDay()];
+    dateEl.textContent = `${day} ${weekday}`;
+  }
 }
 
 function renderChips(): void {
@@ -309,7 +352,10 @@ function taskCard(task: TaskRow, compact = false): string {
         meeting ? ` · ${esc(countdownOf(task.dueAt))}` : ''
       }</span>`
     : '';
-  const badge = task.typeLabel === '待办' && task.status !== 'open' ? '' : `<span class="badge kind-${task.kind}">${esc(task.typeLabel || '待办')}</span>`;
+  const badge =
+    task.typeLabel === '待办' && task.status !== 'open'
+      ? ''
+      : `<span class="badge kind-${task.kind}">${esc(task.typeLabel || '待办')}</span>`;
   const source = `<span class="badge source-${task.sourceType}">${esc(task.sourceName || '邮件')}</span>`;
   const status =
     task.status !== 'open'
@@ -339,21 +385,267 @@ function sectionHead(title: string, count: number, hint = ''): string {
   }</h2>`;
 }
 
-function approvalSection(title: string, rows: TodayFlows['pending'], more: string): string {
-  if (!rows.length) return '';
-  const cards = rows.slice(0, 4).map((row) => {
-    const open = `<button class="task oa-row" type="button" data-oa="${esc(row.ref)}">
-       <span class="body"><span class="task-title">${esc(row.title)}</span>
-       ${row.detail ? `<span class="task-meta">${esc(row.detail)}</span>` : ''}
-       ${row.dueAt ? `<span class="task-meta">${dueLabel(row.dueAt, Date.now())}</span>` : ''}</span>
-       <span class="oa-open">查看原单 ›</span>
-     </button>`;
-    if (more !== overviewRef) return open;
-    return `<div class="follow-up-row">${open}<button class="btn small" type="button" data-remind="${esc(row.ref)}">催办</button></div>`;
-  }).join('');
-  return sectionHead(title, rows.length, more === overviewRef ? '我发起的 · 当前节点超过 24 小时' : '') +
-    `<div class="today-list">${cards}</div>` +
-    (rows.length > 4 ? `<button class="btn small" type="button" data-oa="${more}">查看全部 ${rows.length} 项</button>` : '');
+const DAY_MS = 86_400_000;
+const OLD_OVERDUE_DAYS = 30;
+
+function dayStartMs(now: number): number {
+  const date = new Date(now);
+  date.setHours(0, 0, 0, 0);
+  return date.getTime();
+}
+
+function moduleHead(
+  title: string,
+  count: number,
+  hint: string,
+  more: string,
+): string {
+  return `<div class="module-head">
+    <h3 class="module-title">${esc(title)}<span class="section-count">${count}</span></h3>
+    ${hint ? `<span class="module-hint">${esc(hint)}</span>` : ''}
+    ${more}
+  </div>`;
+}
+
+function moreLink(label: string, attr: string): string {
+  return `<button class="module-more" type="button" ${attr}>${esc(label)} ›</button>`;
+}
+
+function approvalRow(
+  row: TodayFlows['pending'][number],
+  remind: boolean,
+): string {
+  const open = `<button class="task oa-row" type="button" data-oa="${esc(row.ref)}">
+     <span class="body"><span class="task-title">${esc(row.title)}</span>
+     ${row.detail ? `<span class="task-meta">${esc(row.detail)}</span>` : ''}
+     ${row.dueAt ? `<span class="task-meta">${dueLabel(row.dueAt, Date.now())}</span>` : ''}</span>
+     <span class="oa-open">查看原单 ›</span>
+   </button>`;
+  if (!remind) return open;
+  return `<div class="follow-up-row">${open}<button class="btn small" type="button" data-remind="${esc(row.ref)}">催办</button></div>`;
+}
+
+type FocusItem = {
+  key: string;
+  source: string;
+  tone: 'blue' | 'green' | 'gray' | 'orange';
+  title: string;
+  meta: string;
+  due: string;
+  late: boolean;
+  reason: string;
+  action: string;
+  attr: string;
+  score: number;
+  dueAt: number | null;
+};
+
+function overdueText(due: number, now: number): string {
+  return `已逾期 ${Math.max(1, Math.floor((now - due) / DAY_MS))} 天`;
+}
+
+function dueText(due: number | null, now: number): string {
+  if (due === null) return '';
+  if (due < now) return overdueText(due, now);
+  const today = dayStartMs(now);
+  const tomorrow = today + DAY_MS;
+  if (due < today + DAY_MS)
+    return `今天 ${fmtClock(new Date(due).toISOString())}`;
+  if (due < tomorrow + DAY_MS)
+    return `明天 ${fmtClock(new Date(due).toISOString())}`;
+  return fmtShort(new Date(due).toISOString());
+}
+
+function buildFocus(brief: Brief, now: number): FocusItem[] {
+  const items: FocusItem[] = [];
+  const todayEnd = dayStartMs(now) + DAY_MS;
+  const addOverdue = (due: number) => Math.floor((now - due) / DAY_MS);
+  for (const row of brief.flows?.pending ?? []) {
+    const due = row.dueAt ?? null;
+    if (due !== null && due < now) {
+      const days = addOverdue(due);
+      if (days > OLD_OVERDUE_DAYS) continue;
+      items.push({
+        key: `a:${row.ref}`,
+        source: '钉钉审批',
+        tone: 'orange',
+        title: row.title,
+        meta: row.detail,
+        due: overdueText(due, now),
+        late: true,
+        reason: `已逾期 ${Math.max(1, days)} 天，等待你的审批`,
+        action: '去审批',
+        attr: `data-oa="${esc(row.ref)}"`,
+        score: 100 - Math.max(1, days) * 2,
+        dueAt: due,
+      });
+    } else if (due !== null && due < todayEnd) {
+      items.push({
+        key: `a:${row.ref}`,
+        source: '钉钉审批',
+        tone: 'orange',
+        title: row.title,
+        meta: row.detail,
+        due: dueText(due, now),
+        late: false,
+        reason: '今日截止，等待你的审批',
+        action: '去审批',
+        attr: `data-oa="${esc(row.ref)}"`,
+        score: 92,
+        dueAt: due,
+      });
+    } else {
+      items.push({
+        key: `a:${row.ref}`,
+        source: '钉钉审批',
+        tone: 'orange',
+        title: row.title,
+        meta: row.detail,
+        due: dueText(due, now),
+        late: false,
+        reason: '等待你的审批',
+        action: '去审批',
+        attr: `data-oa="${esc(row.ref)}"`,
+        score: 70,
+        dueAt: due,
+      });
+    }
+  }
+  for (const task of brief.meetings) {
+    const due = task.dueAt ? Date.parse(task.dueAt) : null;
+    if (due === null || Number.isNaN(due) || due < now) continue;
+    const soon = due - now <= 2 * 60 * 60 * 1000;
+    items.push({
+      key: `m:${task.id}`,
+      source: '会议',
+      tone: 'green',
+      title: task.title,
+      meta: [task.typeLabel, task.fromName].filter(Boolean).join(' · '),
+      due: `今天 ${fmtClock(task.dueAt)}`,
+      late: false,
+      reason: `今天 ${fmtClock(task.dueAt)} 开始，需确认参会`,
+      action: '查看日程',
+      attr: `data-id="${esc(task.id)}"`,
+      score: soon ? 98 : 88,
+      dueAt: due,
+    });
+  }
+  const seen = new Set<string>();
+  const considerTask = (task: Brief['tasks'][number]) => {
+    if (seen.has(task.id)) return;
+    seen.add(task.id);
+    const parsed = task.dueAt ? Date.parse(task.dueAt) : null;
+    const due = parsed !== null && !Number.isNaN(parsed) ? parsed : null;
+    const common = {
+      key: `t:${task.id}`,
+      source: task.typeLabel || task.sourceName || '待办',
+      tone: 'blue' as const,
+      title: task.title,
+      meta: task.fromName,
+      late: false,
+      attr: `data-id="${esc(task.id)}"`,
+      dueAt: due,
+    };
+    if (due !== null && due < now) {
+      const days = addOverdue(due);
+      if (days > OLD_OVERDUE_DAYS) return;
+      items.push({
+        ...common,
+        due: overdueText(due, now),
+        late: true,
+        reason: `已逾期 ${Math.max(1, days)} 天，待处理`,
+        action: '查看详情',
+        score: 94 - Math.max(1, days) * 2,
+      });
+    } else if (due !== null && due < todayEnd) {
+      items.push({
+        ...common,
+        due: dueText(due, now),
+        reason: '今日截止，待处理',
+        action: '查看详情',
+        score: 90,
+      });
+    } else {
+      items.push({
+        ...common,
+        due: dueText(due, now),
+        reason:
+          due === null
+            ? '近期收到，需跟进'
+            : `截止 ${dueText(due, now)}，待处理`,
+        action: '查看详情',
+        score: 62,
+      });
+    }
+  };
+  for (const task of brief.overdue) considerTask(task);
+  for (const task of brief.tasks) considerTask(task);
+  for (const row of brief.native?.items ?? []) {
+    const due = row.dueAt ?? null;
+    const common = {
+      key: `n:${row.key}`,
+      source: categoryLabels[row.category] || '钉钉待办',
+      tone: 'blue' as const,
+      title: row.title,
+      meta: categoryLabels[row.category],
+      attr: `data-native="${esc(row.key)}"`,
+      dueAt: due,
+    };
+    if (due !== null && due < now) {
+      const days = addOverdue(due);
+      if (days > OLD_OVERDUE_DAYS) continue;
+      items.push({
+        ...common,
+        due: overdueText(due, now),
+        late: true,
+        reason: `已逾期 ${Math.max(1, days)} 天，待处理`,
+        action: '查看详情',
+        score: 95 - Math.max(1, days),
+      });
+    } else if (due !== null && due < todayEnd) {
+      items.push({
+        ...common,
+        due: dueText(due, now),
+        late: false,
+        reason: '今日截止，待处理',
+        action: '查看详情',
+        score: 89,
+      });
+    } else {
+      items.push({
+        ...common,
+        due: dueText(due, now),
+        late: false,
+        reason: '待处理',
+        action: '查看详情',
+        score: 55,
+      });
+    }
+  }
+  return items
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        (a.dueAt ?? Infinity) - (b.dueAt ?? Infinity) ||
+        a.title.localeCompare(b.title),
+    )
+    .slice(0, 3);
+}
+
+function focusCard(item: FocusItem): string {
+  const inner = `<span class="focus-top">
+      <span class="badge tone-${item.tone}">${esc(item.source)}</span>
+      <span class="badge focus-tag">今日焦点</span>
+      ${item.due ? `<span class="focus-due ${item.late ? 'late' : ''}">${esc(item.due)}</span>` : ''}
+    </span>
+    <span class="focus-title">${esc(item.title)}</span>
+    ${item.meta ? `<span class="focus-meta">${esc(item.meta)}</span>` : ''}
+    <span class="focus-reason">建议原因：${esc(item.reason)}</span>
+    <span class="focus-action">${esc(item.action)} ›</span>`;
+  if (item.attr.startsWith('data-id=')) {
+    return `<article class="task focus-card" ${item.attr} role="button" tabindex="0">${inner}</article>`;
+  }
+  return `<button class="task focus-card" type="button" ${item.attr}>${inner}</button>`;
 }
 
 function renderToday(): void {
@@ -367,84 +659,142 @@ function renderToday(): void {
       '<p class="empty">还没有今日清单，点右上角「同步」获取。</p>';
     return;
   }
-  const parts: string[] = [];
-  const agenda: string[] = [];
-  const counts = brief.native?.counts;
-  const lateIds = new Set(brief.overdue.map(task => task.id));
-  const mentions = brief.mentions.filter(item => !lateIds.has(item.id));
-  const remaining = brief.tasks.filter(task => !lateIds.has(task.id));
-  const day = brief.day.replace(/^(\d+)-(\d+)/, '$1 月 $2 日');
-  parts.push(
-    `<div class="today-head"><h2 class="today-day">${esc(day)}</h2>
-     <div class="today-stats">
-       <span><b>${brief.meetings.length}</b> 场会议</span>
-       <span><b>${mentions.length}</b> 条@我</span>
-       ${counts ? `<button class="btn small" type="button" data-oa="${todosRef}">钉钉待办 ${totalTodos(counts)}${brief.native?.warning ? '（部分）' : ''}</button>` : ''}
-       ${counts?.today ? `<button class="btn small" type="button" data-oa="${todosRef}/today">今日截止 ${counts.today}</button>` : ''}
-       ${counts?.overdue ? `<button class="btn small native-late" type="button" data-oa="${todosRef}/overdue">钉钉逾期 ${counts.overdue}</button>` : ''}
-       <span><b>${remaining.length + lateIds.size}</b> 本地待办</span>
-
-     </div></div>`,
-  );
+  const now = Date.now();
   const flows = brief.flows;
-  const connection = state.status?.dingtalk;
-  const issues = [connection?.calendarLastError, connection?.listenerLastError].filter(Boolean);
-  if (issues.length) parts.push(`<p class="oa-warning" role="status">${esc([...new Set(issues)].join(' · '))}。请查看日清设置。</p>`);
-  if (!flows) parts.push('<p class="muted" role="status">正在读取钉钉审批…</p>');
-  if (flows?.warning) {
-    parts.push(`<p class="oa-warning" role="status">${esc(flows.warning)}
-      <button class="btn small" type="button" data-oa="${overviewRef}">打开流程总览</button></p>`);
-  }
-  const approvals: string[] = [];
-  const queue: string[] = [];
-  if (flows?.pending.length) approvals.push(approvalSection('待我审批', flows.pending, pendingRef));
-  if (flows?.followUp.length) approvals.push(approvalSection('需要我跟进', flows.followUp, overviewRef));
-  const native = nativeSections(brief.native);
-  if (native) approvals.push(native);
-  if (brief.meetings.length > 0) {
-    agenda.push(sectionHead('今日日程', brief.meetings.length));
-    agenda.push(
-      `<div class="today-list">${brief.meetings.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (brief.overdue.length > 0) {
-    queue.push(sectionHead('逾期待办', brief.overdue.length, '过了截止时间'));
-    queue.push(
-      `<div class="today-list">${brief.overdue.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (mentions.length > 0) {
-    agenda.push(sectionHead('@我的消息', mentions.length, '来自钉钉'));
-    agenda.push(
-      `<div class="today-list">${mentions.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (remaining.length > 0) {
-    queue.push(sectionHead('本地待办', remaining.length, ''));
-    queue.push(
-      `<div class="today-list">${remaining.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (state.notes.length) {
-    agenda.push(sectionHead('个人便签', state.notes.length, '仅本地显示'));
-    agenda.push(`<div class="note-box">${state.notes.map((item) =>
-      `<label class="note-item ${item.done ? 'done' : ''}">
-        <input type="checkbox" data-manual="${esc(item.text)}" ${item.done ? 'checked' : ''}>
-        <span>${esc(item.text)}</span></label>`).join('')}</div>`);
-  }
-  if (brief.done.length > 0) {
-    queue.push(sectionHead('今天已完成', brief.done.length, ''));
-    queue.push(
-      `<div class="today-list done-list">${brief.done.map((task) => taskCard(task, true)).join('')}</div>`,
-    );
-  }
-  if (approvals.length || queue.length || agenda.length) {
-    const column = (items: string[], style: string) => items.length ? `<div class="${style}">${items.join('')}</div>` : '';
-    const work = column(approvals, 'approvals') + column(queue, 'queue');
-    parts.push(`<div class="today-columns">${work ? `<div class="work">${work}</div>` : ''}${column(agenda, 'agenda')}</div>`);
-  } else if (parts.length === 1) {
+  const counts = brief.native?.counts;
+  const lateIds = new Set(brief.overdue.map((task) => task.id));
+  const remaining = brief.tasks.filter((task) => !lateIds.has(task.id));
+  const localTasks = [...brief.overdue, ...remaining];
+  const parts: string[] = [
+    `<div class="today-stats">
+       <span><b>${brief.meetings.length}</b> 场会议</span>
+       ${counts ? `<button class="btn small stat-chip" type="button" data-oa="${todosRef}">钉钉待办 ${totalTodos(counts)}${brief.native?.warning ? '（部分）' : ''}</button>` : ''}
+       ${counts?.overdue ? `<button class="btn small stat-chip overdue" type="button" data-oa="${todosRef}/overdue">钉钉逾期 ${counts.overdue}</button>` : ''}
+       <span><b>${localTasks.length}</b> 本地待办</span>
+     </div>`,
+  ];
+
+  const focus = buildFocus(brief, now);
+  if (focus.length) {
     parts.push(
-      '<p class="empty">今天没有安排。点「收件箱」看看有什么新消息，或手动加一条待办。</p>',
+      `<div class="module-head"><h3 class="module-title">今日焦点</h3><span class="module-hint">按优先级取 3 条</span></div>` +
+        `<div class="focus-grid">${focus.map(focusCard).join('')}</div>`,
+    );
+  }
+
+  if (flows?.pending.length) {
+    parts.push(
+      moduleHead(
+        '待你审批',
+        flows.pending.length,
+        '',
+        moreLink('查看全部', `data-oa="${pendingRef}"`),
+      ),
+      `<div class="today-list">${flows.pending
+        .slice(0, 3)
+        .map((row) => approvalRow(row, false))
+        .join('')}</div>`,
+    );
+  }
+  if (flows?.followUp.length) {
+    parts.push(
+      moduleHead(
+        '需要我跟进',
+        flows.followUp.length,
+        '我发起的 · 当前节点超过 24 小时',
+        moreLink('查看全部', `data-oa="${overviewRef}"`),
+      ),
+      `<div class="today-list">${flows.followUp
+        .slice(0, 3)
+        .map((row) => approvalRow(row, true))
+        .join('')}</div>`,
+    );
+  }
+
+  const todayMeetingIds = new Set(brief.meetings.map((task) => task.id));
+  const todayStart = dayStartMs(now);
+  const invitations = state.tasks
+    .filter(
+      (task) =>
+        task.kind === 'meeting' &&
+        (task.status === 'open' || task.status === 'doing'),
+    )
+    .filter((task) => !todayMeetingIds.has(task.id))
+    .filter((task) => task.dueAt && Date.parse(task.dueAt) >= todayStart)
+    .sort((a, b) => (a.dueAt ?? '').localeCompare(b.dueAt ?? ''));
+  const replies = localTasks.filter(
+    (task) => task.kind !== 'meeting' && task.sourceType === 'email',
+  );
+  const invitesTotal = invitations.length + replies.length;
+  if (invitesTotal > 0) {
+    const rows = [...invitations, ...replies].slice(0, 3);
+    parts.push(
+      moduleHead(
+        '待回复与会议邀请',
+        invitesTotal,
+        '',
+        `${moreLink('收件箱', 'data-view-link="inbox"')}${
+          invitations.length > 0 || brief.meetings.length > 0
+            ? moreLink('会议', 'data-view-link="meetings"')
+            : ''
+        }`,
+      ),
+      `<div class="today-list">${rows.map((task) => taskCard(task)).join('')}</div>`,
+    );
+  }
+
+  if (brief.meetings.length) {
+    parts.push(
+      moduleHead(
+        '今日日程',
+        brief.meetings.length,
+        '',
+        moreLink('查看全部', 'data-view-link="meetings"'),
+      ),
+      `<div class="today-list">${brief.meetings
+        .slice(0, 3)
+        .map((task) => taskCard(task))
+        .join('')}</div>`,
+    );
+  }
+
+  const nativeItems = [...(brief.native?.items ?? [])].sort((a, b) => {
+    const aDue = a.dueAt ?? Infinity;
+    const bDue = b.dueAt ?? Infinity;
+    const aLate = a.dueAt != null && a.dueAt < now ? 0 : 1;
+    const bLate = b.dueAt != null && b.dueAt < now ? 0 : 1;
+    return aLate - bLate || aDue - bDue;
+  });
+  if (nativeItems.length) {
+    parts.push(
+      moduleHead(
+        '钉钉待办',
+        counts ? totalTodos(counts) : nativeItems.length,
+        '含审批 · 财务报销 · 考勤事项 · 其他待办',
+        moreLink('查看全部', `data-oa="${todosRef}"`),
+      ),
+      nativeRows(nativeItems.slice(0, 3), now),
+    );
+  }
+
+  if (localTasks.length) {
+    parts.push(
+      moduleHead(
+        '其他待办',
+        localTasks.length,
+        '本地待办 · 含逾期',
+        moreLink('查看全部', 'data-view-link="inbox"'),
+      ),
+      `<div class="today-list">${localTasks
+        .slice(0, 3)
+        .map((task) => taskCard(task))
+        .join('')}</div>`,
+    );
+  }
+
+  if (parts.length === 1) {
+    parts.push(
+      '<p class="empty">今天没有必须处理的事。点「同步」检查新消息，或到「收件箱」手动添加待办。</p>',
     );
   }
   list.innerHTML = parts.join('');
@@ -488,11 +838,11 @@ function renderInbox(): void {
     list.innerHTML = `${filter}<p class="empty">${
       state.query
         ? '没有匹配的待办。'
-        : '收件箱是空的。点「同步」从邮件里抽取，或在流程总览连接钉钉接收@我消息。'
+        : '收件箱是空的。点「同步」从邮件里抽取，或在流程总览连接钉钉同步日程。'
     }</p>`;
     return;
   }
-  list.innerHTML = `${filter}${tasks.map((task) => taskCard(task)).join('')}`;
+  list.innerHTML = `${filter}<div class="today-list">${tasks.map((task) => taskCard(task)).join('')}</div>`;
 }
 
 function openMeetings(): TaskRow[] {
@@ -554,7 +904,7 @@ function renderDone(): void {
   }
   list.innerHTML =
     tasks.length > 0
-      ? tasks.map((task) => taskCard(task, true)).join('')
+      ? `<div class="today-list">${tasks.map((task) => taskCard(task, true)).join('')}</div>`
       : '<p class="empty">还没有完成或忽略的任务。</p>';
 }
 
@@ -590,10 +940,8 @@ function renderSettings(): void {
       <div class="dws-card ${dws?.authorized ? 'ok' : 'warn'}">
         <div class="dws-line"><i class="dot"></i><b>${esc(dws?.profile || dws?.message)}</b>
           <button class="btn small" type="button" data-oa="${overviewRef}">在流程总览管理账号</button></div>
-        <div class="dws-line muted">消息监听 · ${esc(!config.dingtalkListen ? '已关闭' : dws?.listenerLastError || (dws?.listenerReadyAt ? '运行中' : '未就绪'))}
-          <br>日程同步 · ${esc(dws?.calendarLastError || (dws?.calendarLastAt ? `${fmtShort(dws.calendarLastAt)} · ${dws.calendarLastCount} 条` : '未同步'))}</div>
+        <div class="dws-line muted">日程同步 · ${esc(dws?.calendarLastError || (dws?.calendarLastAt ? `${fmtShort(dws.calendarLastAt)} · ${dws.calendarLastCount} 条` : '未同步'))}</div>
       </div>
-      ${toggleField('config-dingtalk-listen', '监听@我的消息', '只接收 @我的消息，不自动回复', config.dingtalkListen)}
       ${toggleField('config-dingtalk-calendar', '自动同步日程', '从钉钉主日历读取本周会议并提醒', config.dingtalkCalendar)}
       ${configField(
         '日程同步间隔（分钟）',
@@ -604,7 +952,7 @@ function renderSettings(): void {
 
     <section class="settings-section">
       <h2 class="section-head">每日日清与提醒<span class="section-hint">默认只提醒本人</span></h2>
-      ${toggleField('config-brief-enabled', '每日推送日清', '到点后把审批、跟进、日程、@我和待办发给本人', config.briefEnabled)}
+      ${toggleField('config-brief-enabled', '每日推送日清', '到点后把审批、跟进、日程和待办发给本人', config.briefEnabled)}
       ${configField(
         '推送时间',
         `<input id="config-brief-time" class="input narrow" type="time" value="${esc(config.briefTime)}" />`,
@@ -708,7 +1056,9 @@ function renderSettings(): void {
 
 function setDetailOpen(open: boolean): void {
   detailMask.hidden = !open;
-  for (const element of document.querySelectorAll<HTMLElement>('.topbar, .views-row, #task-list')) {
+  for (const element of document.querySelectorAll<HTMLElement>(
+    '.topbar, .views-row, #task-list',
+  )) {
     element.inert = open;
   }
 }
@@ -724,8 +1074,11 @@ function closeDetail(): void {
 }
 
 function renderDetail(view: TaskRow): void {
-  const focused = document.activeElement instanceof HTMLElement && detail.contains(document.activeElement)
-    ? document.activeElement.dataset.action : undefined;
+  const focused =
+    document.activeElement instanceof HTMLElement &&
+    detail.contains(document.activeElement)
+      ? document.activeElement.dataset.action
+      : undefined;
   const editingType = document.activeElement?.id === 'detail-type';
   setDetailOpen(true);
   const meeting = view.kind === 'meeting';
@@ -797,9 +1150,15 @@ function renderDetail(view: TaskRow): void {
         </select>
       </label>
     </div>`;
-  const focus = editingType ? detail.querySelector('#detail-type') :
-    [...detail.querySelectorAll('button[data-action]')].find((element) => element.getAttribute('data-action') === focused);
-  (focus instanceof HTMLElement ? focus : detail.querySelector<HTMLElement>('.detail-close'))?.focus({ preventScroll: true });
+  const focus = editingType
+    ? detail.querySelector('#detail-type')
+    : [...detail.querySelectorAll('button[data-action]')].find(
+        (element) => element.getAttribute('data-action') === focused,
+      );
+  (focus instanceof HTMLElement
+    ? focus
+    : detail.querySelector<HTMLElement>('.detail-close')
+  )?.focus({ preventScroll: true });
 }
 
 function detailField(label: string, value: string): string {
@@ -813,7 +1172,6 @@ function configTypeOptions(current: string): string {
   const types = new Map<string, string>();
   for (const label of labels) types.set(label.key, label.label);
   types.set('MEETING', '会议');
-  types.set('MENTION', '@我消息');
   types.set('RESPOND', '回复');
   types.set('SCHEDULE', '日程');
   types.set('REQUEST', '材料');
@@ -827,7 +1185,6 @@ function configTypeOptions(current: string): string {
     )
     .join('');
 }
-
 
 async function loadNote(force = false): Promise<void> {
   if (!force && state.noteDate === todayKey() && state.noteMarkdown) return;
@@ -911,7 +1268,8 @@ async function toggleManualNote(text: string, done: boolean): Promise<void> {
   try {
     await call('note.toggleManual', { text, done });
     state.noteMarkdown = '';
-    if (state.view === 'today') await refresh(true, state.brief?.flows, state.brief?.native);
+    if (state.view === 'today')
+      await refresh(true, state.brief?.flows, state.brief?.native);
     else if (state.view === 'note') renderNote();
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
@@ -957,18 +1315,28 @@ function renderAll(): void {
   } else {
     renderDetail(selected);
   }
-  const now = new Date();
-  const hm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  subtitle.classList.toggle('compact', state.view !== 'settings' && state.view !== 'note');
+  const isList =
+    state.view === 'today' ||
+    state.view === 'inbox' ||
+    state.view === 'meetings' ||
+    state.view === 'done';
+  subtitle.classList.toggle(
+    'compact',
+    state.view !== 'settings' && state.view !== 'note',
+  );
+  if (isList) {
+    subtitle.hidden = true;
+    subtitle.textContent = '';
+    return;
+  }
+  subtitle.hidden = false;
   if (state.view === 'settings') {
     subtitle.textContent =
       state.status?.email.state === 'missing'
         ? '邮件插件未启用，可在设置里查看数据源状态'
         : '数据源：邮件、钉钉';
-  } else if (state.view === 'note') {
-    subtitle.textContent = '写下今天的手记，勾选即回写任务';
   } else {
-    subtitle.textContent = `更新于 ${hm}`;
+    subtitle.textContent = '写下今天的手记，勾选即回写任务';
   }
 }
 
@@ -980,7 +1348,8 @@ function applyTasks(payload: TasksPayload): void {
   state.tasks = payload.tasks;
   state.counts = payload.counts;
   state.lastSyncAt = payload.lastSyncAt;
-  if (!state.tasks.some((task) => task.id === state.selectedId)) state.selectedId = '';
+  if (!state.tasks.some((task) => task.id === state.selectedId))
+    state.selectedId = '';
   state.loaded = true;
 }
 
@@ -999,34 +1368,60 @@ function visibleTasks(): TaskRow[] {
   return [];
 }
 
-async function refresh(quiet = true, syncedFlows?: TodayFlows, syncedNative?: NativeList): Promise<void> {
+async function refresh(
+  quiet = true,
+  syncedFlows?: TodayFlows,
+  syncedNative?: NativeList,
+): Promise<void> {
   const version = ++refreshVersion;
-  if (nativePage) return nativePage.load(() => call('nativeTodos'), () => version === refreshVersion);
+  if (nativePage)
+    return nativePage.load(
+      () => call('nativeTodos'),
+      () => version === refreshVersion,
+    );
   try {
+    // 今日视图在未拿到同步结果时直接取全量数据，避免先渲染本地数据再补钉钉数据的闪烁。
+    const fullInPlace =
+      state.view === 'today' && !syncedFlows && !syncedNative;
     const [status, tasks, today] = await Promise.all([
-      call<StatusPayload>('status'), call<TasksPayload>('tasks.list', { status: 'all', limit: 200 }),
-      call<TodayPayload>('today', { localOnly: true }),
+      call<StatusPayload>('status'),
+      call<TasksPayload>('tasks.list', { status: 'all', limit: 200 }),
+      call<TodayPayload>('today', fullInPlace ? {} : { localOnly: true }),
     ]);
     if (version !== refreshVersion) return;
     applyTasks(tasks);
-    today.brief.flows = status.dingtalk?.message === reauthorizationRequired
-      ? { pending: [], followUp: [], warning: reauthorizationRequired }
-      : syncedFlows;
-    // 只使用本次同步的结果。组织和员工的显示名称可能相同。
-    today.brief.native = status.dingtalk?.authorized ? syncedNative
-      : { items: [], warning: status.dingtalk?.message || '请在流程总览连接钉钉' };
+    if (!fullInPlace) {
+      today.brief.flows =
+        status.dingtalk?.message === reauthorizationRequired
+          ? { pending: [], followUp: [], warning: reauthorizationRequired }
+          : syncedFlows;
+      // 只使用本次同步的结果。组织和员工的显示名称可能相同。
+      today.brief.native = status.dingtalk?.authorized
+        ? syncedNative
+        : {
+            items: [],
+            warning: status.dingtalk?.message || '请在流程总览连接钉钉',
+          };
+    }
     state.status = status;
     state.brief = today.brief;
     state.notes = today.notes ?? [];
     state.noteMarkdown = '';
     renderAll();
-    if (syncedFlows || state.view !== 'today') return;
+    if (fullInPlace || syncedFlows || state.view !== 'today') return;
     const full = await call<TodayPayload>('today');
     if (version !== refreshVersion) return;
     state.brief = full.brief;
     checkNativeDetail(full.brief.native);
-    if (full.brief.flows?.warning === reauthorizationRequired && state.status?.dingtalk) {
-      Object.assign(state.status.dingtalk, { authorized: false, profile: '', message: reauthorizationRequired });
+    if (
+      full.brief.flows?.warning === reauthorizationRequired &&
+      state.status?.dingtalk
+    ) {
+      Object.assign(state.status.dingtalk, {
+        authorized: false,
+        profile: '',
+        message: reauthorizationRequired,
+      });
     }
     if (state.view === 'today') renderAll();
   } catch (error) {
@@ -1062,13 +1457,23 @@ async function syncNow(): Promise<void> {
     await refresh(true, result.flows, result.native);
     if (version + 1 !== refreshVersion) return;
     const sources = [
-      result.native.warning || `钉钉待办 ${result.native.counts ? totalTodos(result.native.counts) : result.native.items.length} 项（含关联审批）`,
+      result.native.warning ||
+        `钉钉待办 ${result.native.counts ? totalTodos(result.native.counts) : result.native.items.length} 项（含关联审批）`,
       result.flows.warning || `待审批 ${result.flows.pending.length} 项`,
-      result.calendar.ok ? `日程 ${result.calendar.events} 条` : result.calendar.error,
+      result.calendar.ok
+        ? `日程 ${result.calendar.events} 条`
+        : result.calendar.error,
       result.errors[0] || `邮件新增 ${result.added} 项`,
     ];
-    toastMessage([...new Set(sources)].join(' · '),
-      result.errors.length || result.native.warning || result.flows.warning || !result.calendar.ok ? 'err' : 'ok');
+    toastMessage(
+      [...new Set(sources)].join(' · '),
+      result.errors.length ||
+        result.native.warning ||
+        result.flows.warning ||
+        !result.calendar.ok
+        ? 'err'
+        : 'ok',
+    );
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
   } finally {
@@ -1102,12 +1507,21 @@ async function sendToday(): Promise<void> {
 
 async function openApproval(ref: string, title: string) {
   try {
-    const result = await bridge.command('workspace', `${bridge.workspaceId}/resources`, 'action', {
-      action: 'open', node: { key: ref, type: 'item', title, meta: { ref } },
-    });
+    const result = await bridge.command(
+      'workspace',
+      `${bridge.workspaceId}/resources`,
+      'action',
+      {
+        action: 'open',
+        node: { key: ref, type: 'item', title, meta: { ref } },
+      },
+    );
     if (!result.ok) throw new Error(result.error.message);
   } catch (error) {
-    toastMessage(error instanceof Error ? error.message : '打开审批失败', 'err');
+    toastMessage(
+      error instanceof Error ? error.message : '打开审批失败',
+      'err',
+    );
   }
 }
 
@@ -1165,7 +1579,6 @@ async function saveConfig(): Promise<void> {
       15,
     ),
     briefTime: must<HTMLInputElement>('config-brief-time').value || '08:45',
-    dingtalkListen: must<HTMLInputElement>('config-dingtalk-listen').checked,
     dingtalkCalendar: must<HTMLInputElement>('config-dingtalk-calendar')
       .checked,
     briefEnabled: must<HTMLInputElement>('config-brief-enabled').checked,
@@ -1183,12 +1596,18 @@ async function saveConfig(): Promise<void> {
     link: must<HTMLInputElement>('config-wn-link').value.trim(),
   };
   try {
-    if (secret || robot.enabled !== !!current?.workNotifyEnabled ||
-        robot.appKey !== (current?.workNotifyAppKey ?? '') ||
-        robot.dingRobotCode !== (current?.dingRobotCode ?? '') ||
-        robot.agentId !== (current?.workNotifyAgentId ?? '') ||
-        robot.link !== (current?.workNotifyLink ?? '')) {
-      await call('notify.configure', { ...robot, profile: patch.attendeeNotifyProfile });
+    if (
+      secret ||
+      robot.enabled !== !!current?.workNotifyEnabled ||
+      robot.appKey !== (current?.workNotifyAppKey ?? '') ||
+      robot.dingRobotCode !== (current?.dingRobotCode ?? '') ||
+      robot.agentId !== (current?.workNotifyAgentId ?? '') ||
+      robot.link !== (current?.workNotifyLink ?? '')
+    ) {
+      await call('notify.configure', {
+        ...robot,
+        profile: patch.attendeeNotifyProfile,
+      });
       must<HTMLInputElement>('config-wn-secret').value = '';
     }
     await writeSettings(patch);
@@ -1334,56 +1753,110 @@ async function openNative(button: HTMLButtonElement) {
   button.disabled = true;
   const title = button.querySelector('.task-title')?.textContent || '钉钉待办';
   try {
-    const result = await call<{ url?: string; approvalRef?: string; description?: string }>(
-      'openNativeTodo', { key: button.dataset.native });
+    const result = await call<{
+      url?: string;
+      approvalRef?: string;
+      description?: string;
+    }>('openNativeTodo', { key: button.dataset.native });
     if (version !== refreshVersion || !button.isConnected) {
-      if (button.isConnected) toastMessage('待办列表已更新，请重新选择。', 'err');
+      if (button.isConnected)
+        toastMessage('待办列表已更新，请重新选择。', 'err');
       return;
     }
     if (result.approvalRef) await openApproval(result.approvalRef, title);
     else if (result.url) {
-      const opened = await bridge.command('shell', 'native', 'openExternal', { url: result.url });
+      const opened = await bridge.command('shell', 'native', 'openExternal', {
+        url: result.url,
+      });
       if (!opened.ok) throw new Error('请在当前组织的钉钉待办中打开原单。');
-    } else showNativeDetail(button.dataset.native!, title, result.description ?? '');
+    } else
+      showNativeDetail(button.dataset.native!, title, result.description ?? '');
   } catch (error) {
     if (version !== refreshVersion) return;
-    toastMessage(error instanceof Error ? error.message : '请刷新后重试', 'err');
+    toastMessage(
+      error instanceof Error ? error.message : '请刷新后重试',
+      'err',
+    );
     void refresh();
-  } finally { button.disabled = false; }
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function bindEvents(): void {
   document.addEventListener('click', (event) => {
-    const remove = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-native-delete]');
+    const remove = (event.target as HTMLElement).closest<HTMLButtonElement>(
+      '[data-native-delete]',
+    );
     if (nativePage && remove?.dataset.nativeDelete) {
-      void confirmNativeDelete(remove.dataset.nativeDelete, call, () => void refresh());
+      void confirmNativeDelete(
+        remove.dataset.nativeDelete,
+        call,
+        () => void refresh(),
+      );
       return;
     }
-    const native = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-native]');
-    if (native) { void openNative(native); return; }
-    const reminder = (event.target as HTMLElement).closest<HTMLElement>('[data-remind]');
+    const native = (event.target as HTMLElement).closest<HTMLButtonElement>(
+      '[data-native]',
+    );
+    if (native) {
+      void openNative(native);
+      return;
+    }
+    const reminder = (event.target as HTMLElement).closest<HTMLElement>(
+      '[data-remind]',
+    );
     if (reminder) {
-      const row = state.brief?.flows?.followUp.find(item => item.ref === reminder.dataset.remind);
-      if (row) reviewDialog(document.body, 'remind', row.title,
-        (action, args) => call(action, { ...args, ref: row.ref }), () => void refresh());
+      const row = state.brief?.flows?.followUp.find(
+        (item) => item.ref === reminder.dataset.remind,
+      );
+      if (row)
+        reviewDialog(
+          document.body,
+          'remind',
+          row.title,
+          (action, args) => call(action, { ...args, ref: row.ref }),
+          () => void refresh(),
+        );
       return;
     }
-    const button = (event.target as HTMLElement).closest<HTMLElement>('[data-oa]');
+    const button = (event.target as HTMLElement).closest<HTMLElement>(
+      '[data-oa]',
+    );
     const ref = button?.dataset.oa;
     if (!ref) return;
-    const title = filterTitle(ref) || (ref === todosRef ? '钉钉原生待办'
-      : ref === overviewRef ? '流程总览' : ref === pendingRef ? '待我审批'
-      : button.querySelector('.task-title')?.textContent || '审批原单');
+    const title =
+      filterTitle(ref) ||
+      (ref === todosRef
+        ? '钉钉原生待办'
+        : ref === overviewRef
+          ? '流程总览'
+          : ref === pendingRef
+            ? '待我审批'
+            : button.querySelector('.task-title')?.textContent || '审批原单');
     void openApproval(ref, title);
   });
   document.addEventListener('visibilitychange', () => {
-    if (!document.hidden && (nativePage || state.view === 'today') && !state.busy &&
-        !document.querySelector('dialog[open], [data-native]:disabled, #sync-button:disabled')) void refresh();
+    if (
+      !document.hidden &&
+      (nativePage || state.view === 'today') &&
+      !state.busy &&
+      !document.querySelector(
+        'dialog[open], [data-native]:disabled, #sync-button:disabled',
+      )
+    )
+      void refresh();
   });
   if (nativePage) {
     must('sync-button').addEventListener('click', () => void refresh());
     window.setInterval(() => {
-      if (!document.hidden && !document.querySelector('.native-delete[open], [data-native]:disabled, #sync-button:disabled')) void refresh();
+      if (
+        !document.hidden &&
+        !document.querySelector(
+          '.native-delete[open], [data-native]:disabled, #sync-button:disabled',
+        )
+      )
+        void refresh();
     }, 60_000);
     return;
   }
@@ -1404,7 +1877,11 @@ function bindEvents(): void {
 
   document.addEventListener('keydown', (event) => {
     if (event.isComposing) return;
-    if ((event.key === 'Enter' || event.key === ' ') && event.target instanceof HTMLElement && event.target.matches('.task[data-id]')) {
+    if (
+      (event.key === 'Enter' || event.key === ' ') &&
+      event.target instanceof HTMLElement &&
+      event.target.matches('.task[data-id]')
+    ) {
       event.preventDefault();
       event.target.click();
       return;
@@ -1434,6 +1911,14 @@ function bindEvents(): void {
 
   list.addEventListener('click', (event) => {
     const target = event.target as HTMLElement;
+    const jump = target.closest<HTMLElement>('[data-view-link]');
+    if (jump?.dataset.viewLink) {
+      state.view = jump.dataset.viewLink as View;
+      state.selectedId = '';
+      renderAll();
+      if (state.view !== 'settings' || !state.status) void refresh();
+      return;
+    }
     const toggle = target.closest<HTMLInputElement>('input[data-toggle]');
     if (toggle?.dataset.toggle) {
       void toggleNote(toggle.dataset.toggle, toggle.checked);
@@ -1502,7 +1987,9 @@ function bindEvents(): void {
     if (detailMask.hidden) return;
     if (event.key === 'Escape') closeDetail();
     if (event.key === 'Tab') {
-      const controls = detail.querySelectorAll<HTMLElement>('button:enabled, select:enabled');
+      const controls = detail.querySelectorAll<HTMLElement>(
+        'button:enabled, select:enabled',
+      );
       const first = controls[0];
       const last = controls[controls.length - 1];
       if (document.activeElement === (event.shiftKey ? first : last)) {
@@ -1519,8 +2006,14 @@ function bindEvents(): void {
   });
 
   window.setInterval(() => {
-    if (document.hidden || state.busy || state.view === 'settings' || state.view === 'note' ||
-        document.querySelector('[data-native]:disabled')) return;
+    if (
+      document.hidden ||
+      state.busy ||
+      state.view === 'settings' ||
+      state.view === 'note' ||
+      document.querySelector('[data-native]:disabled')
+    )
+      return;
     void refresh();
   }, 30_000);
 }
@@ -1531,15 +2024,30 @@ async function boot(): Promise<void> {
   try {
     if (bridge) {
       bridge.onUpdate?.((update) => {
-        if (update.type !== 'event' || update.domain !== 'dingtalk-oa' || update.resource !== 'events') return;
-        if (['accountChanging', 'nativeSwitching', 'nativeReset'].includes(update.event)) {
+        if (
+          update.type !== 'event' ||
+          update.domain !== 'dingtalk-oa' ||
+          update.resource !== 'events'
+        )
+          return;
+        if (
+          ['accountChanging', 'nativeSwitching', 'nativeReset'].includes(
+            update.event,
+          )
+        ) {
           toast.hidden = true;
           toast.textContent = '';
           checkNativeDetail();
-          document.querySelector<HTMLDialogElement>('.review-dialog[open]')?.close();
+          document
+            .querySelector<HTMLDialogElement>('.review-dialog[open]')
+            ?.close();
           refreshVersion++;
           if (nativePage) {
-            nativePage.clear(update.event === 'nativeReset' ? reauthorizationRequired : '正在切换钉钉账号…');
+            nativePage.clear(
+              update.event === 'nativeReset'
+                ? reauthorizationRequired
+                : '正在切换钉钉账号…',
+            );
             return;
           }
           state.tasks = [];
@@ -1554,14 +2062,28 @@ async function boot(): Promise<void> {
           state.noteMarkdown = '';
           chips.replaceChildren();
           closeDetail();
-          list.textContent = update.event === 'nativeReset' ? reauthorizationRequired : '正在切换钉钉账号…';
-        } else if (update.event === 'accountChanged' || update.event === 'nativeConnected') {
+          list.textContent =
+            update.event === 'nativeReset'
+              ? reauthorizationRequired
+              : '正在切换钉钉账号…';
+        } else if (
+          update.event === 'accountChanged' ||
+          update.event === 'nativeConnected'
+        ) {
           void refresh();
-        } else if (update.event === 'nativeTodosChanged' && !document.querySelector('.native-delete[aria-busy="true"]') &&
-                   (nativePage || state.view === 'today')) {
+        } else if (
+          update.event === 'nativeTodosChanged' &&
+          !document.querySelector('.native-delete[aria-busy="true"]') &&
+          (nativePage || state.view === 'today')
+        ) {
           void refresh();
-        } else if (!nativePage && ['changed', 'overviewChanged', 'synced'].includes(update.event) &&
-                   !state.busy && state.view !== 'settings' && state.view !== 'note') {
+        } else if (
+          !nativePage &&
+          ['changed', 'overviewChanged', 'synced'].includes(update.event) &&
+          !state.busy &&
+          state.view !== 'settings' &&
+          state.view !== 'note'
+        ) {
           void refresh();
         }
       });
