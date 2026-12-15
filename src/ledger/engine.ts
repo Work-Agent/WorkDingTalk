@@ -26,6 +26,7 @@ import { briefMarkdown, buildBrief, mergeToday, todayFlows, type TodayFlows } fr
 import { createClassifier } from './classifier.ts';
 import { ingestCalendar, ingestMessage } from './dingtalk-source.ts';
 import { DwsClient, parseJsonOutput } from './dws.ts';
+import { Assessments } from './assessment.js';
 import { todoCounts } from './todo-groups.js';
 import { NativeTodos, type NativeList } from './native-todos.js';
 import { instructionFor } from './handoff.ts';
@@ -74,6 +75,7 @@ let attendeeTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
 let dws: DwsClient | null = null;
 let nativeTodos: NativeTodos | undefined;
+let assessments: Assessments | undefined;
 let calendarTimer: ReturnType<typeof setInterval> | null = null;
 let briefTimer: ReturnType<typeof setInterval> | null = null;
 let listener: { stop(): void } | null = null;
@@ -478,6 +480,8 @@ function disconnect() {
   connecting = undefined;
   dws = null;
   nativeTodos = undefined;
+  void assessments?.disconnect();
+  assessments = undefined;
   store?.selectProfile(null);
   connectionMessage = '正在切换钉钉账号';
 }
@@ -497,6 +501,8 @@ async function connect(active: PluginScope, version: number) {
     dws = new DwsClient(binary, env, state.profile, active.log);
     const session = dws;
     nativeTodos = new NativeTodos(oa, session.account.profile, () => session === dws);
+    assessments = new Assessments(nativeTodos, oa, session.account.profile, active.secrets, () => session === dws,
+      (event, data) => active.events.emit(event, data));
     store?.selectProfile(state.profile.profile);
     connectionMessage = '已连接';
     listenerRetryDelay = 5000;
@@ -515,6 +521,8 @@ async function connect(active: PluginScope, version: number) {
     stopReminderTimers();
     dws = null;
     nativeTodos = undefined;
+    void assessments?.disconnect();
+    assessments = undefined;
     store?.selectProfile(null);
     connectionMessage = error instanceof Error && /授权|连接|权限/.test(error.message)
       ? error.message : '钉钉运行程序异常，请检查插件安装';
@@ -532,6 +540,8 @@ function expireSession(client: DwsClient) {
   calendarRequest = undefined;
   dws = null;
   nativeTodos = undefined;
+  void assessments?.disconnect();
+  assessments = undefined;
   store?.selectProfile(null);
   connectionMessage = reauthorizationRequired;
   activeOverview().invalidate();
@@ -587,6 +597,21 @@ async function readFlows(force = false): Promise<TodayFlows> {
   } catch (error) {
     if (needsDingTalkReauthorization(error)) expireSession(client);
     return { ...empty, warning: error instanceof Error ? error.message : '审批读取失败，请重试' };
+  }
+}
+
+async function withAssessment<T>(run: (service: Assessments) => Promise<T>, writing = false) {
+  await checkConnection();
+  const session = dws;
+  const service = assessments;
+  if (!session || !service) throw new Error(connectionMessage);
+  try {
+    const result = await withApprovalAccount(() => run(service), writing);
+    if (session !== dws) throw new Error('钉钉账号已切换，请刷新。');
+    return result;
+  } catch (error) {
+    if (needsDingTalkReauthorization(error)) expireSession(session);
+    throw error;
   }
 }
 
@@ -1144,6 +1169,100 @@ const plugin = definePlugin({
         return { task, text: instructionFor(task) };
       },
     },
+    'ledger.connectPerformance': {
+      summary: '为当前评分任务生成蓝凌无痕授权链接',
+      args: { key: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: input => withAssessment(service => service.connect(String(input.key))),
+    },
+    'ledger.disconnectPerformance': {
+      summary: '断开蓝凌连接，清除临时试算',
+      args: {},
+      expose: { agent: false },
+      run: () => withAssessment(async service => { await service.disconnect(); return { disconnected: true }; }),
+    },
+    'ledger.assessmentStatus': {
+      summary: '核对单份考核的可见性与本机草稿状态',
+      args: { key: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: input => withAssessment(service => service.inspect(String(input.key))),
+    },
+    'ledger.startAssessment': {
+      summary: '依据原单规则创建临时核对表',
+      args: { key: { type: 'string', required: true }, revision: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: input => withAssessment(service => service.start(String(input.key),String(input.revision))),
+    },
+    'ledger.assessmentFocus': {
+      summary: '同步当前核对分项给同一工作区的常驻助手',
+      args: { workspaceId: { type: 'string', required: true }, id: { type: 'string', required: true },
+        operation: { type: 'string', required: true }, label: { type: 'string', display: 'secret' } },
+      expose: { agent: false },
+      run: input => withAssessment(async service => service.jobs.context(input)),
+    },
+    'ledger.requestAssessment': {
+      summary: '仅向本工作区助手发送待确认的考核请求',
+      args: { workspaceId: { type: 'string', required: true }, intent: { type: 'string', required: true },
+        items: { type: 'string', required: true, display: 'secret' } },
+      expose: { agent: false },
+      run: input => withAssessment(async service => service.jobs.request(input)),
+    },
+    'ledger.assessmentStep': {
+      summary: '确认、推进或停止当前考核请求，逐人隔离上下文',
+      args: { workspaceId: { type: 'string', required: true }, id: { type: 'string', required: true },
+        operation: { type: 'string', required: true }, request: { type: 'string', display: 'secret' }, success: { type: 'boolean' } },
+      expose: { agent: false },
+      run: input => withAssessment(async service => service.jobs.step(input)),
+    },
+    'ledger.assessmentProposal': {
+      summary: '读取人工核对所需的建议，保留已编辑的原文',
+      args: { workspaceId: { type: 'string', required: true }, id: { type: 'string', required: true },
+        key: { type: 'string', required: true }, revision: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: input => withAssessment(async service => service.jobs.proposal(input)),
+    },
+    'ledger.suggestAssessment': {
+      summary: '只回应主管发起的考核评语润色或补充依据后的复评。建议分须有主管确认的依据。不会覆盖草稿。',
+      args: { key: { type: 'string', required: true }, request: { type: 'string', required: true, display: 'secret' },
+        comment: { type: 'string', required: true, display: 'secret' }, suggestion: { type: 'number' } },
+      expose: { agent: true },
+      run: input => withAssessment(service => service.feedback(String(input.key),input)),
+    },
+    'ledger.readAssessment': {
+      summary: '按 today 返回的 key 核验智能考核，读取可见指标及评分记录。connect 需在评分草稿页连接蓝凌，restricted 仅可打开原单。',
+      args: { key: { type: 'string', required: true }, request: { type: 'string', display: 'secret' } },
+      expose: { agent: true },
+      run: input => withAssessment(service => service.read(String(input.key),input.request)),
+    },
+    'ledger.scoreAssessment': {
+      summary: '按原单分制试算。rows 为 JSON 数组，rule 可用 ratio、inverse、deduct、rubric 或 manual。rubric 仅选原单明确分档，附 tier 原行、evidence 原文及 comment。',
+      args: { key: { type: 'string', required: true }, revision: { type: 'string', required: true },
+        request: { type: 'string', display: 'secret' },
+        rows: { type: 'string', required: true, display: 'secret' }, weighted: { type: 'boolean' } },
+      expose: { agent: true },
+      run: input => withAssessment(service => service.score(String(input.key), input)),
+    },
+    'ledger.prepareAssessment': {
+      summary: '根据试算凭证和评语生成临时考核草稿，用 open 打开返回的 ref 供用户逐项确认。不会写入蓝凌。',
+      args: { key: { type: 'string', required: true }, calculation: { type: 'string', required: true },
+        request: { type: 'string', display: 'secret' },
+        summary: { type: 'string', display: 'secret' } },
+      expose: { agent: true },
+      run: input => withAssessment(service => service.prepare(String(input.key), input)),
+    },
+    'ledger.assessmentReview': {
+      summary: '在核对页查看指标和本机评分草稿',
+      args: { key: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: input => withAssessment(service => service.review(String(input.key))),
+    },
+    'ledger.saveAssessmentDraft': {
+      summary: '人工确认后加密保存本机评分草稿，不提交到蓝凌',
+      args: { key: { type: 'string', required: true }, confirmation: { type: 'string', required: true, display: 'secret' },
+        rows: { type: 'string', required: true, display: 'secret' }, summary: { type: 'string', display: 'secret' } },
+      expose: { agent: false },
+      run: input => withAssessment(service => service.save(String(input.key), input), true),
+    },
     'ledger.todoSummary': {
       summary: '首页只读取当前执行人的待办分类数和截止时间统计',
       args: {},
@@ -1159,7 +1278,7 @@ const plugin = definePlugin({
       },
     },
     'ledger.nativeTodos': {
-      summary: '读取当前组织分配给我的未完成钉钉待办',
+      summary: '读取当前组织分配给我的未完成钉钉待办与智能考核',
       args: {},
       expose: { agent: false },
       run: async () => {
@@ -1229,7 +1348,7 @@ const plugin = definePlugin({
       },
     },
     'ledger.today': {
-      summary: '今天的待审批、跟进、钉钉原生待办、日程、@我、待办与已完成',
+      summary: '今天的待审批、跟进、智能考核、钉钉原生待办、日程、@我、待办与已完成',
       args: { localOnly: { type: 'boolean' } },
       expose: { agent: true },
       run: async (input, ctx) => {
@@ -1359,7 +1478,7 @@ const plugin = definePlugin({
       },
     },
     'ledger.sync': {
-      summary: '同步钉钉审批、原生待办、日程和邮件，分别返回各来源状态',
+      summary: '同步钉钉审批、智能考核、原生待办、日程和邮件，分别返回各来源状态',
       args: { maxNewPerSync: { type: 'number' } },
       expose: { agent: true },
       run: async (input, ctx) => {

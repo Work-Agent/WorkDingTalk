@@ -205,6 +205,24 @@ export class DingTalkReader {
     return this.json(['auth', 'status', '--readonly']);
   }
 
+  // 只允许已核对的蓝凌只读操作。命令名和实例参数都不从助手透传。
+  async performance(profile: string, request: { type: 'periods' } |
+    { type: 'targets' | 'scores'; queryId: string; checkRsId: string }) {
+    const tool = { periods: 'perf_query_check_periods', targets: 'perf_query_check_targets',
+      scores: 'perf_query_check_scores' }[request.type];
+    const params = request.type === 'periods' ? {} : { queryId: request.queryId, checkRsId: request.checkRsId };
+    const response = await this.json(['mcp', 'published', 'invoke', '10311', tool,
+      '--params', JSON.stringify(params), '--profile', profile, '--yes']);
+    const result = object(response.result);
+    const body = object(object(result?.structuredContent)?.Body);
+    const data = object(body?.data);
+    if (response.mcpId !== '10311' || response.tool !== tool || result?.isError !== false || body?.code !== 0 || !data ||
+      (request.type !== 'periods' && (data.queryId !== request.queryId || data.checkRsId !== request.checkRsId))) {
+      throw new Error('无法核实蓝凌绩效返回的考核内容。');
+    }
+    return data;
+  }
+
   pendingTodos(profile: string, role: 'executor' | 'creator' = 'executor') {
     return this.json(['todo', '+get-my-tasks', '--status', 'false', '--role-types', role,
       '--all', '--max-pages', '40', '--profile', profile]);

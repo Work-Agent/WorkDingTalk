@@ -7,6 +7,8 @@ description: 查找当前钉钉账号的审批和表单，起草钉钉申请，�
 
 通过钉钉审批插件查询当前账号在已授权组织内的数据。
 
+智能考核、查看绩效指标及评分草稿使用 `ledger-today` 的智能考核流程，优先使用常驻助手提供的单份任务凭证，普通对话使用 `today` 返回的任务键。不要用审批表单、审批意见或通用待办完成操作代替绩效评分。
+
 ## 起草申请
 
 1. 运行 `ws dingtalk-oa/dingtalk-oa listApplicationForms dingtalk-oa://submitted --query <关键词>` 查找真实模板。模板无法唯一确定时，请用户选择。

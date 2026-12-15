@@ -53,6 +53,7 @@ try {
   const agentCommands = new Set([
     'resolveApprovalLink', 'reviewPending', 'readAttachmentText', 'prepareBatchApproval', 'batchApprovalStatus',
     'listApplicationForms', 'applicationForm', 'prepareApplication',
+    'readAssessment', 'scoreAssessment', 'prepareAssessment', 'suggestAssessment',
     'tasks.list', 'tasks.add', 'tasks.setStatus', 'tasks.setType', 'tasks.instruction', 'today',
     'dws.status', 'dws.sync', 'note.today', 'note.add', 'note.toggleManual', 'note.write',
     'sync', 'status', 'notify.test', 'notify.preview',

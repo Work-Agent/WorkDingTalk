@@ -9,10 +9,11 @@ import { reauthorizationRequired } from '../../dingtalk-read-status.js';
 import type { ManualItem } from '../note.js';
 import type { TodayFlows } from '../brief.js';
 import { reviewDialog } from '../../review-dialog.js';
+import { assessmentView } from './assessment.js';
 import type { NativeList } from '../native-todos.js';
 import { totalTodos } from '../todo-groups.js';
 import { checkNativeDetail, confirmNativeDelete, dueLabel, filterTitle, esc, nativeSections, nativeView, showNativeDetail } from './native.js';
-import { todosRef, overviewRef, pendingRef } from '../../approval.js';
+import { assessmentsRef, todosRef, overviewRef, pendingRef } from '../../approval.js';
 
 interface LabelDef {
   key: string;
@@ -163,8 +164,11 @@ const detailMask = must('detail-mask');
 const toast = must('toast');
 
 const ref = new URLSearchParams(location.search).get('ref');
+const reviewKey = ref?.startsWith(assessmentsRef + '/') ? ref.slice(assessmentsRef.length + 1) : '';
 const preset = filterTitle(ref);
-const nativePage = ref === todosRef || preset ? nativeView(preset) : null;
+const assessmentPage = ref === assessmentsRef || reviewKey
+  ? assessmentView(reviewKey, call, copyText, () => void refresh()) : null;
+const nativePage = assessmentPage ?? (ref === todosRef || preset ? nativeView(preset) : null);
 
 function pad(value: number): string {
   return String(value).padStart(2, '0');
@@ -1359,6 +1363,8 @@ function bindEvents(): void {
       void confirmNativeDelete(remove.dataset.nativeDelete, call, () => void refresh());
       return;
     }
+    const assessment = (event.target as HTMLElement).closest<HTMLElement>('[data-assessment]')?.dataset.assessment;
+    if (assessment) { void openApproval(assessmentsRef + '/' + assessment, '智能考核'); return; }
     const native = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-native]');
     if (native) { void openNative(native); return; }
     const reminder = (event.target as HTMLElement).closest<HTMLElement>('[data-remind]');
@@ -1371,7 +1377,7 @@ function bindEvents(): void {
     const button = (event.target as HTMLElement).closest<HTMLElement>('[data-oa]');
     const ref = button?.dataset.oa;
     if (!ref) return;
-    const title = filterTitle(ref) || (ref === todosRef ? '钉钉原生待办'
+    const title = filterTitle(ref) || (ref === assessmentsRef ? '智能考核' : ref === todosRef ? '钉钉原生待办'
       : ref === overviewRef ? '流程总览' : ref === pendingRef ? '待我审批'
       : button.querySelector('.task-title')?.textContent || '审批原单');
     void openApproval(ref, title);
@@ -1382,6 +1388,7 @@ function bindEvents(): void {
   });
   if (nativePage) {
     must('sync-button').addEventListener('click', () => void refresh());
+    if (assessmentPage) return;
     window.setInterval(() => {
       if (!document.hidden && !document.querySelector('.native-delete[open], [data-native]:disabled, #sync-button:disabled')) void refresh();
     }, 60_000);
@@ -1532,6 +1539,7 @@ async function boot(): Promise<void> {
     if (bridge) {
       bridge.onUpdate?.((update) => {
         if (update.type !== 'event' || update.domain !== 'dingtalk-oa' || update.resource !== 'events') return;
+        if (assessmentPage && update.event.startsWith('assessment')) assessmentPage.update(update.event, update.data);
         if (['accountChanging', 'nativeSwitching', 'nativeReset'].includes(update.event)) {
           toast.hidden = true;
           toast.textContent = '';

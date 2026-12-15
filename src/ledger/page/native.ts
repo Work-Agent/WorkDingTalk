@@ -1,4 +1,4 @@
-import { overviewRef, todosRef } from '../../approval.js';
+import { overviewRef, assessmentsRef, todosRef } from '../../approval.js';
 import { categories, categoryLabels, deadline } from '../todo-groups.js';
 import type { DeletePreview, NativeList, NativeTodo } from '../native-todos.js';
 
@@ -25,13 +25,17 @@ export function dueLabel(dueAt: number, now: number) {
 
 export function nativeRows(rows: NativeTodo[], now: number) {
   return '<div class="today-list">' + rows.map(row => {
-    const label = categoryLabels[row.category];
+    const label = row.stage || categoryLabels[row.category];
     const open = `<button class="task oa-row" type="button" data-native="${esc(row.key)}">
       <span class="body"><span class="task-title">${esc(row.title)}</span>
       <span class="task-meta"><span>${esc(label)}</span>
       ${row.dueAt ? dueLabel(row.dueAt, now) : '<span>未设截止时间</span>'}</span></span>
       <span class="oa-open">${row.canOpen ? '查看原单' : '查看详情'} ›</span>
     </button>`;
+    if (row.stage) {
+      const action = ['待评分', '待自评'].includes(row.stage) ? '评分草稿' : '核对指标';
+      return `<div class="follow-up-row">${open}<button class="btn small" type="button" data-assessment="${esc(row.key)}">${action}</button></div>`;
+    }
     if (!row.canDelete) return open;
     return `<div class="native-manage">${open}
       <button type="button" class="btn small danger" data-native-delete="${esc(row.key)}"
@@ -40,14 +44,14 @@ export function nativeRows(rows: NativeTodo[], now: number) {
 }
 
 export function nativeSections(data: NativeList | undefined) {
-  if (!data) return '<p class="muted" role="status">正在核实钉钉待办…</p>';
+  if (!data) return '<p class="muted" role="status">正在核实钉钉待办与智能考核…</p>';
   const html = data.warning ? `<p class="oa-warning" role="status">${esc(data.warning)}</p>` : '';
   const groups = categories.map(category => ({
     category, rows: data.items.filter(row => row.category === category),
   })).filter(group => group.rows.length).sort((a, b) =>
     (a.rows[0]?.dueAt ?? Infinity) - (b.rows[0]?.dueAt ?? Infinity));
   return html + groups.map(({ category, rows }) => {
-    const ref = todosRef + '/' + category;
+    const ref = category === 'assessment' ? assessmentsRef : todosRef + '/' + category;
     return `<h2 class="section-head">${categoryLabels[category]}<span class="section-count">${rows.length}</span>
       <button type="button" class="btn small native-more" data-oa="${ref}">查看全部 ›</button></h2>` +
       nativeRows(rows.slice(0, 3), Date.now());
@@ -170,10 +174,12 @@ export function nativeView(preset: string) {
     if (!data) return;
     const now = Date.now();
     const match = (row: NativeTodo, key: string) => key === deadline(row.dueAt, now) ||
-      key === categoryLabels[row.category];
-    const rows = data.items.filter(row => (!preset || match(row, preset)) && row.title.toLowerCase().includes(search.value.trim().toLowerCase()));
+      key === row.stage || key === categoryLabels[row.category];
+    const rows = data.items.filter(row => (!preset || match(row, preset)) &&
+      row.title.toLowerCase().includes(search.value.trim().toLowerCase()));
     const byTime = preset === '已逾期' || preset === '今日截止';
-    const selections = ['全部', ...(byTime ? [] : ['已逾期', '今日截止']), ...(preset && !byTime ? [] : categories.map(key => categoryLabels[key]))];
+    const selections = ['全部', ...(byTime ? [] : ['已逾期', '今日截止']),
+      ...(preset && !byTime ? [] : categories.map(key => categoryLabels[key]))];
     if (!selections.includes(filter)) filter = '全部';
     const matches = (key: string) => rows.filter(row => key === '全部' || match(row, key));
     views.innerHTML = selections.map(key => `<button class="view ${filter === key ? 'active' : ''}" type="button"

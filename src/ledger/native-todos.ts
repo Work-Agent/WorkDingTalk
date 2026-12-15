@@ -11,11 +11,12 @@ export type NativeTodo = {
   key: string;
   title: string;
   dueAt: number | null;
+  stage?: string;
   approvalRef?: string;
 };
 export type NativeList = { items: NativeTodo[]; warning: string; counts?: ReturnType<typeof todoCounts> };
 type Card = Pick<NativeTodo, 'key' | 'title' | 'dueAt'> & { id: string };
-type Source = Pick<NativeTodo, 'approvalRef' | 'category' | 'canOpen'> & { document?: string; solo?: boolean };
+type Source = Pick<NativeTodo, 'stage' | 'approvalRef' | 'category' | 'canOpen'> & { document?: string; solo?: boolean };
 export type DeletePreview = {
   confirmationSecret: string;
   title: string;
@@ -43,9 +44,17 @@ function onlyCreator(d: Record<string, unknown>) {
     alone(d.executorIds, d.executorInfos, true) && alone(d.participantIds, d.participantInfos, false);
 }
 
-// 未开放的来源不参与列表和计数，详情入口同样拒绝。
-const excludedApp = 'todo_open_suite0vlzk2isjaykbwrj';
+const assessmentApp = 'todo_open_suite0vlzk2isjaykbwrj';
 const changed = '无法核实当前账号的待办，请刷新重试。';
+
+function stage(title: string) {
+  if (/审批/.test(title)) return '考核审批';
+  if (/指标/.test(title) && /确认/.test(title)) return '指标确认';
+  if (/自评/.test(title)) return '待自评';
+  if (/评分|打分/.test(title)) return '待评分';
+  if (/确认/.test(title)) return '待确认';
+  return '其他考核';
+}
 
 function single(url: URL, name: string) {
   const values = url.searchParams.getAll(name);
@@ -75,7 +84,7 @@ function businessPage(app: URL, corp: string, tag: unknown) {
   }
 }
 
-// 仅接受钉钉返回的当前组织入口。
+// 仅接受钉钉返回的当前组织入口。考核目标员工的 userId 并非执行人的身份凭据。
 type Destination = { wrongOrg?: boolean; approvalRef?: string; url?: string; source?: 'attendance' | 'seeyon'; document?: string };
 function destination(detail: Record<string, unknown>, corp: string): Destination | undefined {
   const pc = object(detail.detailUrl)?.pcUrl;
@@ -87,19 +96,6 @@ function destination(detail: Record<string, unknown>, corp: string): Destination
     if (app.username || app.password) return;
     const orgs = [...app.searchParams.getAll('corpId'), ...app.searchParams.getAll('corpid')];
     if (orgs.length && (orgs.length !== 1 || orgs[0] !== corp)) return { wrongOrg: true };
-    if (app.protocol === 'dingtalk:' && app.host === 'dingtalkclient') {
-      // 小程序与第三方应用只提供只读详情，内层组织冲突时也不展示。
-      if (app.pathname === '/action/open_mini_app') {
-        const query = single(app, 'query');
-        if (app.searchParams.has('query') && (!query || query !== 'corpId=' + corp)) return { wrongOrg: true };
-      }
-      if (app.pathname === '/action/openapp' && app.searchParams.has('redirect_url')) {
-        const page = new URL(single(app, 'redirect_url') ?? '');
-        const nested = [...page.searchParams.getAll('corpId'), ...page.searchParams.getAll('corpid')];
-        if (nested.length && (nested.length !== 1 || nested[0] !== corp)) return { wrongOrg: true };
-      }
-      return;
-    }
     if (app.searchParams.has('corpId')) return businessPage(app, corp, detail.bizTag);
     if (single(app, 'corpid') !== corp) return;
     if (app.origin === 'https://aflow.dingtalk.com' && app.pathname === '/dingtalk/pc/query/pchomepage.htm') {
@@ -107,10 +103,24 @@ function destination(detail: Record<string, unknown>, corp: string): Destination
       if (id && /^[A-Za-z0-9_-]{1,160}$/.test(id)) return { approvalRef: 'dingtalk-oa://instances/' + id };
       return;
     }
+    if (app.protocol !== 'dingtalk:' || app.host !== 'dingtalkclient' ||
+        app.pathname !== '/action/openapp') return;
+    const page = new URL(single(app, 'redirect_url') ?? '');
+    if (page.searchParams.has('corpid') && single(page, 'corpid') !== corp) return { wrongOrg: true };
+    if (detail.bizTag !== assessmentApp || page.origin !== 'https://app3769.eapps.dingtalkcloud.com' || page.username || page.password ||
+        page.pathname !== '/yw/project/performance/pc/index.html' || single(page, 'corpid') !== corp ||
+        !page.hash.startsWith('#/handle?')) return;
+    const params = new URLSearchParams(page.hash.slice('#/handle?'.length));
+    if (!params.get('newsId') || [...params.keys()].some(key =>
+      !['newsId', 'fromType', 'checkRsId', 'processId', 'userName', 'userId', 'queryId'].includes(key) ||
+      params.getAll(key).length !== 1) || [...page.searchParams.keys()].some(key =>
+      !['corpid', 'appid', 'suiteid', 'isNotice'].includes(key) || !single(page, key))) return;
+    return { url: page.href };
   } catch { return; }
 }
 
 function classify(d: Record<string, unknown>, title: string, target?: Destination): Source {
+  if (d.bizTag === assessmentApp) return { category: 'assessment', stage: stage(title), canOpen: !!target?.url };
   if (target?.approvalRef) return { category: 'approval', approvalRef: target.approvalRef, canOpen: true };
   if (target?.source === 'seeyon') {
     const finance = /^【表单】\s*(差旅费报销单|费用报销单|汇款申请单)/.test(title);
@@ -124,7 +134,7 @@ function classify(d: Record<string, unknown>, title: string, target?: Destinatio
 
 export class NativeTodos {
   // 仅在一次连接中记住来源分类。每次展示都从钉钉重新取得执行人列表。
-  private sources = new Map<string, Source | null>();
+  private sources = new Map<string, Source>();
   private pending?: Promise<NativeList>;
   private confirmations = new Map<string, { secret: string; revision: string; expires: number }>();
   private deleting = new Set<string>();
@@ -181,27 +191,24 @@ export class NativeTodos {
 
   private async load(): Promise<NativeList> {
     let { cards, partial } = await this.cards();
-    const sources = new Map<string, Source | null>();
+    const sources = new Map<string, Source>();
     const missing = cards.filter(card => {
       const source = this.sources.get(card.key);
-      if (source === undefined) return true;
-      sources.set(card.key, source);
-      return false;
+      if (source) sources.set(card.key, source);
+      return !source;
     });
-    // 每轮限制详情请求数量，长列表在后续刷新时继续核实。
+    // 标题只影响核实顺序。每轮限制详情请求数量，长列表在后续刷新时继续核实。
+    const priority = (card: Card) => Number(/考核|绩效|评分|指标/.test(card.title));
+    missing.sort((a, b) => priority(b) - priority(a));
     const deadline = Date.now() + 20_000;
     for (let i = 0; i < Math.min(48, missing.length) && Date.now() < deadline; i += 4) {
       if (!this.active()) throw new Error(changed);
       await Promise.all(missing.slice(i, i + 4).map(async card => {
         try {
           const d = await this.detail(card);
-          if (d.bizTag === excludedApp) {
-            sources.set(card.key, null);
-            return;
-          }
           const target = destination(d, this.profile.split(':')[0]!);
           if (target?.wrongOrg) return;
-          sources.set(card.key, { ...classify(d, card.title, target), solo: onlyCreator(d) });
+          sources.set(card.key, { ...classify(d, card.title, target), solo: d.bizTag !== assessmentApp && onlyCreator(d) });
         } catch (error) {
           if (needsDingTalkReauthorization(error)) throw error;
         }
@@ -264,7 +271,6 @@ export class NativeTodos {
       throw new Error(changed);
     }
     const previous = this.sources.get(key);
-    if (previous === null || d.bizTag === excludedApp) throw new Error(changed);
     const current = classify(d, card.title, target);
     if (previous && (previous.category !== current.category || previous.document !== current.document ||
         previous.approvalRef !== current.approvalRef)) {
@@ -282,7 +288,7 @@ export class NativeTodos {
     const owner = (await this.cards('creator')).cards.find(row => row.key === key);
     if (!owner) throw new Error(cannotDelete);
     const { card, d } = await this.verified(key);
-    if (!onlyCreator(d)) {
+    if (d.bizTag === assessmentApp || !onlyCreator(d)) {
       this.sources.delete(key);
       throw new Error(cannotDelete);
     }
@@ -335,5 +341,23 @@ export class NativeTodos {
     if (target?.approvalRef) return { approvalRef: target.approvalRef };
     if (target?.url) return { url: target.url };
     return { description: typeof d.description === 'string' ? d.description : '' };
+  }
+
+  async assessment(key: string) {
+    const { card, d, target } = await this.verified(key);
+    if (!target?.url || d.bizTag !== assessmentApp) throw new Error('无法核实当前组织的智能考核原单。');
+    const params = new URLSearchParams(new URL(target.url).hash.slice('#/handle?'.length));
+    const id = (field: string) => {
+      const value = params.get(field);
+      if (!value || !/^[A-Za-z0-9_-]{1,160}$/.test(value)) throw new Error('原单缺少可核实的考核身份。');
+      return value;
+    };
+    const queryId = id('queryId');
+    const checkRsId = id('checkRsId');
+    const userId = id('userId');
+    const binding = createHash('sha256').update(JSON.stringify([this.profile, key, queryId, checkRsId, userId,
+      id('newsId'), id('processId'), d.modifiedTime])).digest('hex');
+    return { title: card.title, stage: stage(card.title), binding, queryId, checkRsId, userId,
+      self: userId === this.profile.split(':')[1] };
   }
 }

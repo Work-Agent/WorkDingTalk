@@ -1691,7 +1691,7 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
     if (args[0] !== 'todo') return originalRead(args);
     nativeReads.push(args);
     const rows = [{ taskId: '81', subject: '本人工作提醒', finalStatusStage: 0 },
-      { taskId: '83', subject: '未开放来源', finalStatusStage: 0 },
+      { taskId: '83', subject: '个人绩效指标确认', finalStatusStage: 0 },
       { taskId: '82', subject: '采购申请', finalStatusStage: 0, dueTime: 1234567890000 }];
     if (args[1] === '+get-my-tasks') {
       const todos = assigned ? rows.filter(row => row.taskId !== '81' || !deleted) : [];
@@ -1712,17 +1712,23 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   };
   const initial = await run('today');
   assert.doesNotMatch(initial.text, /本地便签|本人工作提醒/);
-  assert.equal(initial.brief.native.items.length, 1);
+  assert.equal(initial.brief.native.items.length, 2);
   assert.equal(initial.brief.flows.pending[0].dueAt, 1234567890000);
-  const counts = { approval: 1, finance: 0, attendance: 0, other: 1, overdue: 1, today: 0 };
+  const counts = { approval: 1, assessment: 1, finance: 0, attendance: 0, other: 1, overdue: 1, today: 0 };
   assert.deepEqual(initial.brief.native.counts, counts);
   assert.deepEqual(await run('todoSummary'), { state: 'ready', counts });
   assert.equal(workstudio.commands['dingtalk-oa.todoSummary'].expose.agent, false);
-  const [reminder] = initial.brief.native.items;
+  const reminder = initial.brief.native.items.find(row => row.category === 'other');
+  const assessment = initial.brief.native.items.find(row => row.category === 'assessment');
+  assert.equal(assessment.stage, '指标确认');
   assert.equal(reminder.category, 'other');
-  assert.doesNotMatch(JSON.stringify(initial), /未开放来源/);
-  assert.deepEqual(Object.keys(workstudio.commands).filter(name => /assessment|performance/i.test(name)), []);
-  assert.equal((await run('nativeTodos')).items.length, 2);
+  assert.doesNotMatch(initial.text, /个人绩效指标确认/);
+  for (const name of ['assessmentReview','saveAssessmentDraft','connectPerformance','disconnectPerformance',
+    'assessmentStatus','startAssessment','assessmentFocus','requestAssessment','assessmentStep','assessmentProposal']) {
+    assert.equal(workstudio.commands['dingtalk-oa.'+name].expose.agent, false);
+  }
+  await assert.rejects(run('prepareNativeTodoDelete', { key: assessment.key }));
+  assert.equal((await run('nativeTodos')).items.length, 3);
   assert.ok(nativeReads.every(args => args.at(-1) === 'first:same' && !args.includes('--query-all')));
   assert.deepEqual(nativeReads[0], ['todo', '+get-my-tasks', '--status', 'false', '--role-types', 'executor',
     '--all', '--max-pages', '40', '--profile', 'first:same']);
@@ -1742,7 +1748,7 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.match(synced.errors[0], /offline/);
   assert.equal(synced.calendar.ok, true);
   assert.deepEqual(synced.flows.pending, []);
-  assert.equal(synced.native.items.length, 2);
+  assert.equal(synced.native.items.length, 3);
   assert.doesNotMatch((await run('note.today')).markdown, /本人工作提醒/);
   let finish;
   calendar = new Promise((resolve) => { finish = resolve; });
@@ -1852,7 +1858,7 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.equal(nativeReads.filter(args => args[2] === 'delete').length, 1);
   assert.equal((await run('todoSummary')).counts.other, 0);
   assert.equal((await run('today')).brief.native.items.some(row => row.key === reminder.key), false);
-  assert.equal((await run('nativeTodos')).items.length, 1);
+  assert.deepEqual((await run('nativeTodos')).items.map(r=>r.category).sort(), ['approval','assessment']);
 
   const day = 86400000;
   const row = (id, wait, status = 'RUNNING') => ({ ref: ref(id), title: id, status,
@@ -2866,14 +2872,14 @@ test('native tasks revalidate the executor and tenant, never trust a title or a 
   const bundle = join(directory, 'native.mjs');
   await build({ entryPoints: ['src/ledger/native-todos.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
   const { NativeTodos } = await import(pathToFileURL(bundle).href);
-  const card = { taskId: '41', subject: '审批提醒', finalStatusStage: 0, dueTime: 1800000000000 };
+  const card = { taskId: '41', subject: '绩效评分审批', finalStatusStage: 0, dueTime: 1800000000000 };
   let rows = [card, card, { ...card, taskId: '42', dueTime: null }];
   let user = 'me';
   let active = true;
   let partial = true;
   let mutate = () => {};
-  const base = 'https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?corpid=org';
-  const tail = '&procInstId=order';
+  const base = 'https://app3769.eapps.dingtalkcloud.com/yw/project/performance/pc/index.html?corpid=org';
+  const tail = '#/handle?newsId=123&userId=target';
   let target = base + tail;
   let flags = {};
   const client = {
@@ -2881,10 +2887,11 @@ test('native tasks revalidate the executor and tenant, never trust a title or a 
     pendingTodos: async () => ({ ok: true, data: { todos: rows, count: rows.length, complete: !partial } }),
     todoDetail: async (_, taskId) => {
       mutate();
+      const inner = 'dingtalk://dingtalkclient/action/openapp?corpid=org&redirect_url=' + encodeURIComponent(target);
       return { success: true, result: { todoDetailModel: {
         ...card, taskId, orgId: 2, tenantId: '2', tenantType: 'org', isDone: false,
-        bizTag: 'other',
-        detailUrl: taskId === '41' ? { pcUrl: 'dingtalk://dingtalkclient/page/link?url=' + encodeURIComponent(target) } : {},
+        bizTag: taskId === '41' ? 'todo_open_suite0vlzk2isjaykbwrj' : 'other',
+        detailUrl: { pcUrl: 'dingtalk://dingtalkclient/page/link?url=' + encodeURIComponent(inner) },
         description: '仅详情可见', ...flags,
       } } };
     },
@@ -2893,30 +2900,20 @@ test('native tasks revalidate the executor and tenant, never trust a title or a 
   const first = session();
   const list = await first.list();
   assert.match(list.warning, /部分/);
-  assert.deepEqual(list.items.map(row => [row.category, row.dueAt]), [['approval', card.dueTime], ['other', null]]);
+  assert.deepEqual(list.items.map(row => [row.stage, row.dueAt]), [['考核审批', card.dueTime], [undefined, null]]);
   assert.doesNotMatch(JSON.stringify(list), /仅详情可见|detailUrl|taskId|newsId|tenant/);
   const key = list.items[0].key;
   partial = false;
-  assert.deepEqual(await first.open(key), { approvalRef: 'dingtalk-oa://instances/order' });
+  assert.equal((await first.open(key)).url, target);
   assert.equal((await first.open(list.items[1].key)).url, undefined);
   for (target of [base + '&corpid=other' + tail, base.replace('org', 'other') + tail]) {
     await assert.rejects(first.open(key), /无法核实/);
-    assert.deepEqual((await session().list()).items.map(item => item.category), ['other']);
+    assert.deepEqual((await session().list()).items, []);
   }
-  for (target of [base.replace('.com/', '.com.invalid/') + tail, base + tail + '&procInstId=bad', 'javascript:alert(1)']) {
-    assert.deepEqual(await session().open(key), { description: '仅详情可见' });
+  for (target of [base.replace('.com/', '.com.invalid/') + tail, base + '&redirect_url=bad' + tail,
+    base + tail + '&url=bad', 'javascript:alert(1)']) {
+    assert.equal((await first.open(key)).url, undefined);
   }
-  for (target of ['dingtalk://dingtalkclient/action/open_mini_app?query=corpId%3Dother',
-    'dingtalk://dingtalkclient/action/openapp?corpid=org&redirect_url=' + encodeURIComponent('https://example.org/?corpid=other')]) {
-    await assert.rejects(session().open(key), /无法核实/);
-  }
-  target = 'dingtalk://dingtalkclient/action/open_mini_app?query=corpId%3Dorg';
-  flags = { bizTag: 'DingtalkAttendance' };
-  assert.deepEqual(await session().open(key), { description: '仅详情可见' });
-  flags = { bizTag: 'todo_open_suite0vlzk2isjaykbwrj' };
-  await assert.rejects(session().open(key), /无法核实/);
-  assert.deepEqual((await session().list()).items, []);
-  target = base + tail;
   for (flags of [{ isDone: true }, { tenantId: '9' }, { taskId: 'another' }, { tenantType: 'personal' }]) {
     await assert.rejects(first.open(key));
   }
@@ -2936,6 +2933,470 @@ test('native tasks revalidate the executor and tenant, never trust a title or a 
   active = true;
   mutate = () => { throw Error('当前钉钉授权已失效，请重新授权。'); };
   await assert.rejects(session().list(), /授权已失效/);
+});
+
+const assessmentBundle = join(directory, 'assessments.mjs');
+await build({ stdin: { contents: `export { Assessments } from './src/ledger/assessment.ts';
+  export { calculateRows, editScores, totalFor, scaleFor } from './src/ledger/assessment-score.ts';
+  export { DingTalkReader } from './src/dws.ts';`, resolveDir: process.cwd() },
+  outfile: assessmentBundle, bundle: true, format: 'esm', platform: 'node' });
+const { Assessments, calculateRows, editScores, totalFor, scaleFor, DingTalkReader: AssessmentReader } =
+  await import(pathToFileURL(assessmentBundle).href);
+
+const metric = { name: '质量', source: '本月验收清单', standard: '验收率，封顶100', actual: 9, target: 10, rule: 'ratio', weight: 60 };
+const judgment = { name: '协作', standard: '满分100', source: '复盘纪要', rule: 'manual', weight: 40 };
+const material = JSON.stringify([metric, judgment]);
+
+test('assessment arithmetic only applies supported explicit rules and leaves missing evidence unscored', () => {
+  const calculate = patch => calculateRows([], JSON.stringify([{ ...metric, ...patch }]), false).rows[0].score;
+  assert.equal(calculate({}), 90);
+  assert.equal(calculate({ actual: 15 }), 100);
+  assert.equal(calculate({ actual: 0 }), 0);
+  assert.equal(calculate({ rule: 'inverse', actual: 12 }), 83.33);
+  assert.equal(calculate({ rule: 'inverse', actual: 0 }), null);
+  assert.equal(calculate({ rule: 'deduct', actual: 3, deduction: 1.5 }), 95.5);
+  assert.equal(calculate({ rule: 'deduct', actual: 3, deduction: 50 }), 0);
+  for (const patch of [{ rule: 'manual' }, { target: 0 }, { actual: null }, { standard: '' }]) {
+    assert.equal(calculate(patch), null);
+  }
+  for (const patch of [{ rule: 'eval' }, { score: 80 }, { weight: -1 }, { actual: '9人' }, { source: '' }]) {
+    assert.throws(() => calculate(patch));
+  }
+  const trial = calculateRows([], material, true);
+  assert.equal(totalFor(trial).total, null);
+  assert.equal(totalFor(trial).pending, 1);
+  const edited = editScores(trial, JSON.stringify([{ id: '1', score: 90 }, { id: '2', score: 80 }]));
+  assert.equal(totalFor(edited).total, 86);
+  assert.equal(totalFor({ ...edited, weighted: false }).total, null);
+  assert.equal(totalFor({ ...edited, rows: edited.rows.slice(0, 1) }).total, null);
+  assert.throws(() => editScores(trial, JSON.stringify([{ id: '1', score: 101 }, { id: '2', score: 80 }])));
+  assert.throws(() => editScores(trial, JSON.stringify([{ id: '2', score: 90 }, { id: '1', score: 80 }])));
+});
+
+test('assessment applies the original scale, precision and cap without inferring scores from unsupported rules', () => {
+  const field = { name: '预警', id: 'a', standard: '满分10分，整数\n10分：跨组复用\n8分：及时预警',
+    actual: '提前两天及时预警', target: '', unit: '', weight: 100 };
+  const suggestion = { id: 'a', rule:'rubric', tier: '8分：及时预警', source:'本月', evidence:'及时预警', comment:'已提前预警' };
+  const trial = calculateRows([field],JSON.stringify([suggestion]),true);
+  const row = trial.rows[0];
+  assert.equal(row.calculated,8);
+  assert.equal(row.confirmed,false);
+  assert.equal(totalFor(trial,true).total,null);
+  const edit = patch => editScores(trial,JSON.stringify([{id:'a',confirmed:true,...patch}]));
+  for (const score of [95,8.5,11,-1]) assert.throws(()=>edit({score,max:100}));
+  assert.equal(edit({score:9}).rows[0].calculated,8);
+  assert.equal(totalFor(edit({score:9}),true).total,90);
+  assert.equal(scaleFor('每次扣 2 分').max,null);
+  assert.equal(scaleFor('0–10 分，最高 100%').cap,10);
+  assert.equal(scaleFor('8分：按期验收').max,null);
+  assert.equal(scaleFor('满分10分',{fullScore:100}).max,null);
+  assert.deepEqual(scaleFor('1~10分，封顶9分，保留1位小数'),{min:1,max:10,cap:9,precision:1});
+  const manual = calculateRows([{...field,standard:'达标后由主管酌情评分'}],'[]',true);
+  const supply = patch => editScores(manual,JSON.stringify([{id:'a',score:8,confirmed:true,...patch}]));
+  assert.throws(()=>supply({}));
+  assert.throws(()=>supply({max:10}));
+  assert.equal(supply({max:10,basis:'主管已核实 10 分制'}).rows[0].confirmed,true);
+  const numeric = {...field,actual:'2',target:'4',standard:'满分10分，结合验收情况定性评分'};
+  const calc = standard => calculateRows([{...numeric,standard}],JSON.stringify([{id:'a',rule:'ratio',source:'验收单'}]),false);
+  assert.equal(calc(numeric.standard).rows[0].score,null);
+  assert.equal(calc('满分10分，按完成率评分').rows[0].score,5);
+  assert.equal(calc('实际完成量 ÷ 目标量 × 100，最高 100 分。').rows[0].score,50);
+});
+
+test('assessment totals normalize mixed scales only for verified dimension and intra-group weights',()=>{
+  const item = (id,group,dimensionWeight,weight,score,max)=>({
+    id, name:id, group, dimension:group, dimensionWeight, weight, score, confirmed:true, scale:{max},
+  });
+  const rows = [item('a','项目',70,100,92,100),item('b','行为',30,80,8,10),item('c','行为',30,20,10,10)];
+  const result = patch=>totalFor({rows:[rows[0],{...rows[1],...patch},rows[2]],weighted:true},true);
+  assert.equal(result({}).total,89.6);
+  assert.deepEqual(result({}).groups.map(g=>g.value),[92,84]);
+  for(const patch of [{weight:null},{weight:79},{dimensionWeight:20},{dimensionWeight:null},
+      {group:''},{scale:{max:null}},{confirmed:false},{score:null}]) assert.equal(result(patch).total,null);
+  assert.equal(result({score:0}).total,70.4);
+});
+
+function assessmentFixture() {
+  const calls = [];
+  const task = { title: '测试考核', stage: '待评分', binding: 'binding', self: true, queryId: 'period', checkRsId: 'instance' };
+  const self = { memberName: '本人', memberType: 'USER', checkRsId: 'instance', currentNodes: [{ stateName: '自评' }] };
+  const anonymous = { scorerName: '隐藏身份', scorerUserId: 'hidden_user', anonymous: true, scorerRole: '不可见角色', score: 0 };
+  const target = { targetName: '验收率', targetId: 'hidden_target', actual: 42, targetValue: '10', resultValue: '9',
+    standard: '验收率，封顶100', weight: 100, scores: [anonymous, { ...anonymous, score: 85 }] };
+  const data = {
+    periods: { periods: [{ queryId: 'period', assessments: [{ ...self, memberName: '其他人', checkRsId: 'other' }, self] }] },
+    targets: { dimensions: [{ dimensionName: '交付', targets: [target] }] },
+    scores: { records: [{ ...anonymous, illustration: '可见说明' }] },
+  };
+  const vault = new Map();
+  const state = { active: true, authorized: true, encrypted: true };
+  const secrets = { availability: () => ({ available: state.encrypted }), get: async k => vault.get(k) ?? null,
+    set: async (k, v) => vault.set(k, v) };
+  const tasks = { assessment: async key => {
+    if (!state.authorized || key !== 'key') throw Error('无权限');
+    return { ...task };
+  } };
+  const client = { performance: async (profile, request) => {
+    assert.equal(profile, 'corp:user');
+    calls.push(request.type);
+    if (request.type !== 'periods') assert.equal(request.checkRsId, 'instance');
+    return data[request.type];
+  } };
+  const create = () => new Assessments(tasks, client, 'corp:user', secrets, () => state.active);
+  return { create, service: create(), state, task, vault, target, data, calls, client };
+}
+
+test('performance read only joins exact visible instances and filters identifiers and anonymous identities', async () => {
+  const { service, calls, data, target, task } = assessmentFixture();
+  const snapshot = await service.read('key');
+  assert.deepEqual(calls, ['periods', 'targets', 'scores']);
+  assert.doesNotMatch(JSON.stringify(snapshot), /隐藏身份|不可见角色|hidden_|其他人|checkRsId/);
+  assert.equal(snapshot.records[0].note, '可见说明');
+  assert.deepEqual(snapshot.indicators[0].records.map(row => row.score), ['0', '85']);
+  const id = snapshot.indicators[0].id;
+  const run = row => service.score('key', { revision: snapshot.revision, rows: JSON.stringify([row]), weighted: true });
+  const calculation = await run({ id, source: '验收表', rule: 'ratio' });
+  assert.equal(calculation.rows[0].calculated,90);
+  assert.equal(calculation.total,null);
+  await assert.rejects(run({ id: 'other', rule: 'manual' }));
+  await assert.rejects(run({ id, rule: 'ratio', actual: 100 }));
+  target.resultValue = '8';
+  await assert.rejects(run({ id, rule: 'manual' }), /变化/);
+  task.stage = '指标确认';
+  assert.equal((await service.read('key')).canDraft, false);
+  await assert.rejects(run({ id, rule: 'manual' }), /评分阶段/);
+  data.periods.periods[0].assessments.pop();
+  await assert.rejects(service.read('key'), /蓝凌/);
+  assert.equal(calls.at(-1), 'periods');
+});
+
+test('assessment confirmation binds task, calculation and session, saves only locally and cannot replay', async () => {
+  const { service, create, task, vault, calls, state } = assessmentFixture();
+  const sheet = await service.read('key');
+  const inputRows = JSON.stringify([{ id: sheet.indicators[0].id, source: '测试依据', rule: 'ratio' }]);
+  assert.equal(sheet.source, 'dingtalk');
+  const score = await service.score('key', { revision: sheet.revision, weighted: true, rows: inputRows });
+  assert.equal((await service.review('key')).draft, undefined);
+  await assert.rejects(service.prepare('key', { calculation: 'forged' }));
+  const prepared = await service.prepare('key', { calculation: score.calculation, summary: '待确认' });
+  assert.ok(prepared.ref.startsWith('dingtalk-oa://ledger/assessments/'));
+  assert.equal(vault.size, 0);
+  const review = await service.review('key');
+  const input = { rows: JSON.stringify([{ id: sheet.indicators[0].id, score: 86, confirmed: true }]), summary: '本机核定' };
+  await assert.rejects(service.save('key', input));
+  await assert.rejects(create().save('key', { ...input, confirmation: review.confirmation }));
+  const save = async () => service.save('key', { ...input, confirmation: (await service.review('key')).confirmation });
+  state.authorized = false;
+  await assert.rejects(service.save('key', { ...input, confirmation: review.confirmation }));
+  state.authorized = true;
+  state.encrypted = false;
+  await assert.rejects(save(), /加密/);
+  assert.equal(vault.size, 0);
+  state.encrypted = true;
+  const result = await save();
+  assert.equal(result.localSaved, true);
+  assert.equal(result.total, 86);
+  assert.equal(result.remoteSaved, false);
+  assert.equal(result.submitted, false);
+  assert.equal(vault.size, 1);
+  await assert.rejects(service.save('key', { ...input, confirmation: review.confirmation }));
+  assert.equal((await create().review('key')).draft.summary, '本机核定');
+  assert.doesNotMatch(JSON.stringify(await service.read('key')), /本机核定/);
+  assert.ok(calls.length > 0);
+  task.binding = 'different-employee';
+  assert.equal((await create().review('key')).draft, undefined);
+  state.active = false;
+  await assert.rejects(service.read('key'));
+});
+
+test('assessment read drops late responses and the DWS adapter rejects a different returned instance', async () => {
+  const { service, client, state } = assessmentFixture();
+  const read = client.performance;
+  client.performance = async (...args) => {
+    if (args[1].type === 'targets') state.authorized = false;
+    return read(...args);
+  };
+  await assert.rejects(service.read('key'));
+  const dws = new AssessmentReader(directory);
+  dws.json = async args => {
+    assert.deepEqual(args.slice(0, 5), ['mcp', 'published', 'invoke', '10311', 'perf_query_check_targets']);
+    assert.deepEqual(args.slice(-3), ['--profile', 'corp:me', '--yes']);
+    return { mcpId: '10311', tool: args[4], result: { isError: false,
+      structuredContent: { Body: { code: 0, data: { queryId: 'period', checkRsId: 'other' } } } } };
+  };
+  await assert.rejects(dws.performance('corp:me', { type: 'targets', queryId: 'period', checkRsId: 'instance' }), /蓝凌/);
+});
+
+test('a scoring ticket is single use and an expired confirmation cannot save', async (t) => {
+  const { service, task, vault } = assessmentFixture();
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const sheet = await service.read('key');
+  const inputRows = JSON.stringify([{ id: sheet.indicators[0].id, source: '测试依据', rule: 'ratio' }]);
+  const { calculation } = await service.score('key', { revision: sheet.revision, rows: inputRows });
+  await service.prepare('key', { calculation, summary: '初稿' });
+  await assert.rejects(service.prepare('key', { calculation, summary: '覆盖' }));
+  const { confirmation } = await service.review('key');
+  now += 20 * 60_000;
+  await assert.rejects(service.save('key', { confirmation, rows: '[]' }), /重新打开/);
+  assert.equal((await service.review('key')).draft, undefined);
+  assert.equal(vault.size, 0);
+});
+
+test('replacing a tab or changing the employee invalidates confirmation and preserves existing drafts', async () => {
+  const { service, task, vault } = assessmentFixture();
+  const sheet = await service.read('key');
+  const inputRows = JSON.stringify([{ id: sheet.indicators[0].id, source: '测试依据', rule: 'ratio' }]);
+  const { calculation } = await service.score('key', { revision: sheet.revision, rows: inputRows });
+  await service.prepare('key', { calculation });
+  const stale = await service.review('key');
+  const fresh = await service.review('key');
+  const rows = JSON.stringify(fresh.draft.rows.map(({ id, score }) => ({ id, score })));
+  await assert.rejects(service.save('key', { confirmation: stale.confirmation, rows }));
+  task.binding = 'another-person';
+  await assert.rejects(service.save('key', { confirmation: fresh.confirmation, rows }));
+  assert.equal(vault.size, 0);
+});
+
+test('assessment focus follows only the current item and workspace, and an unread form cannot count as explained', t=>{
+  const {service}=assessmentFixture();
+  const {jobs}=service;
+  const emitted=[];
+  t.mock.method(jobs,'emit',(name,value)=>emitted.push({name,value}));
+  const focus={workspaceId:'one',id:'item1',operation:'show',label:'员工 · 指标'};
+  jobs.context(focus);
+  assert.throws(()=>jobs.context({...focus,operation:'get',workspaceId:'other'}));
+  assert.equal(jobs.context({...focus,operation:'get'}).label,focus.label);
+  jobs.context({...focus,id:'item2'});
+  jobs.context({...focus,operation:'hide'});
+  assert.throws(()=>jobs.context({...focus,operation:'explain'}));
+  jobs.context({...focus,id:'item2',operation:'explain'});
+  assert.equal(emitted.at(-1).name,'assessmentQuery');
+  assert.doesNotMatch(JSON.stringify(emitted),/员工|指标/);
+  const items=JSON.stringify([{key:'a'.repeat(64),revision:'b'.repeat(64),indicator:'c'.repeat(16)}]);
+  const job=jobs.request({workspaceId:'one',intent:'explain',items});
+  const {request}=jobs.step({...job,operation:'next'});
+  assert.equal(jobs.step({...job,operation:'finish',request,success:true}).completed,false);
+  jobs.reset();
+  assert.throws(()=>jobs.context({...focus,operation:'get',id:'item2'}));
+});
+
+test('assessment queue isolates steps, reports failure, rejects late results and does not broadcast employee details', async t=>{
+  const {service}=assessmentFixture();
+  const {jobs}=service;
+  const emitted=[];
+  t.mock.method(jobs,'emit',(name,value)=>emitted.push({name,value}));
+  const items=JSON.stringify(['a','b','c'].map(x=>({key:x.repeat(64),label:'某员工',revision:'f'.repeat(64)})));
+  const begin=()=>jobs.request({workspaceId:'one',intent:'draft',items});
+  const job=begin();
+  assert.throws(begin);
+  const run=(operation,extra={})=>jobs.step({...job,operation,...extra});
+  assert.deepEqual(run('preview').labels,['某员工','某员工','某员工']);
+  assert.throws(()=>run('next',{workspaceId:'two'}));
+  const first=run('next');
+  assert.throws(()=>run('next'));
+  assert.throws(()=>jobs.guard('b'.repeat(64),first.request));
+  assert.throws(()=>jobs.guard(first.key,first.request,'rewrite'));
+  jobs.complete(first.key,first.request);
+  assert.deepEqual(run('finish',{request:first.request,success:true}),{completed:true,done:false});
+  const second=run('next');
+  assert.throws(()=>jobs.guard(first.key,first.request));
+  assert.equal(jobs.guard(second.key,second.request).step.key,second.key);
+  assert.deepEqual(run('finish',{request:second.request,success:true}),{completed:false,done:false});
+  const third=run('next');
+  run('stop');
+  assert.throws(()=>jobs.complete(third.key,third.request));
+  assert.doesNotMatch(JSON.stringify(emitted),/某员工|aaaaaa|bbbbbb|ffffff/);
+  begin();
+  await service.disconnect();
+  assert.throws(()=>run('next'));
+});
+
+test('assessment suggestion uses only the chosen item and explicitly shared text and cannot update the draft',async()=>{
+  const {client,task,vault}=assessmentFixture();
+  const key='a'.repeat(64);
+  const service=new Assessments({assessment:async()=>task},client,'corp:user',
+    {availability:()=>({available:true}),get:async k=>vault.get(k)},()=>true);
+  const {revision,indicators}=await service.read(key);
+  const indicator=indicators[0].id;
+  await service.start(key,revision);
+  const previous=await service.review(key);
+  await assert.rejects(service.start(key,revision),/已有草稿/);
+  const job=service.jobs.request({workspaceId:'one',intent:'evaluate',
+    items:JSON.stringify([{key,revision,indicator,supplement:'已核对实际交付记录'}])});
+  const {request}=service.jobs.step({...job,operation:'next'});
+  const current=await service.read(key,request);
+  assert.equal(current.indicators.length,1);
+  assert.deepEqual(current.records,[]);
+  assert.equal(current.supplement,'已核对实际交付记录');
+  await assert.rejects(service.score(key,{request,revision,rows:'[]'}));
+  await assert.rejects(service.feedback(key,{request,comment:'评语',suggestion:101}));
+  await service.feedback(key,{request,comment:'评语',suggestion:83});
+  const read=()=>service.jobs.proposal({...job,key,revision});
+  assert.throws(read);
+  assert.deepEqual(service.jobs.step({...job,operation:'finish',request}),{completed:true,done:true});
+  assert.deepEqual(read(),{comment:'评语',suggestion:83,indicator});
+  assert.throws(read);
+  assert.equal((await service.read(key)).supplement,undefined);
+  assert.deepEqual((await service.review(key)).draft,previous.draft);
+  assert.equal(vault.size,0);
+});
+
+test('assessment status and local draft recheck enforce no overwrite on revision or permission change',async()=>{
+  const {service,create,vault,target,state}=assessmentFixture();
+  const {revision}=await service.inspect('key');
+  await service.start('key',revision);
+  const review=await service.review('key');
+  assert.equal((await service.inspect('key')).draft.pending,1);
+  await service.save('key',{confirmation:review.confirmation,rows:JSON.stringify(review.draft.rows)});
+  const persisted=[...vault.values()][0];
+  const other=create();
+  assert.equal((await other.inspect('key')).draft.saved,true);
+  await assert.rejects(other.score('key',{revision,rows:'[]'}),/已有草稿/);
+  target.resultValue='7';
+  await assert.rejects(other.review('key'),/原单已变更/);
+  state.authorized=false;
+  await assert.rejects(other.inspect('key'));
+  assert.equal([...vault.values()][0],persisted);
+});
+
+function employeeFixture(t) {
+  const f = assessmentFixture();
+  Object.assign(f.task, { self: false, userId: 'target_user' });
+  const target = { userId: f.task.userId, queryId: f.task.queryId, checkRsId: f.task.checkRsId,
+    targetId: 'hidden_target', visible: true, name: '交付', typeName: '项目', scoreWeight: 60,
+    remark: '100分：交付全部里程碑\n80分：完成首期验收', itemResult: '已完成首期验收', score: 89 };
+  const list = { userId: target.userId, queryId: target.queryId, targets: [{ ...target }], total: 1 };
+  const identity = { user: { userId: 'user' }, organization: { corpId: 'corp' } };
+  const ops = [];
+  const revoked = [];
+  const local = fetch;
+  const host = 'https://mcp.dingteam.com';
+  let challenge;
+  t.after(() => f.service.disconnect());
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    if (String(url).startsWith('http://127.0.0.1:')) return local(url, init);
+    assert.equal(init.redirect, 'error');
+    if (url === host + '/oauth/register') {
+      assert.equal(JSON.parse(init.body).token_endpoint_auth_method, 'none');
+      return Response.json({ client_id: 'test-client', token_endpoint_auth_method: 'none' });
+    }
+    if (url === host + '/oauth/token') {
+      const { createHash } = await import('node:crypto');
+      assert.equal(createHash('sha256').update(init.body.get('code_verifier')).digest('base64url'), challenge);
+      return Response.json({ access_token: 'test-access', refresh_token: 'test-refresh', expires_in: 3600 });
+    }
+    if (url === host + '/oauth/revoke') {
+      revoked.push(init.body.get('token_type_hint'));
+      return Response.json({});
+    }
+    assert.equal(url, host + '/endpoint/perf');
+    assert.equal(init.headers.get('Authorization'), 'Bearer test-access');
+    const { id, method, params } = JSON.parse(init.body);
+    if (method === 'initialize') return Response.json({ id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} } } });
+    if (method === 'notifications/initialized') return new Response(null, { status: 202 });
+    assert.equal(method, 'tools/call');
+    ops.push(params.name);
+    if (params.name === 'org_get_current_user_profile') {
+      assert.deepEqual(params.arguments, {});
+      return Response.json({ id, result: { structuredContent: identity } });
+    }
+    if (params.name === 'perf_target_list') {
+      assert.deepEqual(params.arguments, { userId: 'target_user', queryId: 'period' });
+      return new Response('data: ' + JSON.stringify({ id, result: { content: [{ type: 'text', text: JSON.stringify(list) }] } }) + '\n\n',
+        { headers: { 'content-type': 'text/event-stream' } });
+    }
+    assert.equal(params.name, 'perf_target_detail');
+    assert.deepEqual(params.arguments, { targetId: 'hidden_target' });
+    return Response.json({ id, result: { structuredContent: { target } } });
+  });
+  async function connect() {
+    const { url } = await f.service.connect('key');
+    const response = await fetch(url, { redirect: 'manual' });
+    const auth = new URL(response.headers.get('location'));
+    assert.equal(auth.origin, host);
+    assert.equal(auth.searchParams.get('code_challenge_method'), 'S256');
+    challenge = auth.searchParams.get('code_challenge');
+    const cb = new URL(auth.searchParams.get('redirect_uri'));
+    cb.searchParams.set('code', 'local-test');
+    cb.searchParams.set('state', 'wrong');
+    assert.equal((await fetch(cb)).status, 400);
+    assert.equal(f.service.connection.status().connected, false);
+    cb.searchParams.set('state', auth.searchParams.get('state'));
+    return (await fetch(cb)).text();
+  }
+  return { ...f, target, list, identity, ops, revoked, connect };
+}
+
+test('employee scoring connects only the same account, sends fixed read calls, and verifies rubric evidence', async t => {
+  const { service, calls, vault, connect, ops, revoked, target } = employeeFixture(t);
+  const before = await service.read('key');
+  assert.equal(before.source, 'connect');
+  assert.equal(before.canDraft, false);
+  await assert.rejects(service.score('key', { rows: material, revision: before.revision }));
+  assert.match(await connect(), /账号和企业已核对/);
+  const sheet = await service.read('key');
+  assert.equal(sheet.source, 'direct');
+  assert.equal(sheet.indicators[0].rawWeight, '60');
+  assert.equal(sheet.indicators[0].weight, null);
+  assert.doesNotMatch(JSON.stringify(sheet), /target_user|hidden_target|test-access|test-refresh|checkRsId|"score":89/);
+  assert.deepEqual(ops, ['org_get_current_user_profile', 'org_get_current_user_profile', 'perf_target_list', 'perf_target_detail']);
+  assert.deepEqual(calls, []);
+  const id = sheet.indicators[0].id;
+  const input = { id, source: '原单完成情况', rule: 'rubric', evidence: '完成首期验收', tier: '80分：完成首期验收', comment: '首期已验收' };
+  const trial = patch => service.score('key', { revision: sheet.revision, weighted: true, rows: JSON.stringify([{ ...input, ...patch }]) });
+  for (const patch of [{ tier: '95分：自定' }, { evidence: '不存在' }, { comment: '' }]) {
+    assert.equal((await trial(patch)).rows[0].score, null);
+  }
+  const calculated = await trial({});
+  assert.equal(calculated.rows[0].score, 80);
+  assert.equal(calculated.total, null);
+  await service.prepare('key', { calculation: calculated.calculation, summary: '核对交付' });
+  assert.equal(ops.filter(op=>op==='perf_target_list').length,1);
+  const review = await service.review('key');
+  assert.equal(ops.filter(op=>op==='perf_target_list').length,2);
+  assert.equal(review.draft.summary, '核对交付');
+  target.visible = false;
+  await assert.rejects(service.save('key', { rows: JSON.stringify([{ id, score: 80 }]), confirmation: review.confirmation }));
+  assert.equal(vault.size, 0);
+  assert.equal((await service.review('key')).draft, undefined);
+  await service.disconnect();
+  assert.deepEqual(revoked.sort(), ['access_token', 'refresh_token']);
+});
+
+test('employee reads suppress a whole sheet on partial visibility and reject mismatched employees, instances or transfers', async t => {
+  const { service, connect, ops, list, target, identity, task } = employeeFixture(t);
+  await connect();
+  list.targets.push({ ...target, targetId: 'other', visible: false });
+  list.total++;
+  const blocked = await service.read('key');
+  assert.equal(blocked.source, 'restricted');
+  assert.equal(blocked.canDraft, false);
+  assert.doesNotMatch(JSON.stringify(blocked), /首期验收|hidden_target/);
+  assert.ok(!ops.includes('perf_target_detail'));
+  list.targets.pop();
+  await assert.rejects(service.read('key'), /核实/);
+  list.total--;
+  target.checkRsId = 'unrelated';
+  await assert.rejects(service.read('key'), /核实/);
+  target.checkRsId = task.checkRsId;
+  list.targets[0].userId = 'another';
+  await assert.rejects(service.read('key'), /核实/);
+  list.targets[0].userId = task.userId;
+  Object.defineProperty(target, 'remark', { enumerable: true, get() { task.binding = 'transferred'; return '测试'; } });
+  await assert.rejects(service.read('key'), /变化/);
+  identity.organization.corpId = 'other';
+  await assert.rejects(service.read('key'), /不符/);
+  assert.equal(service.connection.status().connected, false);
+});
+
+test('wrong OAuth identity is rejected before any employee read and temporary grants are discarded', async t => {
+  const { service, connect, ops, identity, revoked } = employeeFixture(t);
+  identity.user.userId = 'another';
+  assert.match(await connect(), /不符/);
+  assert.equal((await service.read('key')).source, 'connect');
+  assert.deepEqual(ops, ['org_get_current_user_profile']);
+  assert.equal(revoked.length, 2);
 });
 
 test('today and home count verified tasks once per document, with exclusive Shanghai deadline filters', async () => {
@@ -2976,7 +3437,7 @@ test('today and home count verified tasks once per document, with exclusive Shan
   assert.match(list.warning, /1 项来源待核实/);
   assert.equal(list.items.length, 6);
   assert.deepEqual(todoCounts(list.items, now), {
-    approval: 1, finance: 2, attendance: 1, other: 2, overdue: 1, today: 1,
+    approval: 1, assessment: 0, finance: 2, attendance: 1, other: 2, overdue: 1, today: 1,
   });
   assert.equal(list.items[0].dueAt, now - 10);
   assert.doesNotMatch(JSON.stringify(list), /affairId|seeyon|simbalink/);
