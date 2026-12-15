@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { needsDingTalkReauthorization } from '../dingtalk-read-status.js';
 import { object, type DingTalkReader } from '../dws.js';
 import { currentApprovalAccount } from '../live-data.js';
@@ -7,6 +7,7 @@ import type { TodoCategory, todoCounts } from './todo-groups.js';
 export type NativeTodo = {
   category: TodoCategory;
   canOpen?: boolean;
+  canDelete?: boolean;
   key: string;
   title: string;
   dueAt: number | null;
@@ -14,7 +15,34 @@ export type NativeTodo = {
 };
 export type NativeList = { items: NativeTodo[]; warning: string; counts?: ReturnType<typeof todoCounts> };
 type Card = Pick<NativeTodo, 'key' | 'title' | 'dueAt'> & { id: string };
-type Source = Pick<NativeTodo, 'approvalRef' | 'category' | 'canOpen'> & { document?: string };
+type Source = Pick<NativeTodo, 'approvalRef' | 'category' | 'canOpen'> & { document?: string; solo?: boolean };
+export type DeletePreview = {
+  confirmationSecret: string;
+  title: string;
+  createdAt: number | null;
+  dueAt: number | null;
+  account: string;
+};
+const cannotDelete = '仅能删除本人创建、本人执行且没有其他参与人的未完成待办，请刷新核对。';
+const denied = '钉钉未允许删除这条待办，请在钉钉中查看处理方式。';
+const unconfirmed = '删除结果未确认，请先在钉钉中核对，避免重复删除。';
+
+// 待办内部 ID 和组织工号不同。创建人身份由当前组织的 creator 查询核实，详情只比较同一套待办 ID。
+function onlyCreator(d: Record<string, unknown>) {
+  const owner = d.creatorId;
+  if (typeof owner !== 'string' || !/^[A-Za-z0-9_-]{1,160}$/.test(owner)) return false;
+  const samePerson = (info: unknown) => {
+    const id = object(info)?.userId;
+    return id === owner || (Number.isSafeInteger(id) && String(id) === owner);
+  };
+  const alone = (ids: unknown, infos: unknown, required: boolean) =>
+    Array.isArray(ids) && ids.length <= 1 && (!required || ids.length === 1) &&
+    ids.every(id => id === owner) && (infos === undefined || (Array.isArray(infos) &&
+      infos.every(samePerson)));
+  return (d.creatorInfo === undefined || samePerson(d.creatorInfo)) &&
+    alone(d.executorIds, d.executorInfos, true) && alone(d.participantIds, d.participantInfos, false);
+}
+
 // 未开放的来源不参与列表和计数，详情入口同样拒绝。
 const excludedApp = 'todo_open_suite0vlzk2isjaykbwrj';
 const changed = '无法核实当前账号的待办，请刷新重试。';
@@ -98,6 +126,8 @@ export class NativeTodos {
   // 仅在一次连接中记住来源分类。每次展示都从钉钉重新取得执行人列表。
   private sources = new Map<string, Source | null>();
   private pending?: Promise<NativeList>;
+  private confirmations = new Map<string, { secret: string; revision: string; expires: number }>();
+  private deleting = new Set<string>();
 
   constructor(private client: DingTalkReader, private profile: string, private active: () => boolean) {}
 
@@ -107,9 +137,9 @@ export class NativeTodos {
     if (!this.active() || current.profile !== this.profile) throw new Error(changed);
   }
 
-  private async cards() {
+  private async cards(role: 'executor' | 'creator' = 'executor') {
     await this.verify();
-    const response = await this.client.executorTodos(this.profile);
+    const response = await this.client.pendingTodos(this.profile, role);
     const data = object(response.data);
     if (response.ok !== true || !Array.isArray(data?.todos) || typeof data.complete !== 'boolean') throw new Error(changed);
     const cards = new Map<string, Card>();
@@ -142,7 +172,11 @@ export class NativeTodos {
   }
 
   list(): Promise<NativeList> {
-    return this.pending ??= this.load().finally(() => { this.pending = undefined; });
+    if (!this.pending) {
+      const request = this.load().finally(() => { if (this.pending === request) this.pending = undefined; });
+      this.pending = request;
+    }
+    return this.pending;
   }
 
   private async load(): Promise<NativeList> {
@@ -167,7 +201,7 @@ export class NativeTodos {
           }
           const target = destination(d, this.profile.split(':')[0]!);
           if (target?.wrongOrg) return;
-          sources.set(card.key, classify(d, card.title, target));
+          sources.set(card.key, { ...classify(d, card.title, target), solo: onlyCreator(d) });
         } catch (error) {
           if (needsDingTalkReauthorization(error)) throw error;
         }
@@ -187,7 +221,7 @@ export class NativeTodos {
     for (const { key, title, dueAt } of cards) {
       const source = sources.get(key);
       if (!source) continue;
-      const { document, ...fields } = source;
+      const { document, solo, ...fields } = source;
       const id = document ?? fields.approvalRef ?? key;
       const previous = distinct.get(id);
       if (!previous || (dueAt ?? Infinity) < (previous.dueAt ?? Infinity)) {
@@ -199,6 +233,24 @@ export class NativeTodos {
       cards.length > sources.size ? `${cards.length - sources.size} 项来源待核实，暂未显示，请刷新` : '']
       .filter(Boolean).join('。');
     return { items, warning };
+  }
+
+  // 首页和日清无需读取创建人清单。无法核实删除资格时仍允许查看原有列表。
+  async page(): Promise<NativeList> {
+    const list = await this.list();
+    if (!list.items.some(row => this.sources.get(row.key)?.solo)) return list;
+    try {
+      const { cards, partial } = await this.cards('creator');
+      await this.verify();
+      const created = new Set(cards.map(card => card.key));
+      const warning = [list.warning, partial ? '创建人清单不完整，部分待办暂不提供删除' : ''].filter(Boolean).join('。');
+      return { warning, items: list.items.map(row => created.has(row.key) && this.sources.get(row.key)?.solo
+        ? { ...row, canDelete: true } : row) };
+    } catch (error) {
+      if (needsDingTalkReauthorization(error)) throw error;
+      await this.verify();
+      return { ...list, warning: [list.warning, '暂时无法核实删除权限，请刷新重试'].filter(Boolean).join('。') };
+    }
   }
 
   private async verified(key: string) {
@@ -220,9 +272,62 @@ export class NativeTodos {
       throw new Error(changed);
     }
     // 详情也可能对参与者可见，打开前重新核对执行人身份。
-    if (!await find()) throw new Error(changed);
+    if ((await find())?.dueAt !== card.dueAt) throw new Error(changed);
     await this.verify();
     return { card, d, target };
+  }
+
+  private async deletionTarget(key: string) {
+    if (!this.sources.get(key)?.solo) throw new Error(cannotDelete);
+    const owner = (await this.cards('creator')).cards.find(row => row.key === key);
+    if (!owner) throw new Error(cannotDelete);
+    const { card, d } = await this.verified(key);
+    if (!onlyCreator(d)) {
+      this.sources.delete(key);
+      throw new Error(cannotDelete);
+    }
+    const revision = createHash('sha256').update(JSON.stringify([key, card.dueAt, d.orgId, d.creatorId,
+      d.createdTime, d.modifiedTime, d.dueTime, d.bizTag, d.sourceId, d.description])).digest('hex');
+    return { card, revision, createdAt: typeof d.createdTime === 'number' && d.createdTime > 0 ? d.createdTime : null };
+  }
+
+  async prepareDelete(key: string) {
+    const { card, revision, createdAt } = await this.deletionTarget(key);
+    if (this.deleting.has(key)) throw new Error('该待办正在删除，请稍候。');
+    const secret = randomUUID();
+    for (const [id, item] of this.confirmations) if (item.expires <= Date.now()) this.confirmations.delete(id);
+    this.confirmations.set(key, { secret, revision, expires: Date.now() + 120_000 });
+    return { confirmationSecret: secret, title: card.title, dueAt: card.dueAt, createdAt };
+  }
+
+  async confirmDelete(key: string, secret: string) {
+    const preview = this.confirmations.get(key);
+    if (!preview || preview.secret !== secret || this.deleting.has(key)) throw new Error('删除确认已失效，请重新选择。');
+    this.confirmations.delete(key);
+    this.deleting.add(key);
+    try {
+      const { card, revision } = await this.deletionTarget(key);
+      if (revision !== preview.revision || preview.expires <= Date.now() || !this.active()) {
+        throw new Error('待办已变化或确认超时，请刷新后重新核对。');
+      }
+      const reply = await this.client.deleteTodo(this.profile, card.id).catch(() => 'unknown');
+      if (reply === 'denied') throw new Error(denied);
+      if (reply !== 'accepted') throw new Error(unconfirmed);
+      try {
+        // 单凭列表消失不能区分完成、转交和删除。成功回执和完整回查都要成立。
+        const after = await this.cards();
+        await this.verify();
+        if (after.partial || after.cards.some(row => row.id === card.id)) throw new Error(unconfirmed);
+        this.sources.delete(key);
+        return { deleted: true };
+      } catch (error) {
+        if (needsDingTalkReauthorization(error)) throw error;
+        throw new Error(unconfirmed);
+      }
+    } finally {
+      this.pending = undefined;
+      this.deleting.delete(key);
+    }
   }
 
   async open(key: string) {

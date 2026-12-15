@@ -11,7 +11,7 @@ import type { TodayFlows } from '../brief.js';
 import { reviewDialog } from '../../review-dialog.js';
 import type { NativeList } from '../native-todos.js';
 import { totalTodos } from '../todo-groups.js';
-import { checkNativeDetail, dueLabel, filterTitle, esc, nativeSections, nativeView, showNativeDetail } from './native.js';
+import { checkNativeDetail, confirmNativeDelete, dueLabel, filterTitle, esc, nativeSections, nativeView, showNativeDetail } from './native.js';
 import { todosRef, overviewRef, pendingRef } from '../../approval.js';
 
 interface LabelDef {
@@ -1354,6 +1354,11 @@ async function openNative(button: HTMLButtonElement) {
 
 function bindEvents(): void {
   document.addEventListener('click', (event) => {
+    const remove = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-native-delete]');
+    if (nativePage && remove?.dataset.nativeDelete) {
+      void confirmNativeDelete(remove.dataset.nativeDelete, call, () => void refresh());
+      return;
+    }
     const native = (event.target as HTMLElement).closest<HTMLButtonElement>('[data-native]');
     if (native) { void openNative(native); return; }
     const reminder = (event.target as HTMLElement).closest<HTMLElement>('[data-remind]');
@@ -1378,7 +1383,7 @@ function bindEvents(): void {
   if (nativePage) {
     must('sync-button').addEventListener('click', () => void refresh());
     window.setInterval(() => {
-      if (!document.hidden && !document.querySelector('[data-native]:disabled, #sync-button:disabled')) void refresh();
+      if (!document.hidden && !document.querySelector('.native-delete[open], [data-native]:disabled, #sync-button:disabled')) void refresh();
     }, 60_000);
     return;
   }
@@ -1551,6 +1556,9 @@ async function boot(): Promise<void> {
           closeDetail();
           list.textContent = update.event === 'nativeReset' ? reauthorizationRequired : '正在切换钉钉账号…';
         } else if (update.event === 'accountChanged' || update.event === 'nativeConnected') {
+          void refresh();
+        } else if (update.event === 'nativeTodosChanged' && !document.querySelector('.native-delete[aria-busy="true"]') &&
+                   (nativePage || state.view === 'today')) {
           void refresh();
         } else if (!nativePage && ['changed', 'overviewChanged', 'synced'].includes(update.event) &&
                    !state.busy && state.view !== 'settings' && state.view !== 'note') {
