@@ -1685,20 +1685,28 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.equal((await run('today', { localOnly: true })).notes[0].done, true);
   const originalRead = DingTalkReader.prototype.json;
   let assigned = true;
+  let deleted = false;
   const nativeReads = [];
-  DingTalkReader.prototype.json = async args => {
+  DingTalkReader.prototype.json = async (args, write) => {
     if (args[0] !== 'todo') return originalRead(args);
     nativeReads.push(args);
     const rows = [{ taskId: '81', subject: '本人工作提醒', finalStatusStage: 0 },
       { taskId: '83', subject: '未开放来源', finalStatusStage: 0 },
       { taskId: '82', subject: '采购申请', finalStatusStage: 0, dueTime: 1234567890000 }];
     if (args[1] === '+get-my-tasks') {
-      const todos = assigned ? rows : [];
+      const todos = assigned ? rows.filter(row => row.taskId !== '81' || !deleted) : [];
       return { ok: true, data: { complete: true, count: todos.length, todos } };
+    }
+    if (args[2] === 'delete') {
+      assert.deepEqual(args, ['todo', 'task', 'delete', '--task-id', '81', '--yes', '--profile', 'first:same']);
+      assert.equal(write, true);
+      deleted = true;
+      return { success: true, result: true };
     }
     const row = rows.find(row => row.taskId === args[args.indexOf('--task-id') + 1]);
     const target = 'https://aflow.dingtalk.com/dingtalk/pc/query/pchomepage.htm?corpid=first&procInstId=order';
     return { success: true, result: { todoDetailModel: { ...row, isDone: false, orgId: 11, tenantId: '11', tenantType: 'org',
+      ...(row.taskId === '81' ? { creatorId: '101', executorIds: ['101'], participantIds: ['101'] } : {}),
       bizTag: row.taskId === '83' ? 'todo_open_suite0vlzk2isjaykbwrj' : 'oa',
       detailUrl: row.taskId === '82' ? { pcUrl: 'dingtalk://dingtalkclient/page/link?url=' + encodeURIComponent(target) } : {} } } };
   };
@@ -1738,6 +1746,7 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.doesNotMatch((await run('note.today')).markdown, /本人工作提醒/);
   let finish;
   calendar = new Promise((resolve) => { finish = resolve; });
+  const oldDelete = await run('prepareNativeTodoDelete', { key: reminder.key });
   const oldSync = run('dws.sync');
   await setImmediate();
   await run('switchProfile', { profile: 'second:same' });
@@ -1745,6 +1754,8 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.equal(listeners[0].stopped, true);
   await assert.rejects(run('openNativeTodo', { key: reminder.key }), /执行人/);
   assert.notEqual((await run('nativeTodos')).items[0].key, reminder.key);
+  await assert.rejects(run('confirmNativeTodoDelete', { key: reminder.key, ...oldDelete }), /失效/);
+  assert.equal(deleted, false);
   event(0, '延迟的消息');
   listeners[0].handlers.exit(1, 'old');
   finish({ ok: true, events: [{ eventId: 'old', title: '旧会议', startAt: new Date().toISOString() }] });
@@ -1825,6 +1836,23 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   await run('switchProfile', { profile: 'first:same' });
   assert.equal((await run('status')).dingtalk.authorized, true);
   assert.equal((await run('tasks.list')).tasks[0].id, original);
+
+  for (const action of ['prepareNativeTodoDelete', 'confirmNativeTodoDelete']) {
+    assert.equal(workstudio.commands['dingtalk-oa.' + action].expose.agent, false);
+  }
+  const visible = await run('nativeTodos');
+  assert.deepEqual(visible.items.filter(row => row.canDelete).map(row => row.key), [reminder.key]);
+  assert.ok(nativeReads.some(args => args.includes('creator')));
+  const preview = await run('prepareNativeTodoDelete', { key: reminder.key });
+  assert.equal(preview.account, '员工 · first');
+  assert.equal(deleted, false);
+  const confirm = () => run('confirmNativeTodoDelete', { key: reminder.key, confirmationSecret: preview.confirmationSecret });
+  assert.deepEqual(await confirm(), { deleted: true });
+  await assert.rejects(confirm(), /失效/);
+  assert.equal(nativeReads.filter(args => args[2] === 'delete').length, 1);
+  assert.equal((await run('todoSummary')).counts.other, 0);
+  assert.equal((await run('today')).brief.native.items.some(row => row.key === reminder.key), false);
+  assert.equal((await run('nativeTodos')).items.length, 1);
 
   const day = 86400000;
   const row = (id, wait, status = 'RUNNING') => ({ ref: ref(id), title: id, status,
@@ -2850,7 +2878,7 @@ test('native tasks revalidate the executor and tenant, never trust a title or a 
   let flags = {};
   const client = {
     account: async () => ({ authenticated: true, corp_id: 'org', user_id: user }),
-    executorTodos: async () => ({ ok: true, data: { todos: rows, count: rows.length, complete: !partial } }),
+    pendingTodos: async () => ({ ok: true, data: { todos: rows, count: rows.length, complete: !partial } }),
     todoDetail: async (_, taskId) => {
       mutate();
       return { success: true, result: { todoDetailModel: {
@@ -2924,7 +2952,7 @@ test('today and home count verified tasks once per document, with exclusive Shan
   }));
   const client = {
     account: async () => ({ authenticated: true, corp_id: 'org', user_id: 'me' }),
-    executorTodos: async () => ({ ok: true, data: { todos: rows, count: rows.length, complete: true } }),
+    pendingTodos: async () => ({ ok: true, data: { todos: rows, count: rows.length, complete: true } }),
     todoDetail: async (_, taskId) => {
       const doc = taskId === '2' ? '1' : taskId;
       const app = new URL('https://yongyou.simbalink.cn/seeyon/wechat/dingding.do');
@@ -2964,4 +2992,73 @@ test('today and home count verified tasks once per document, with exclusive Shan
   assert.equal(merged.native.items.length, 5);
   assert.equal(merged.native.counts.approval, 1);
   assert.equal(mergeToday(merged.flows, { items: [], warning: 'offline' }).native.counts, undefined);
+});
+
+test('native deletion binds one confirmation to the current creator, sole executor, task and revision', async () => {
+  const bundle = join(directory, 'native-delete.mjs');
+  await build({ entryPoints: ['src/ledger/native-todos.ts'], outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const { NativeTodos } = await import(pathToFileURL(bundle).href);
+  const row = { taskId: '11', subject: '缺卡提醒', finalStatusStage: 0 };
+  const solo = { ...row, creatorId: '24', executorIds: ['24'], participantIds: ['24'], creatorInfo: { userId: 24 },
+    executorInfos: [{ userId: 24 }], participantInfos: [{ userId: 24 }], isDone: false, modifiedTime: 123,
+    tenantType: 'org', tenantId: '4', orgId: 4, bizTag: 'DingtalkAttendance' };
+  let detail, account, creator, executor, complete, receipt, writes;
+  const setup = async () => {
+    detail = { ...solo };
+    account = 'current';
+    creator = executor = complete = true;
+    writes = 0;
+    receipt = () => 'accepted';
+    const tasks = new NativeTodos({
+      account: async () => ({ authenticated: true, corp_id: 'org', user_id: account }),
+      pendingTodos: async (profile, role) => {
+        assert.equal(profile, 'org:current');
+        const todos = (role === 'creator' ? creator : executor) ? [row] : [];
+        return { ok: true, data: { todos, count: todos.length, complete } };
+      },
+      todoDetail: async () => ({ success: true, result: { todoDetailModel: detail } }),
+      deleteTodo: async (profile, id) => {
+        assert.deepEqual([profile, id], ['org:current', '11']);
+        writes++;
+        return receipt();
+      },
+    }, 'org:current', () => true);
+    const [shown] = (await tasks.page()).items;
+    assert.equal(shown.canDelete, true);
+    const { key } = shown;
+    const { confirmationSecret } = await tasks.prepareDelete(key);
+    assert.equal(writes, 0);
+    return { tasks, key, confirm: () => tasks.confirmDelete(key, confirmationSecret) };
+  };
+  for (const change of [
+    () => { account = 'other'; }, () => { creator = false; }, () => { executor = false; },
+    () => { detail.creatorId = '99'; }, () => { detail.executorIds = ['24', '99']; },
+    () => { detail.participantIds = ['99']; }, () => { detail.participantInfos = [{ userId: 99 }]; },
+    () => { delete detail.participantIds; }, () => { detail.modifiedTime++; },
+    () => { detail.isDone = true; }, () => { detail.bizTag = 'todo_open_suite0vlzk2isjaykbwrj'; },
+  ]) {
+    const { confirm } = await setup();
+    change();
+    await assert.rejects(confirm());
+    await assert.rejects(confirm(), /失效/);
+    assert.equal(writes, 0);
+  }
+  const outdated = await setup();
+  const now = Date.now;
+  try {
+    Date.now = () => now() + 121_000;
+    await assert.rejects(outdated.confirm(), /超时/);
+    assert.equal(writes, 0);
+  } finally { Date.now = now; }
+  for (const reply of [() => 'unknown', () => 'denied', () => { throw Error('timeout'); },
+    () => 'accepted', () => { executor = complete = false; return 'accepted'; }]) {
+    const { tasks, key, confirm } = await setup();
+    receipt = reply;
+    await assert.rejects(tasks.confirmDelete(key, 'forged'), /失效/);
+    const attempt = confirm();
+    await assert.rejects(confirm(), /失效/);
+    await assert.rejects(attempt, /未确认|未允许/);
+    assert.equal(writes, 1);
+    if (executor) assert.equal((await tasks.page()).items.length, 1);
+  }
 });

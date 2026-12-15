@@ -75,7 +75,7 @@ export class DingTalkReader {
     return this.serverBinary ?? prepareDwsRuntime(this.directory);
   }
 
-  protected async json(args: string[], write = false, readDenial?: (response: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> {
+  protected async json(args: string[], write = false, handledResponse?: (response: Record<string, unknown>) => boolean): Promise<Record<string, unknown>> {
     const env = await this.initialize();
     const binary = await this.runtime();
     const { stdout } = await execute(binary, [...args, '--format', 'json'], {
@@ -93,7 +93,7 @@ export class DingTalkReader {
         : undefined;
       const code = [serviceCode, nested?.subtype, nested?.type, response?.code]
         .find((value): value is string => typeof value === 'string' && /^[a-zA-Z0-9_.-]{1,64}$/.test(value));
-      if (response && readDenial?.(response)) return { stdout: JSON.stringify(response) };
+      if (response && handledResponse?.(response)) return { stdout: JSON.stringify(response) };
       if (write) throw new Error('钉钉写入回执未确认' + (code ? '（' + code + '）' : '') + '。请先在钉钉核对，避免重复提交。');
       const detail = errorDetail(response);
       if (expiredAuthorization(detail)) throw new Error(reauthorizationRequired);
@@ -104,7 +104,7 @@ export class DingTalkReader {
     });
 
     const response = parse(stdout);
-    if (!response || (!readDenial?.(response) && (response.ok === false || response.success === false))) {
+    if (!response || (!handledResponse?.(response) && (response.ok === false || response.success === false))) {
       const detail = errorDetail(response);
       if (!write && expiredAuthorization(detail)) throw new Error(reauthorizationRequired);
       if (!write && temporaryRead(detail)) throw new TemporaryDingTalkReadError('钉钉暂时无法连接，请稍后重试。');
@@ -205,9 +205,19 @@ export class DingTalkReader {
     return this.json(['auth', 'status', '--readonly']);
   }
 
-  executorTodos(profile: string) {
-    return this.json(['todo', '+get-my-tasks', '--status', 'false', '--role-types', 'executor',
+  pendingTodos(profile: string, role: 'executor' | 'creator' = 'executor') {
+    return this.json(['todo', '+get-my-tasks', '--status', 'false', '--role-types', role,
       '--all', '--max-pages', '40', '--profile', profile]);
+  }
+
+  async deleteTodo(profile: string, taskId: string) {
+    const denied = (reply: Record<string, unknown>) =>
+      /无权|没有权限|权限不足|不允许删除|forbidden|access[._ ]?denied|permission[._ ]?denied/i.test(errorDetail(reply));
+    const reply = await this.json(['todo', 'task', 'delete', '--task-id', taskId, '--yes', '--profile', profile], true, denied);
+    if (denied(reply)) return 'denied';
+    if (reply.success !== true || reply.result === false || object(reply.result)?.success === false ||
+        reply.ok === false || reply.data === false || reply._mock || reply.dry_run) return 'unknown';
+    return 'accepted';
   }
 
   todoDetail(profile: string, taskId: string) {

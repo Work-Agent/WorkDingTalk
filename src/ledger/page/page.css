@@ -760,6 +760,14 @@ body[data-view="note"] .note-box { margin-inline: auto; }
   .follow-up-row .oa-open { display: none; }
 }
 
+.native-manage { display: flex; align-items: center; padding-inline-end: 14px; }
+.native-manage + *, .today-list > .task + .native-manage { border-top: 1px solid var(--border); }
+.native-manage .task { flex: 1; min-width: 0; border: 0; background: transparent; }
+.native-manage .btn { flex: none; }
+.native-preview { display: grid; gap: 6px; margin-block: 14px; }
+.native-preview:empty { display: none; }
+.native-preview .muted { font-size: 12px; }
+.native-success { color: var(--ok); }
 .native-late { color: var(--warn); font-weight: 600; }
 .native-more { margin-inline-start: auto; }
 .native-detail { overflow-wrap: anywhere; }

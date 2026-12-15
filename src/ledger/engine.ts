@@ -590,12 +590,12 @@ async function readFlows(force = false): Promise<TodayFlows> {
   }
 }
 
-async function readNative(): Promise<NativeList> {
+async function readNative(forPage = false): Promise<NativeList> {
   const session = dws;
   const tasks = nativeTodos;
   if (session && tasks) {
     try {
-      const list = await withApprovalAccount(() => tasks.list());
+      const list = await withApprovalAccount(() => forPage ? tasks.page() : tasks.list());
       if (session === dws) return list;
     } catch (error) {
       if (needsDingTalkReauthorization(error)) expireSession(session);
@@ -1165,10 +1165,49 @@ const plugin = definePlugin({
       run: async () => {
         await checkConnection();
         const session = dws;
-        const result = await readNative();
+        const result = await readNative(true);
         if (session !== dws) throw new Error(connectionMessage);
         const account = session?.account;
         return { ...result, account: account ? [account.userName, account.corpName].filter(Boolean).join(' · ') : '' };
+      },
+    },
+    'ledger.prepareNativeTodoDelete': {
+      summary: '核对当前账号是否独自创建和参与此待办，供本人确认删除',
+      args: { key: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: async (input) => {
+        await checkConnection();
+        const session = dws;
+        const tasks = nativeTodos;
+        if (!session || !tasks) throw new Error(connectionMessage);
+        try {
+          const preview = await withApprovalAccount(() => tasks.prepareDelete(String(input.key)));
+          if (session !== dws) throw new Error(connectionMessage);
+          const account = [session.account.userName, session.account.corpName].filter(Boolean).join(' · ');
+          return { ...preview, account };
+        } catch (error) {
+          if (needsDingTalkReauthorization(error)) expireSession(session);
+          throw error;
+        }
+      },
+    },
+    'ledger.confirmNativeTodoDelete': {
+      summary: '本人在原生待办页确认后，从钉钉删除单条待办并回查',
+      args: { key: { type: 'string', required: true }, confirmationSecret: { type: 'string', required: true } },
+      expose: { agent: false },
+      run: async (input) => {
+        await checkConnection();
+        const session = dws;
+        const tasks = nativeTodos;
+        if (!session || !tasks) throw new Error(connectionMessage);
+        try {
+          return await withApprovalAccount(() => tasks.confirmDelete(String(input.key), String(input.confirmationSecret)), true);
+        } catch (error) {
+          if (needsDingTalkReauthorization(error)) expireSession(session);
+          throw error;
+        } finally {
+          if (session === dws) scope?.events.emit('nativeTodosChanged');
+        }
       },
     },
     'ledger.openNativeTodo': {

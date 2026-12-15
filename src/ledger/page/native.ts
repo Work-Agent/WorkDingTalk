@@ -1,6 +1,6 @@
 import { overviewRef, todosRef } from '../../approval.js';
 import { categories, categoryLabels, deadline } from '../todo-groups.js';
-import type { NativeList, NativeTodo } from '../native-todos.js';
+import type { DeletePreview, NativeList, NativeTodo } from '../native-todos.js';
 
 export function esc(value: unknown): string {
   return String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
@@ -26,12 +26,16 @@ export function dueLabel(dueAt: number, now: number) {
 export function nativeRows(rows: NativeTodo[], now: number) {
   return '<div class="today-list">' + rows.map(row => {
     const label = categoryLabels[row.category];
-    return `<button class="task oa-row" type="button" data-native="${esc(row.key)}">
+    const open = `<button class="task oa-row" type="button" data-native="${esc(row.key)}">
       <span class="body"><span class="task-title">${esc(row.title)}</span>
       <span class="task-meta"><span>${esc(label)}</span>
       ${row.dueAt ? dueLabel(row.dueAt, now) : '<span>未设截止时间</span>'}</span></span>
       <span class="oa-open">${row.canOpen ? '查看原单' : '查看详情'} ›</span>
     </button>`;
+    if (!row.canDelete) return open;
+    return `<div class="native-manage">${open}
+      <button type="button" class="btn small danger" data-native-delete="${esc(row.key)}"
+        aria-label="删除待办：${esc(row.title)}">删除</button></div>`;
   }).join('') + '</div>';
 }
 
@@ -66,6 +70,68 @@ export function showNativeDetail(key: string, title: string, description: string
   dialog.addEventListener('close', () => dialog.remove());
   document.body.append(dialog);
   dialog.showModal();
+}
+
+export async function confirmNativeDelete(key: string,
+  call: <T>(action: string, input: unknown) => Promise<T>, reload: () => void) {
+  const dialog = document.createElement('dialog');
+  dialog.className = 'review-dialog native-delete';
+  dialog.setAttribute('aria-label', '从钉钉删除待办');
+  dialog.innerHTML = `<h2>从钉钉删除待办？</h2>
+    <div class="native-preview"></div>
+    <p class="review-error" role="status">正在核对创建人、执行人和参与人…</p>
+    <div class="review-controls">
+      <button class="btn" type="button" autofocus>取消</button>
+      <button class="btn danger" type="button" disabled>确认删除</button>
+    </div>`;
+  const cancel = dialog.querySelector<HTMLButtonElement>('button')!;
+  const confirm = dialog.querySelector<HTMLButtonElement>('.danger')!;
+  const status = dialog.querySelector<HTMLElement>('[role=status]')!;
+  cancel.onclick = () => dialog.close();
+  dialog.oncancel = event => { if (cancel.disabled) event.preventDefault(); };
+  dialog.onclose = () => dialog.remove();
+  document.body.append(dialog);
+  dialog.showModal();
+  function finish(message: string, success = false) {
+    if (!dialog.open) return;
+    status.textContent = message;
+    if (success) status.className = 'native-success';
+    dialog.removeAttribute('aria-busy');
+    confirm.remove();
+    cancel.disabled = false;
+    cancel.textContent = '关闭';
+    cancel.focus();
+    reload();
+  }
+  dialog.setAttribute('aria-busy', 'true');
+  try {
+    const item = await call<DeletePreview>('prepareNativeTodoDelete', { key });
+    if (!dialog.open) return;
+    dialog.querySelector('.native-preview')!.innerHTML = `<strong>${esc(item.title)}</strong>
+      <p class="muted">${esc(item.account)}</p>
+      <p class="muted">${item.createdAt ? '创建于 ' + dateTime.format(item.createdAt) + ' · ' : ''}
+      ${item.dueAt ? dueLabel(item.dueAt, Date.now()) : '未设截止时间'}</p>
+      <p>这条待办将从钉钉删除，无法在 Titan 恢复。相关审批、报销或考勤仍需在原系统办理。</p>`;
+    dialog.removeAttribute('aria-busy');
+    status.textContent = '';
+    confirm.disabled = false;
+    confirm.onclick = async () => {
+      if (confirm.disabled) return;
+      cancel.disabled = confirm.disabled = true;
+      dialog.setAttribute('aria-busy', 'true');
+      status.textContent = '正在删除并回查钉钉…';
+      try {
+        const result = await call<{ deleted: boolean }>('confirmNativeTodoDelete',
+          { key, confirmationSecret: item.confirmationSecret });
+        if (result.deleted !== true) throw new Error('删除结果未确认，请先在钉钉核对。');
+        finish('已从钉钉删除此待办。', true);
+      } catch (error) {
+        finish(error instanceof Error ? error.message : '删除结果未确认，请先在钉钉核对。');
+      }
+    };
+  } catch (error) {
+    finish(error instanceof Error ? error.message : '无法核实待办，请刷新重试。');
+  }
 }
 
 export function nativeView(preset: string) {
@@ -114,7 +180,7 @@ export function nativeView(preset: string) {
       data-filter="${esc(key)}" aria-pressed="${filter === key}">${esc(key)}<span class="count">${matches(key).length}</span></button>`).join('');
     chips.innerHTML = `<button class="chip account" type="button" data-oa="${overviewRef}">${esc(data.account || '管理钉钉账号')}</button>`;
     subtitle.textContent = '仅显示当前组织由我执行的未完成任务 · 上海时间 · ' +
-      '请在原系统办理，完成后刷新核对';
+      '仅本人创建且无其他参与人的待办可尝试删除';
     const results = matches(filter);
     list.innerHTML = (data.warning ? `<p class="oa-warning" role="status">${esc(data.warning)}</p>` : '') +
       (results.length ? nativeRows(results, now) : data.warning ? '' :
