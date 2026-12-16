@@ -1,5 +1,5 @@
 /**
- * 日清：把邮件、钉钉 @我、钉钉日程汇成一天的清单。
+ * 日清：把邮件、钉钉日程和钉钉待办汇成一天的清单。
  *
  * 页面「今日」页签、助手命令 `ledger.today`、钉钉早报共用同一份结构，
  * 保证三处看到的是同一天、同一批任务。
@@ -7,12 +7,13 @@
 import { longestFlowWait, timingDay, type ApprovalOverview, type ApprovalTimingRow } from '../overview-contract.js';
 import { todoCounts } from './todo-groups.js';
 import type { NativeList } from './native-todos.js';
-import type { TaskRow } from './types.ts';
+import type { TaskRow, TaskSource } from './types.ts';
 
 export interface BriefTask {
   id: string;
   title: string;
   typeLabel: string;
+  sourceType: TaskSource;
   sourceName: string;
   status: string;
   dueAt: string | null;
@@ -22,7 +23,7 @@ export interface BriefTask {
   summary: string;
 }
 
-export type TodayApproval = { dueAt?: number; ref: string; title: string; detail: string };
+export type TodayApproval = { dueAt?: number; submittedAt?: number; template?: string; ref: string; title: string; detail: string };
 export type TodayFlows = { pending: TodayApproval[]; followUp: TodayApproval[]; warning: string };
 
 const reminderDate = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour:'2-digit', minute:'2-digit' });
@@ -40,7 +41,8 @@ export function todayFlows(data: ApprovalOverview): TodayFlows {
       .filter(Boolean).join(' · ');
     const last = row.lastReminder;
     const reminder = last ? '本机催办 ' + reminderDate.format(last.at) + (last.accepted ? ' 已受理' : ' 待核对') : '';
-    return { ref: row.ref, title: row.subject || row.title, detail: [detail, reminder].filter(Boolean).join(' · ') };
+    return { ref: row.ref, title: row.subject || row.title, detail: [detail, reminder].filter(Boolean).join(' · '),
+      submittedAt: row.progress?.submittedAt ?? row.submittedAt, template: row.template };
   }
   const warning = [
     !data.pending ? '待审批读取失败' : data.pending.partial ? '待审批只读取了部分记录' : '',
@@ -76,7 +78,6 @@ export interface Brief {
   day: string;
   generatedAt: string;
   meetings: BriefTask[];
-  mentions: BriefTask[];
   tasks: BriefTask[];
   overdue: BriefTask[];
   done: BriefTask[];
@@ -84,7 +85,6 @@ export interface Brief {
     open: number;
     doing: number;
     meetings: number;
-    mentions: number;
     doneToday: number;
   };
 }
@@ -104,6 +104,7 @@ function toBriefTask(task: TaskRow): BriefTask {
     id: task.id,
     title: task.title,
     typeLabel: task.typeLabel,
+    sourceType: task.sourceType,
     sourceName: task.sourceName,
     status: task.status,
     dueAt: task.dueAt,
@@ -137,15 +138,6 @@ export function buildBrief(tasks: TaskRow[], now: Date = new Date()): Brief {
     )
     .sort((a, b) => time(a.dueAt) - time(b.dueAt));
 
-  const mentions = active
-    .filter(
-      (task) =>
-        task.sourceType === 'dingtalk' &&
-        task.taskType === 'MENTION' &&
-        (!task.receivedAt || time(task.receivedAt) >= dayStart),
-    )
-    .sort((a, b) => time(b.receivedAt) - time(a.receivedAt));
-
   const overdue = active
     .filter(
       (task) =>
@@ -177,7 +169,6 @@ export function buildBrief(tasks: TaskRow[], now: Date = new Date()): Brief {
     day: dayLabel(now),
     generatedAt: now.toISOString(),
     meetings: meetings.map(toBriefTask),
-    mentions: mentions.map(toBriefTask),
     tasks: tasksToday.map(toBriefTask),
     overdue: overdue.map(toBriefTask),
     done: done.map(toBriefTask),
@@ -185,7 +176,6 @@ export function buildBrief(tasks: TaskRow[], now: Date = new Date()): Brief {
       open: active.length,
       doing: tasks.filter((task) => task.status === 'doing').length,
       meetings: meetings.length,
-      mentions: mentions.length,
       doneToday: done.length,
     },
   };
@@ -209,7 +199,7 @@ export function briefMarkdown(brief: Brief): string {
   const lines: string[] = [
     `## 今日日清 · ${brief.day}`,
     '',
-    `日程 ${brief.meetings.length} · @我 ${brief.mentions.length} · ` +
+    `日程 ${brief.meetings.length} · ` +
       `待办 ${brief.tasks.length} · 逾期 ${brief.overdue.length} · ` +
       `已完成 ${brief.done.length}`,
   ];
@@ -229,13 +219,6 @@ export function briefMarkdown(brief: Brief): string {
   push(
     `日程（${brief.meetings.length}）`,
     brief.meetings.map((task) => `${hhmm(task.dueAt)} ${task.title}`),
-  );
-  push(
-    `@我未回（${brief.mentions.length}）`,
-    brief.mentions.map(
-      (task) =>
-        `${task.fromName || '钉钉'}${task.channel ? ` · ${task.channel}` : ''}：${task.title}`,
-    ),
   );
   push(
     `待办（${brief.tasks.length}）`,

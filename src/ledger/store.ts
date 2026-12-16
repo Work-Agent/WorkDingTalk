@@ -175,7 +175,7 @@ export class LedgerStore {
   }
 
   private metaKey(key: string) {
-    return /^(listener|calendar|brief|notify|attendee|soon:|detected:)/.test(key)
+    return /^(calendar|brief|notify|attendee|soon:|detected:)/.test(key)
       ? JSON.stringify([this.profile, key]) : key;
   }
 
