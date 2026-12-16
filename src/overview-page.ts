@@ -1,12 +1,13 @@
 import { copiedRef, overviewRef, pendingRef, relatedRef, submittedRef } from './approval.js';
 import { applicationPrefix } from './application-contract.js';
+import { displayTimeZone } from './display-time.js';
 import { button, call, node, openResource, showDingTalkReauthorization, showList } from './live-page.js';
 import { flowElapsed, longestFlowWait, overviewRecordsRef, overviewRecordsView, relatedFlowQueue, timingDay,
   type ApprovalDurations, type OverviewPeriod, type ApprovalOverview, type ApprovalProgress, type ApprovalTimingRow, type FlowRole,
   type OverviewRecords } from './overview-contract.js';
 
 const localDate = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  timeZone: displayTimeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 const overviewRefreshAfter = 60_000;
 const newPendingWindow = 60 * 60_000;

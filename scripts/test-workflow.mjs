@@ -8,6 +8,9 @@ import { setImmediate } from 'node:timers/promises';
 import { runInNewContext } from 'node:vm';
 import { build } from 'esbuild';
 
+// 显示与「今日」判断取本机时区；测试固定在北京时间环境，确保各平台结果一致。
+process.env.TZ = 'Asia/Shanghai';
+
 const directory = await mkdtemp(join(tmpdir(), 'dingtalk-oa-workflow-'));
 after(() => rm(directory, { recursive: true, force: true }));
 const outfile = join(directory, 'workflow.mjs');
@@ -3399,7 +3402,7 @@ test('wrong OAuth identity is rejected before any employee read and temporary gr
   assert.equal(revoked.length, 2);
 });
 
-test('today and home count verified tasks once per document, with exclusive Shanghai deadline filters', async () => {
+test('today and home count verified tasks once per document, with exclusive local-timezone deadline filters', async () => {
   const bundle = join(directory, 'today-todos.mjs');
   await build({ stdin: { contents: `export { NativeTodos } from './src/ledger/native-todos.ts';
     export { todoCounts } from './src/ledger/todo-groups.ts';

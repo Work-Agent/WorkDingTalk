@@ -4,6 +4,7 @@
  * 页面「今日」页签、助手命令 `ledger.today`、钉钉早报共用同一份结构，
  * 保证三处看到的是同一天、同一批任务。
  */
+import { displayTimeZone } from '../display-time.js';
 import { longestFlowWait, timingDay, type ApprovalOverview, type ApprovalTimingRow } from '../overview-contract.js';
 import { todoCounts } from './todo-groups.js';
 import type { NativeList } from './native-todos.js';
@@ -25,7 +26,7 @@ export interface BriefTask {
 export type TodayApproval = { dueAt?: number; ref: string; title: string; detail: string };
 export type TodayFlows = { pending: TodayApproval[]; followUp: TodayApproval[]; warning: string };
 
-const reminderDate = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour:'2-digit', minute:'2-digit' });
+const reminderDate = new Intl.DateTimeFormat('zh-CN', { timeZone: displayTimeZone, month: 'numeric', day: 'numeric', hour:'2-digit', minute:'2-digit' });
 
 export function todayFlows(data: ApprovalOverview): TodayFlows {
   const pending = data.pending?.rows ?? [];

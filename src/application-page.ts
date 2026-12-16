@@ -1,6 +1,7 @@
 import { applicationPrefix, attendanceUnit, blockingFields, nativeFields, nativeHint, maxTripLegs, type ApplicationChoice, type ApplicationDraft, type ApplicationForm, type ApplicationField, type ApplicationOption, type ApplicationTemplate,
   type ApplicationValue, type ApplicationValues, type AttendanceReview, type AttendanceUnit, type GooutSuite, type LeaveOption, type OvertimePreview, type OvertimeUnit } from './application-contract.js';
 import { submittedRef } from './approval.js';
+import { displayTimeZone } from './display-time.js';
 import type { FileField } from './application-files.js';
 import { tripTimingReminders } from './application-trip-reminders.js';
 import { button, call, node, openResource } from './live-page.js';
@@ -27,7 +28,7 @@ function label(name: string, control: HTMLElement, required = false): HTMLLabelE
 }
 
 function choiceTime(createdAt?: number) {
-  return createdAt ? new Date(createdAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' · ' : '';
+  return createdAt ? new Date(createdAt).toLocaleString('zh-CN', { timeZone: displayTimeZone, hour12: false }) + ' · ' : '';
 }
 
 function searchable(name: string, input: HTMLInputElement, required: boolean, type: 'person' | 'related', multiple = false) {
