@@ -1470,3 +1470,63 @@ body {
 .today-list .task-title {
   font-weight: 500;
 }
+
+.today-empty {
+  margin-top: 22px;
+  padding: 38px 24px;
+  text-align: center;
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  background: linear-gradient(180deg, #ffffff 0%, #f7f9ff 100%);
+}
+.today-empty-icon {
+  display: inline-grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  margin-bottom: 12px;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 20px;
+  font-weight: 700;
+}
+.today-empty h3 {
+  margin: 0 0 8px;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text);
+}
+.today-empty-desc {
+  margin: 0 auto 16px;
+  max-width: 460px;
+  color: var(--text-2);
+  font-size: 13px;
+  line-height: 1.7;
+}
+.today-empty-tips {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 0 0 20px;
+  padding: 14px 18px;
+  text-align: left;
+  list-style: none;
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--text-3);
+  font-size: 12px;
+  line-height: 1.6;
+}
+.today-empty-tips li::before {
+  content: '·';
+  margin-right: 8px;
+  color: var(--accent);
+  font-weight: 700;
+}
+.today-empty-actions {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}

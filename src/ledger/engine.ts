@@ -23,7 +23,7 @@ import { onAccountTransition, reader, withApprovalAccount } from '../live-engine
 import { needsDingTalkReauthorization, reauthorizationRequired } from '../dingtalk-read-status.js';
 import { activeOverview } from '../live-approval-engine.js';
 import { briefMarkdown, buildBrief, mergeToday, todayFlows, type TodayFlows } from './brief.ts';
-import { createClassifier } from './classifier.ts';
+import { createClassifier, filterTasksForRole, inferRoleType } from './classifier.ts';
 import { ingestCalendar } from './dingtalk-source.ts';
 import { DwsClient, parseJsonOutput } from './dws.ts';
 import { todoCounts } from './todo-groups.js';
@@ -55,6 +55,7 @@ import {
   toIso,
   WRITABLE_SETTING_KEYS,
   type LedgerConfig,
+  type RoleType,
   type SyncResult,
   type TaskKind,
   type TaskRow,
@@ -80,9 +81,9 @@ let generation = 0;
 let connectionMessage = '正在检查钉钉连接';
 let connecting: Promise<void> | undefined;
 let calendarRequest: Promise<CalendarSyncResult> | undefined;
-let sendingBrief = false;
 let switchingAccount = false;
 let expiredProfile: string | undefined;
+let currentRoleType: RoleType = 'general';
 const sendingReminders = new Set<string>();
 
 let noteRefreshing = false;
@@ -99,7 +100,10 @@ async function refreshNote(force = false): Promise<void> {
   try {
     const dateKey = localDateKey();
     const notesDir = join(active.dataDir, 'notes');
-    const tasks = store.list({});
+    const tasks = filterTasksForRole(
+      store.list({}),
+      currentRoleType,
+    );
     const markdown = buildNote(
       tasks,
       dateKey,
@@ -134,7 +138,17 @@ function configOf(ctx: PluginContext): LedgerConfig {
 }
 
 function buildClassifier(config: LedgerConfig) {
-  return createClassifier({ labels: config.labels });
+  return createClassifier({ labels: config.labels, roleType: currentRoleType });
+}
+
+function visibleTasksOf(ledger: ReturnType<typeof requireStore>, config: LedgerConfig) {
+  return filterTasksForRole(ledger.list({ status: 'all', limit: 500 }), currentRoleType);
+}
+
+function visibleCountsOf(tasks: readonly { status: string }[]): Record<string, number> {
+  const counts: Record<string, number> = { open: 0, doing: 0, done: 0, ignored: 0, total: tasks.length };
+  for (const task of tasks) counts[task.status] = (counts[task.status] ?? 0) + 1;
+  return counts;
 }
 
 function labelOrBuiltin(config: LedgerConfig, taskType: string): string {
@@ -307,111 +321,16 @@ async function sendSoon(active: PluginScope, task: TaskRow): Promise<void> {
   if (result.ok) store?.setMeta(marker, task.dueAt);
 }
 
-/** 仅在当前账号开启后给其他参会人排提醒。 */
+/** 已停用参会人通知，仅保留本人会议提醒。 */
+function scheduleAttendees(_active: PluginScope, _task: TaskRow): void {}
 
-function scheduleAttendees(active: PluginScope, task: TaskRow): void {
-  const config = resolveConfig(rawSettingsFromScope(active), dws?.account.profile);
-  if (!config.attendeeNotifyEnabled) return;
-  if (!task.eventId || !task.dueAt) return;
-  const start = Date.parse(task.dueAt);
-  if (Number.isNaN(start) || start <= Date.now()) return;
-  const key = `${task.id}:${task.dueAt}`;
-  if (attendeeTimers.has(key)) return;
-  const notifyAt = start - config.attendeeNotifyMinutes * 60_000;
-  if (notifyAt <= Date.now()) {
-    void sendReminder(active, task, 'attendees');
-    return;
-  }
-  const handle = setTimeout(
-    () => {
-      attendeeTimers.delete(key);
-      void sendReminder(active, task, 'attendees');
-    },
-    Math.min(notifyAt - Date.now(), 2 ** 31 - 1),
-  );
-  handle.unref?.();
-  attendeeTimers.set(key, handle);
-}
+/** 已停用参会人通知。 */
+async function sendAttendees(
+  _active: PluginScope,
+  _task: TaskRow,
+): Promise<void> {}
 
-/** 给其他参会人发工作通知或创建待办：排除发起人和本人。 */
-async function sendAttendees(active: PluginScope, task: TaskRow): Promise<void> {
-  if (!dws || !task.eventId || !task.dueAt) return;
-  const config = resolveConfig(rawSettingsFromScope(active), dws?.account.profile);
-  if (!config.attendeeNotifyEnabled) return;
-  const start = Date.parse(task.dueAt);
-  if (Number.isNaN(start) || start <= Date.now()) return;
-  const marker = `attendees:${task.id}`;
-  if (store?.meta(marker) === task.dueAt) return;
-  const client = dws;
-  const list = await client.attendees(task.eventId);
-  if (client !== dws) return;
-  if (!list.ok) {
-    if (list.error === reauthorizationRequired) expireSession(client);
-    store?.setMeta('attendeeLastError', list.error ?? '读取参会人失败');
-    active.log.warn(`[attendee] ${task.id} 读取参会人失败：${list.error ?? '未知错误'}`);
-    return;
-  }
-  const organizer = await client.eventOrganizer(task.eventId);
-  if (client !== dws || !organizer || (!organizer.self && !organizer.userId && !organizer.name)) return;
-  const doneMarker = (id: string) => `attendeeTodo:${task.eventId}:${id}:${start}`;
-  const seen = new Set<string>();
-  const recipients = list.list.filter((attendee) => {
-    if (seen.has(attendee.userId) || store?.meta(doneMarker(attendee.userId)) === '1') return false;
-    seen.add(attendee.userId);
-    if (/^(declined|refused)$/i.test(attendee.status)) {
-      return false;
-    }
-    // 本人走个人提醒，参会人通知只发给其他人。
-    if (attendee.self || attendee.userId === client.account.profile.split(':')[1]) return false;
-    if (organizer?.userId && attendee.userId === organizer.userId) return false;
-    if (organizer?.name && attendee.name === organizer.name) return false;
-    return true;
-  });
-  if (recipients.length === 0) {
-    store?.setMeta(marker, task.dueAt);
-    return;
-  }
-  const minutes = Math.max(0, Math.round((start - Date.now()) / 60_000));
-  const title = meetingReminderTitle(task);
-  const stillActive = () => client === dws && Date.now() < start &&
-    resolveConfig(rawSettingsFromScope(active), client.account.profile).attendeeNotifyEnabled;
-  const work = await tryWorkNotice(
-    active,
-    client,
-    recipients.map((item) => item.userId),
-    {
-      title,
-      text: meetingReminderMarkdown(task, { leadMinutes: minutes }),
-      button: meetingCardButton(task) ?? undefined,
-    },
-    stillActive,
-  );
-  if (client !== dws) return;
-  let failed = 0;
-  let sent = 0;
-  for (const attendee of recipients) {
-    if (!work?.ok && !stillActive()) return;
-    const result = work?.ok ? work : await client.createTodo(attendee.userId, title, task.dueAt);
-    if (client !== dws) return;
-    if (result.error === reauthorizationRequired) { expireSession(client); return; }
-    if (result.ok) {
-      store?.setMeta(doneMarker(attendee.userId), '1');
-      sent += 1;
-    } else {
-      failed += 1;
-      store?.setMeta('attendeeLastError', result.error ?? '发送失败');
-      active.log.warn(
-        `[attendee] 通知 ${attendee.name || attendee.userId} 失败：${result.error ?? '未知错误'}`,
-      );
-    }
-  }
-  if (sent > 0) store?.setMeta('attendeeLastOkAt', new Date().toISOString());
-  if (failed === 0) {
-    store?.setMeta(marker, task.dueAt);
-    store?.setMeta('attendeeLastError', '');
-  }
-  active.log.info(`[attendee] ${task.id} 会前通知：成功 ${sent}，失败 ${failed}`);
-}
+
 
 /** 重建全部提醒：激活、同步、改设置、改状态后调用。 */
 function scheduleReminders(): void {
@@ -454,8 +373,46 @@ function disconnect() {
   connecting = undefined;
   dws = null;
   nativeTodos = undefined;
+  currentRoleType = 'general';
   store?.selectProfile(null);
   connectionMessage = '正在切换钉钉账号';
+}
+
+/** 按当前登录人（钉钉通讯录姓名对应的岗位/部门）自动决定工作台岗位。 */
+async function loadCurrentRole(client: DwsClient): Promise<void> {
+  const profile = client.account.profile;
+  const userId = profile.split(':')[1] ?? '';
+  let role: RoleType = 'general';
+  try {
+    if (userId) {
+      const response = await client.contact([userId]);
+      const rows = Array.isArray(response?.result) ? response.result : [];
+      let title = '';
+      const departments: string[] = [];
+      for (const raw of rows) {
+        const row = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+        const model = row.orgEmployeeModel && typeof row.orgEmployeeModel === 'object'
+          ? (row.orgEmployeeModel as Record<string, unknown>)
+          : row;
+        if (!title && typeof model.orgTitle === 'string') title = model.orgTitle;
+        if (Array.isArray(model.depts)) {
+          for (const dept of model.depts) {
+            if (!dept || typeof dept !== 'object') continue;
+            const entry = dept as Record<string, unknown>;
+            for (const key of ['deptName', 'deptPathName']) {
+              if (typeof entry[key] === 'string' && entry[key]) departments.push(entry[key] as string);
+            }
+          }
+        }
+      }
+      role = inferRoleType({ title, departments });
+    }
+  } catch {
+    role = 'general';
+  }
+  if (dws === client) {
+    currentRoleType = role;
+  }
 }
 
 async function connect(active: PluginScope, version: number) {
@@ -474,14 +431,16 @@ async function connect(active: PluginScope, version: number) {
     const session = dws;
     nativeTodos = new NativeTodos(oa, session.account.profile, () => session === dws);
     store?.selectProfile(state.profile.profile);
+    await loadCurrentRole(session);
+    if (version !== generation) return;
     connectionMessage = '已连接';
     startSources(active);
     scheduleReminders();
     if (resolveConfig(rawSettingsFromScope(active)).dingtalkCalendar) {
       void refreshCalendar(active).then(() => {
-        if (version === generation) void maybeSendBrief(active);
+        if (version !== generation) return;
       });
-    } else void maybeSendBrief(active);
+    }
   } catch (error) {
     if (version !== generation) return;
     stopCalendar();
@@ -505,6 +464,7 @@ function expireSession(client: DwsClient) {
   calendarRequest = undefined;
   dws = null;
   nativeTodos = undefined;
+  currentRoleType = 'general';
   store?.selectProfile(null);
   connectionMessage = reauthorizationRequired;
   activeOverview().invalidate();
@@ -695,58 +655,17 @@ function scheduleCalendar(active: PluginScope): void {
   calendarTimer.unref?.();
 }
 
-/** 早报：到点后发一次（当天已有记录则跳过）。 */
+/** 已停用每日日清消息推送，仅保留会议提醒。 */
 async function maybeSendBrief(
-  active: PluginScope,
-  force = false,
+  _active: PluginScope,
+  _force = false,
 ): Promise<boolean> {
-  const ledger = requireStore();
-  const config = resolveConfig(rawSettingsFromScope(active), dws?.account.profile);
-  if (!force && !config.briefEnabled) return false;
-  const now = new Date();
-  const day = localDateKey(now);
-  if (!force && ledger.meta('briefDate') === day) return false;
-  const hhmm = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
-  if (!force && hhmm < config.briefTime) return false;
-  const client = dws;
-  if (!client || sendingBrief) return false;
-  sendingBrief = true;
-  try {
-    const flows = await readFlows();
-    if (client !== dws) return false;
-    if (flows.warning) {
-      await checkConnection();
-      if (client !== dws) return false;
-    }
-    const brief = buildBrief(ledger.list({ status: 'all', limit: 500 }), now);
-    brief.flows = flows;
-    const result = await notify(active, {
-      title: `今日日清 · ${brief.day}`,
-      text: briefMarkdown(brief),
-    });
-    if (client !== dws) return false;
-    ledger.setMeta('briefDate', day);
-    ledger.setMeta('briefLastAt', now.toISOString());
-    ledger.setMeta('briefLastOk', result.ok ? '1' : (result.error ?? '0'));
-    active.events.emit('brief', { day, sent: result.ok });
-    return result.ok;
-  } finally {
-    sendingBrief = false;
-  }
-}
-
-function scheduleBrief(active: PluginScope): void {
-  stopBrief();
-  briefTimer = setInterval(() => {
-    void maybeSendBrief(active);
-  }, 60_000);
-  briefTimer.unref?.();
+  return false;
 }
 
 function startSources(active: PluginScope): void {
   if (!dws) return;
   scheduleCalendar(active);
-  scheduleBrief(active);
 }
 
 /* ---------- 同步与状态 ---------- */
@@ -909,8 +828,9 @@ const plugin = definePlugin({
         if (kind && !['all', 'meeting', 'todo'].includes(kind)) {
           throw new Error(`未知类型：${kind}`);
         }
-        return {
-          tasks: ledger.list({
+        const config = configOf(ctx);
+        const tasks = filterTasksForRole(
+          ledger.list({
             status:
               status && status !== 'all' ? (status as TaskStatus) : undefined,
             taskType: taskType && taskType !== 'all' ? taskType : undefined,
@@ -920,7 +840,11 @@ const plugin = definePlugin({
             query: asString(input.q),
             limit: Math.min(200, Math.max(1, asNumber(input.limit, 50))),
           }),
-          counts: ledger.counts(),
+          currentRoleType,
+        );
+        return {
+          tasks,
+          counts: visibleCountsOf(visibleTasksOf(ledger, config)),
           lastSyncAt: ledger.meta('lastSyncAt'),
         };
       },
@@ -1139,7 +1063,8 @@ const plugin = definePlugin({
         const version = generation;
         const sources = input.localOnly === true ? undefined : await todaySources();
         if (version !== generation) throw new Error('钉钉账号已切换，请刷新');
-        const brief = buildBrief(requireStore().list({ status: 'all', limit: 500 }));
+        const config = configOf(ctx);
+        const brief = buildBrief(visibleTasksOf(requireStore(), config));
         if (sources) Object.assign(brief, sources);
         // 首页显示手动便签，复制清单和钉钉推送只使用工作清单。
         const notes = input.localOnly === true && scope
@@ -1148,16 +1073,10 @@ const plugin = definePlugin({
       },
     },
     'ledger.brief.send': {
-      summary: '立刻把今天的日清发到自己钉钉',
+      summary: '每日日清消息推送已停用',
       args: {},
       expose: { agent: false },
-      run: async () => {
-        const active = scope;
-        if (!active) throw new Error('插件尚未激活');
-        await checkConnection();
-        const ok = await maybeSendBrief(active, true);
-        return { sent: ok };
-      },
+      run: async () => ({ sent: false }),
     },
     'ledger.dws.status': {
       summary: '查看钉钉运行时/授权/监听/日程状态',
@@ -1207,7 +1126,7 @@ const plugin = definePlugin({
       summary: '往今天的便签里手动加一条（只写便签，不进任务库）',
       args: { text: { type: 'string' } },
       expose: { agent: true },
-      run: async (input) => {
+      run: async (input, ctx) => {
         const active = scope;
         if (!active) throw new Error('插件尚未激活');
         const text = asString(input.text).trim();
@@ -1217,7 +1136,7 @@ const plugin = definePlugin({
         const path = join(notesDir, `${dateKey}.md`);
         const markdown = existsSync(path)
           ? readFileSync(path, 'utf8')
-          : buildNote(requireStore().list({}), dateKey, [], []);
+          : buildNote(visibleTasksOf(requireStore(), configOf(ctx)), dateKey, [], []);
         writeNote(notesDir, dateKey, addManualItem(markdown, text));
         return { date: dateKey, path };
       },
@@ -1305,7 +1224,7 @@ const plugin = definePlugin({
           running,
           lastSyncAt: ledger.meta('lastSyncAt'),
           lastSyncResult: ledger.meta('lastSyncResult'),
-          counts: ledger.counts(),
+          counts: visibleCountsOf(visibleTasksOf(ledger, config)),
           email,
           dingtalk,
           notify: {

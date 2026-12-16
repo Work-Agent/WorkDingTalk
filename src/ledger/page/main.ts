@@ -7,7 +7,7 @@
 
 import { reauthorizationRequired } from '../../dingtalk-read-status.js';
 import type { ManualItem } from '../note.js';
-import type { TodayFlows } from '../brief.js';
+import type { BriefTask, TodayApproval, TodayFlows } from '../brief.js';
 import { reviewDialog } from '../../review-dialog.js';
 import type { NativeList } from '../native-todos.js';
 import { categoryLabels, totalTodos } from '../todo-groups.js';
@@ -283,21 +283,33 @@ function renderViews(): void {
   const open = (counts.open ?? 0) + (counts.doing ?? 0);
   const done = (counts.done ?? 0) + (counts.ignored ?? 0);
   const brief = state.brief;
+  const now = Date.now();
+  const weekAgo = now - RECENT_WINDOW_MS;
   const todayTasks = new Set(
     [
       ...(brief?.meetings ?? []),
       ...(brief?.tasks ?? []),
       ...(brief?.overdue ?? []),
-    ].map((task) => task.id),
+    ]
+      .filter((task) => isRecentEmail(task, now))
+      .map((task) => task.id),
   );
+  const todayFlows = [
+    ...(brief?.flows?.pending ?? []),
+    ...(brief?.flows?.followUp ?? []),
+  ].filter(
+    (row) => isHighValueApproval(row) && (row.submittedAt === undefined || row.submittedAt >= weekAgo),
+  ).length;
+  const todayNative = (brief?.native?.items ?? []).filter(
+    (item) => isHighValueNative(item) && isRecentTimestamp(item.createdAt, now),
+  ).length;
   const bucket: Record<View, number> = {
     today:
       todayTasks.size +
-      (brief?.native?.items.length ?? 0) +
+      todayNative +
       state.notes.filter((item) => !item.done).length +
-      (state.brief?.flows?.pending.length ?? 0) +
-      (state.brief?.flows?.followUp.length ?? 0),
-    inbox: open,
+      todayFlows,
+    inbox: state.tasks.filter((task) => isInboxTaskVisible(task, now)).length,
     meetings: openMeetings().length,
     done,
     settings: 0,
@@ -456,89 +468,44 @@ function dueText(due: number | null, now: number): string {
   return fmtShort(new Date(due).toISOString());
 }
 
+const FOCUS_WINDOW_MS = 3 * DAY_MS;
+const RECENT_WINDOW_MS = 5 * DAY_MS;
+const LOW_VALUE_EVENT = /补卡|请假|打卡|考勤|忘记打卡|忘打卡/;
+
+function isRecentTimestamp(value: number | undefined | null, now: number, windowMs = RECENT_WINDOW_MS): boolean {
+  return typeof value === 'number' && value >= now - windowMs;
+}
+
+function isRecentEmail(task: BriefTask, now: number): boolean {
+  if (task.sourceType !== 'email') return true;
+  const received = task.receivedAt ? Date.parse(task.receivedAt) : Number.NaN;
+  return !Number.isNaN(received) && received >= now - RECENT_WINDOW_MS;
+}
+
+function isHighValueApproval(row: TodayApproval): boolean {
+  return !LOW_VALUE_EVENT.test(`${row.title} ${row.detail} ${row.template ?? ''}`);
+}
+
+function isHighValueNative(item: NonNullable<Brief['native']>['items'][number]): boolean {
+  return (item.category === 'approval' || item.category === 'finance') && !LOW_VALUE_EVENT.test(item.title);
+}
+
 function buildFocus(brief: Brief, now: number): FocusItem[] {
   const items: FocusItem[] = [];
   const todayEnd = dayStartMs(now) + DAY_MS;
-  const addOverdue = (due: number) => Math.floor((now - due) / DAY_MS);
-  for (const row of brief.flows?.pending ?? []) {
-    const due = row.dueAt ?? null;
-    if (due !== null && due < now) {
-      const days = addOverdue(due);
-      if (days > OLD_OVERDUE_DAYS) continue;
-      items.push({
-        key: `a:${row.ref}`,
-        source: '钉钉审批',
-        tone: 'orange',
-        title: row.title,
-        meta: row.detail,
-        due: overdueText(due, now),
-        late: true,
-        reason: `已逾期 ${Math.max(1, days)} 天，等待你的审批`,
-        action: '去审批',
-        attr: `data-oa="${esc(row.ref)}"`,
-        score: 100 - Math.max(1, days) * 2,
-        dueAt: due,
-      });
-    } else if (due !== null && due < todayEnd) {
-      items.push({
-        key: `a:${row.ref}`,
-        source: '钉钉审批',
-        tone: 'orange',
-        title: row.title,
-        meta: row.detail,
-        due: dueText(due, now),
-        late: false,
-        reason: '今日截止，等待你的审批',
-        action: '去审批',
-        attr: `data-oa="${esc(row.ref)}"`,
-        score: 92,
-        dueAt: due,
-      });
-    } else {
-      items.push({
-        key: `a:${row.ref}`,
-        source: '钉钉审批',
-        tone: 'orange',
-        title: row.title,
-        meta: row.detail,
-        due: dueText(due, now),
-        late: false,
-        reason: '等待你的审批',
-        action: '去审批',
-        attr: `data-oa="${esc(row.ref)}"`,
-        score: 70,
-        dueAt: due,
-      });
-    }
-  }
-  for (const task of brief.meetings) {
-    const due = task.dueAt ? Date.parse(task.dueAt) : null;
-    if (due === null || Number.isNaN(due) || due < now) continue;
-    const soon = due - now <= 2 * 60 * 60 * 1000;
-    items.push({
-      key: `m:${task.id}`,
-      source: '会议',
-      tone: 'green',
-      title: task.title,
-      meta: [task.typeLabel, task.fromName].filter(Boolean).join(' · '),
-      due: `今天 ${fmtClock(task.dueAt)}`,
-      late: false,
-      reason: `今天 ${fmtClock(task.dueAt)} 开始，需确认参会`,
-      action: '查看日程',
-      attr: `data-id="${esc(task.id)}"`,
-      score: soon ? 98 : 88,
-      dueAt: due,
-    });
-  }
+  const windowStart = now - FOCUS_WINDOW_MS;
   const seen = new Set<string>();
-  const considerTask = (task: Brief['tasks'][number]) => {
+  const seenApprovals = new Set<string>();
+  const pushTask = (task: Brief['tasks'][number]) => {
+    if (task.sourceType !== 'email') return;
+    if (!isRecentEmail(task, now)) return;
     if (seen.has(task.id)) return;
     seen.add(task.id);
     const parsed = task.dueAt ? Date.parse(task.dueAt) : null;
     const due = parsed !== null && !Number.isNaN(parsed) ? parsed : null;
     const common = {
       key: `t:${task.id}`,
-      source: task.typeLabel || task.sourceName || '待办',
+      source: task.typeLabel || task.sourceName || '邮件',
       tone: 'blue' as const,
       title: task.title,
       meta: task.fromName,
@@ -547,7 +514,7 @@ function buildFocus(brief: Brief, now: number): FocusItem[] {
       dueAt: due,
     };
     if (due !== null && due < now) {
-      const days = addOverdue(due);
+      const days = Math.floor((now - due) / DAY_MS);
       if (days > OLD_OVERDUE_DAYS) return;
       items.push({
         ...common,
@@ -571,57 +538,66 @@ function buildFocus(brief: Brief, now: number): FocusItem[] {
         due: dueText(due, now),
         reason:
           due === null
-            ? '近期收到，需跟进'
+            ? '紧急邮件待办，需跟进'
             : `截止 ${dueText(due, now)}，待处理`,
         action: '查看详情',
         score: 62,
       });
     }
   };
-  for (const task of brief.overdue) considerTask(task);
-  for (const task of brief.tasks) considerTask(task);
-  for (const row of brief.native?.items ?? []) {
-    const due = row.dueAt ?? null;
-    const common = {
-      key: `n:${row.key}`,
-      source: categoryLabels[row.category] || '钉钉待办',
-      tone: 'blue' as const,
+  for (const task of brief.overdue) pushTask(task);
+  for (const task of brief.tasks) pushTask(task);
+
+  const pushApproval = (row: TodayApproval, pending: boolean) => {
+    if (!row.submittedAt || row.submittedAt < windowStart) return;
+    if (!isHighValueApproval(row)) return;
+    if (seenApprovals.has(row.ref)) return;
+    seenApprovals.add(row.ref);
+    items.push({
+      key: `a:${row.ref}`,
+      source: '钉钉审批',
+      tone: 'orange',
       title: row.title,
-      meta: categoryLabels[row.category],
-      attr: `data-native="${esc(row.key)}"`,
-      dueAt: due,
-    };
-    if (due !== null && due < now) {
-      const days = addOverdue(due);
-      if (days > OLD_OVERDUE_DAYS) continue;
+      meta: row.detail,
+      due: '',
+      late: false,
+      reason: pending ? '3 天内的待审批' : '3 天内我发起的流程跟进',
+      action: '查看审批',
+      attr: `data-oa="${esc(row.ref)}"`,
+      score: pending ? 96 : 84,
+      dueAt: row.dueAt ?? null,
+    });
+  };
+  if (brief.flows) {
+    for (const row of brief.flows.pending) pushApproval(row, true);
+    for (const row of brief.flows.followUp) pushApproval(row, false);
+  }
+
+  if (brief.native) {
+    for (const item of brief.native.items) {
+      if (!isHighValueNative(item)) continue;
+      if (!item.createdAt || item.createdAt < windowStart) continue;
+      if (item.approvalRef && seenApprovals.has(item.approvalRef)) continue;
+      const key = `n:${item.key}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       items.push({
-        ...common,
-        due: overdueText(due, now),
-        late: true,
-        reason: `已逾期 ${Math.max(1, days)} 天，待处理`,
+        key,
+        source: categoryLabels[item.category],
+        tone: item.category === 'finance' ? 'green' : 'orange',
+        title: item.title,
+        meta: '高价值钉钉待办',
+        due: dueText(item.dueAt, now),
+        late: item.dueAt !== null && item.dueAt < now,
+        reason: '3 天内的高价值待办',
         action: '查看详情',
-        score: 95 - Math.max(1, days),
-      });
-    } else if (due !== null && due < todayEnd) {
-      items.push({
-        ...common,
-        due: dueText(due, now),
-        late: false,
-        reason: '今日截止，待处理',
-        action: '查看详情',
-        score: 89,
-      });
-    } else {
-      items.push({
-        ...common,
-        due: dueText(due, now),
-        late: false,
-        reason: '待处理',
-        action: '查看详情',
-        score: 55,
+        attr: `data-oa="${todosRef}"`,
+        score: 88,
+        dueAt: item.dueAt,
       });
     }
   }
+
   return items
     .sort(
       (a, b) =>
@@ -660,19 +636,33 @@ function renderToday(): void {
     return;
   }
   const now = Date.now();
+  const weekAgo = now - RECENT_WINDOW_MS;
   const flows = brief.flows;
-  const counts = brief.native?.counts;
+  const pending = (flows?.pending ?? []).filter(
+    (row) => isHighValueApproval(row) && (row.submittedAt === undefined || row.submittedAt >= weekAgo),
+  );
+  const followUp = (flows?.followUp ?? []).filter(
+    (row) => isHighValueApproval(row) && (row.submittedAt === undefined || row.submittedAt >= weekAgo),
+  );
+  const nativeItems = [...(brief.native?.items ?? [])]
+    .filter((item) => isHighValueNative(item) && isRecentTimestamp(item.createdAt, now))
+    .sort((a, b) => {
+      const aDue = a.dueAt ?? Infinity;
+      const bDue = b.dueAt ?? Infinity;
+      const aLate = a.dueAt != null && a.dueAt < now ? 0 : 1;
+      const bLate = b.dueAt != null && b.dueAt < now ? 0 : 1;
+      return aLate - bLate || aDue - bDue;
+    });
+  const nativeOverdue = nativeItems.filter((item) => item.dueAt != null && item.dueAt < now).length;
   const lateIds = new Set(brief.overdue.map((task) => task.id));
   const remaining = brief.tasks.filter((task) => !lateIds.has(task.id));
-  const localTasks = [...brief.overdue, ...remaining];
-  const parts: string[] = [
-    `<div class="today-stats">
-       <span><b>${brief.meetings.length}</b> 场会议</span>
-       ${counts ? `<button class="btn small stat-chip" type="button" data-oa="${todosRef}">钉钉待办 ${totalTodos(counts)}${brief.native?.warning ? '（部分）' : ''}</button>` : ''}
-       ${counts?.overdue ? `<button class="btn small stat-chip overdue" type="button" data-oa="${todosRef}/overdue">钉钉逾期 ${counts.overdue}</button>` : ''}
-       <span><b>${localTasks.length}</b> 本地待办</span>
-     </div>`,
-  ];
+  const localTasks = [...brief.overdue, ...remaining].filter((task) => isRecentEmail(task, now));
+  const statParts: string[] = [];
+  if (brief.meetings.length) statParts.push(`<span><b>${brief.meetings.length}</b> 场会议</span>`);
+  if (nativeItems.length) statParts.push(`<button class="btn small stat-chip" type="button" data-oa="${todosRef}">钉钉待办 ${nativeItems.length}${brief.native?.warning ? '（部分）' : ''}</button>`);
+  if (nativeOverdue) statParts.push(`<button class="btn small stat-chip overdue" type="button" data-oa="${todosRef}/overdue">钉钉逾期 ${nativeOverdue}</button>`);
+  if (localTasks.length) statParts.push(`<span><b>${localTasks.length}</b> 本地待办</span>`);
+  const parts: string[] = statParts.length ? [`<div class="today-stats">${statParts.join('')}</div>`] : [];
 
   const focus = buildFocus(brief, now);
   if (focus.length) {
@@ -682,29 +672,29 @@ function renderToday(): void {
     );
   }
 
-  if (flows?.pending.length) {
+  if (pending.length) {
     parts.push(
       moduleHead(
         '待你审批',
-        flows.pending.length,
+        pending.length,
         '',
         moreLink('查看全部', `data-oa="${pendingRef}"`),
       ),
-      `<div class="today-list">${flows.pending
+      `<div class="today-list">${pending
         .slice(0, 3)
         .map((row) => approvalRow(row, false))
         .join('')}</div>`,
     );
   }
-  if (flows?.followUp.length) {
+  if (followUp.length) {
     parts.push(
       moduleHead(
         '需要我跟进',
-        flows.followUp.length,
+        followUp.length,
         '我发起的 · 当前节点超过 24 小时',
         moreLink('查看全部', `data-oa="${overviewRef}"`),
       ),
-      `<div class="today-list">${flows.followUp
+      `<div class="today-list">${followUp
         .slice(0, 3)
         .map((row) => approvalRow(row, true))
         .join('')}</div>`,
@@ -758,19 +748,12 @@ function renderToday(): void {
     );
   }
 
-  const nativeItems = [...(brief.native?.items ?? [])].sort((a, b) => {
-    const aDue = a.dueAt ?? Infinity;
-    const bDue = b.dueAt ?? Infinity;
-    const aLate = a.dueAt != null && a.dueAt < now ? 0 : 1;
-    const bLate = b.dueAt != null && b.dueAt < now ? 0 : 1;
-    return aLate - bLate || aDue - bDue;
-  });
   if (nativeItems.length) {
     parts.push(
       moduleHead(
         '钉钉待办',
-        counts ? totalTodos(counts) : nativeItems.length,
-        '含审批 · 财务报销 · 考勤事项 · 其他待办',
+        nativeItems.length,
+        '仅高价值 · 近 5 天（审批 / 财务报销）',
         moreLink('查看全部', `data-oa="${todosRef}"`),
       ),
       nativeRows(nativeItems.slice(0, 3), now),
@@ -794,15 +777,39 @@ function renderToday(): void {
 
   if (parts.length === 1) {
     parts.push(
-      '<p class="empty">今天没有必须处理的事。点「同步」检查新消息，或到「收件箱」手动添加待办。</p>',
+      `<div class="today-empty">
+         <div class="today-empty-icon" aria-hidden="true">✓</div>
+         <h3>今天没有必须处理的事</h3>
+         <p class="today-empty-desc">这里只展示高价值任务：近 5 天的紧急邮件、审批与财务待办，以及今天的会议。</p>
+         <ul class="today-empty-tips">
+           <li>点右上角「同步」检查新邮件、钉钉审批和日程</li>
+           <li>临时事务可以直接到「收件箱」手动添加待办</li>
+           <li>普通通知邮件、考勤提醒等低价值信息不会进入这里</li>
+         </ul>
+         <div class="today-empty-actions">
+           <button class="btn small primary" type="button" data-view-link="inbox">去收件箱</button>
+           <button class="btn small" type="button" data-view-link="settings">检查设置</button>
+         </div>
+       </div>`,
     );
   }
   list.innerHTML = parts.join('');
 }
 
+function isInboxTaskVisible(task: TaskRow, now: number): boolean {
+  if (task.status !== 'open' && task.status !== 'doing') return false;
+  if (task.kind === 'meeting' && !isTodayMeeting(task)) return false;
+  if (task.sourceType === 'email') {
+    const received = task.receivedAt ? Date.parse(task.receivedAt) : Number.NaN;
+    if (Number.isNaN(received) || received < now - RECENT_WINDOW_MS) return false;
+  }
+  return true;
+}
+
 function inboxTasks(): TaskRow[] {
+  const now = Date.now();
   return state.tasks
-    .filter((task) => task.status === 'open' || task.status === 'doing')
+    .filter((task) => isInboxTaskVisible(task, now))
     .filter(
       (task) => state.source === 'all' || task.sourceType === state.source,
     )
@@ -845,14 +852,23 @@ function renderInbox(): void {
   list.innerHTML = `${filter}<div class="today-list">${tasks.map((task) => taskCard(task)).join('')}</div>`;
 }
 
+function isTodayMeeting(task: TaskRow): boolean {
+  if (!task.dueAt) return false;
+  const due = new Date(task.dueAt);
+  if (Number.isNaN(due.getTime())) return false;
+  const now = new Date();
+  return (
+    due.getFullYear() === now.getFullYear() &&
+    due.getMonth() === now.getMonth() &&
+    due.getDate() === now.getDate()
+  );
+}
+
 function openMeetings(): TaskRow[] {
-  const now = Date.now();
   return state.tasks
     .filter((task) => task.kind === 'meeting')
     .filter((task) => task.status !== 'done' && task.status !== 'ignored')
-    .filter(
-      (task) => !task.dueAt || Date.parse(task.dueAt) > now - 7 * 86_400_000,
-    );
+    .filter(isTodayMeeting);
 }
 
 function meetingsTasks(): TaskRow[] {
@@ -869,7 +885,7 @@ function renderMeetings(): void {
   }
   if (tasks.length === 0) {
     const authorized = state.status?.dingtalk?.authorized;
-    list.innerHTML = `<p class="empty">未来一周没有会议。${
+    list.innerHTML = `<p class="empty">今天没有会议。${
       authorized ? '' : '在流程总览连接钉钉后可同步日程。'
     }</p>`;
     return;
@@ -951,53 +967,24 @@ function renderSettings(): void {
     </section>
 
     <section class="settings-section">
-      <h2 class="section-head">每日日清与提醒<span class="section-hint">默认只提醒本人</span></h2>
-      ${toggleField('config-brief-enabled', '每日推送日清', '到点后把审批、跟进、日程和待办发给本人', config.briefEnabled)}
-      ${configField(
-        '推送时间',
-        `<input id="config-brief-time" class="input narrow" type="time" value="${esc(config.briefTime)}" />`,
-        '应用运行时生效',
-      )}
+      <h2 class="section-head">会议提醒<span class="section-hint">仅保留会议邀请与本人会前提醒</span></h2>
       ${configField(
         '会前提醒（分钟）',
         `<input id="config-reminder-minutes" class="input narrow" type="number" min="0" max="1440" value="${config.reminderMinutes}" />`,
-        '提前多少分钟给自己建会前待办',
+        '提前多少分钟给自己建会前待办；为 0 表示不提醒',
       )}
-      ${toggleField(
-        'config-attendee-enabled',
-        '会前通知参会人',
-        '仅对当前账号生效。开启后给其他参会人建钉钉待办或发工作通知，排除发起人和已拒绝者',
-        config.attendeeNotifyEnabled,
-      )}
-      ${configField(
-        '通知提前（分钟）',
-        `<input id="config-attendee-minutes" class="input narrow" type="number" min="1" max="60" value="${config.attendeeNotifyMinutes}" />`,
-        '1–60 分钟，排除发起人和本人',
-      )}
-      <div class="config-actions">
-        <button class="btn" id="notify-test" type="button">发送测试通知</button>
-        <span class="muted">${esc(
-          notify.lastError
-            ? `上次失败：${notify.lastError}`
-            : notify.lastOkAt
-              ? `上次成功 ${fmtShort(notify.lastOkAt)}${notify.target ? `（发给 ${notify.target}）` : ''}`
-              : '尚未发送',
-        )}</span>
-      </div>
+      <p class="muted">${esc(
+        notify.lastError
+          ? `上次失败：${notify.lastError}`
+          : notify.lastOkAt
+            ? `上次成功 ${fmtShort(notify.lastOkAt)}${notify.target ? `（发给 ${notify.target}）` : ''}`
+            : '尚未发送',
+      )}</p>
     </section>
 
     <section class="settings-section">
-      <h2 class="section-head">审批催办<span class="section-hint">仅当前组织和账号</span></h2>
-      ${configField(
-        '催办机器人编码',
-        `<input id="config-ding-code" class="input" type="text" autocomplete="off" value="${esc(config.dingRobotCode ?? '')}" placeholder="RobotCode，留空停用" />`,
-        '仅本人点击确认后发送应用内 DING。编码可在钉钉应用管理的机器人设置中查看。',
-      )}
-    </section>
-
-    <section class="settings-section">
-      <h2 class="section-head">钉钉工作通知<span class="section-hint">仅当前组织和账号，默认只提醒本人</span></h2>
-      ${toggleField('config-wn-enabled', '启用工作通知', '优先发送工作通知。失败时会前提醒改建待办，日清全文改发本人单聊', config.workNotifyEnabled)}
+      <h2 class="section-head">钉钉工作通知<span class="section-hint">仅当前组织和账号，用于发送会议提醒</span></h2>
+      ${toggleField('config-wn-enabled', '启用工作通知', '仅用于发送会议提醒；失败时会前提醒改建本人待办', config.workNotifyEnabled)}
       ${configField(
         'AppKey',
         `<input id="config-wn-appkey" class="input" type="text" value="${esc(config.workNotifyAppKey)}" placeholder="企业内部应用 AppKey" />`,
@@ -1014,9 +1001,9 @@ function renderSettings(): void {
       ${configField(
         '打开链接（可选）',
         `<input id="config-wn-link" class="input" type="text" value="${esc(config.workNotifyLink)}" placeholder="https://…" />`,
-        '卡片底部「打开日清工作台」指向的地址；留空不带链接',
+        '卡片底部按钮指向的地址；留空不带链接',
       )}
-      <p class="muted">钉钉开放平台 → 企业内部应用 → 机器人：开通「工作通知」权限，可见范围包含你（及要通知的参会人），发布后把 AppKey / AppSecret / AgentId 填到这里。</p>
+      <p class="muted">钉钉开放平台 → 企业内部应用 → 机器人：开通「工作通知」权限，可见范围包含你，发布后把 AppKey / AppSecret / AgentId 填到这里。</p>
     </section>
 
     <section class="settings-section">
@@ -1051,7 +1038,6 @@ function renderSettings(): void {
       <p class="muted">邮件内容不落在本插件里：列表只保存任务摘要，原文通过宿主资源面按需读取。</p>
     </section>
   </div>`;
-  must<HTMLInputElement>('config-attendee-enabled').disabled = !dws?.authorized;
 }
 
 function setDetailOpen(open: boolean): void {
@@ -1495,15 +1481,6 @@ async function copyToday(): Promise<void> {
   }
 }
 
-async function sendToday(): Promise<void> {
-  try {
-    const result = await call<{ sent: boolean }>('brief.send', {});
-    if (result.sent) toastMessage('已发到你的钉钉');
-    else toastMessage('没发出去：检查钉钉授权与上方的错误信息', 'err');
-  } catch (error) {
-    toastMessage(error instanceof Error ? error.message : String(error), 'err');
-  }
-}
 
 async function openApproval(ref: string, title: string) {
   try {
@@ -1564,24 +1541,14 @@ async function saveConfig(): Promise<void> {
       1440,
       10,
     ),
-    attendeeNotifyEnabled: must<HTMLInputElement>('config-attendee-enabled')
-      .checked,
-    attendeeNotifyMinutes: clampNumber(
-      must<HTMLInputElement>('config-attendee-minutes').value,
-      1,
-      60,
-      15,
-    ),
     calendarMinutes: clampNumber(
       must<HTMLInputElement>('config-calendar-minutes').value,
       5,
       240,
       15,
     ),
-    briefTime: must<HTMLInputElement>('config-brief-time').value || '08:45',
     dingtalkCalendar: must<HTMLInputElement>('config-dingtalk-calendar')
       .checked,
-    briefEnabled: must<HTMLInputElement>('config-brief-enabled').checked,
     attendeeNotifyProfile: state.status?.config.attendeeNotifyProfile ?? '',
     labels,
   };
@@ -1592,7 +1559,6 @@ async function saveConfig(): Promise<void> {
     appKey: must<HTMLInputElement>('config-wn-appkey').value.trim(),
     appSecret: secret,
     agentId: must<HTMLInputElement>('config-wn-agentid').value.trim(),
-    dingRobotCode: must<HTMLInputElement>('config-ding-code').value.trim(),
     link: must<HTMLInputElement>('config-wn-link').value.trim(),
   };
   try {
@@ -1600,7 +1566,6 @@ async function saveConfig(): Promise<void> {
       secret ||
       robot.enabled !== !!current?.workNotifyEnabled ||
       robot.appKey !== (current?.workNotifyAppKey ?? '') ||
-      robot.dingRobotCode !== (current?.dingRobotCode ?? '') ||
       robot.agentId !== (current?.workNotifyAgentId ?? '') ||
       robot.link !== (current?.workNotifyLink ?? '')
     ) {
@@ -1633,33 +1598,6 @@ function clampNumber(
   return Math.min(max, Math.max(min, Math.round(value)));
 }
 
-async function testNotify(): Promise<void> {
-  const error = document.getElementById('config-error');
-  if (error) error.hidden = true;
-  try {
-    const result = await call<{
-      ok: boolean;
-      channel?: 'work' | 'todo';
-      error?: string;
-    }>('notify.test', {});
-    if (result.ok)
-      toastMessage(
-        result.channel === 'work'
-          ? '测试工作通知已发送，去钉钉「工作通知」里看看'
-          : '测试待办已创建，去钉钉待办里看看',
-        'ok',
-      );
-    else if (error) {
-      error.textContent = `发送失败：${result.error ?? '未知原因'}`;
-      error.hidden = false;
-    }
-  } catch (err) {
-    if (error) {
-      error.textContent = err instanceof Error ? err.message : String(err);
-      error.hidden = false;
-    }
-  }
-}
 
 /**
  * 查看原邮件：交给宿主的资源面打开，宿主按 `email://` 找到邮件插件详情页。
@@ -1862,7 +1800,6 @@ function bindEvents(): void {
   }
   must('sync-button').addEventListener('click', () => void syncNow());
   must('copy-today').addEventListener('click', () => void copyToday());
-  must('send-today').addEventListener('click', () => void sendToday());
 
   for (const button of document.querySelectorAll<HTMLButtonElement>(
     '#views .view',
@@ -1946,10 +1883,6 @@ function bindEvents(): void {
     }
     if (target.closest('#config-save')) {
       void saveConfig();
-      return;
-    }
-    if (target.closest('#notify-test')) {
-      void testNotify();
       return;
     }
     const card = target.closest<HTMLElement>('.task');

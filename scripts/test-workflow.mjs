@@ -1780,9 +1780,9 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   DwsClient.prototype.eventOrganizer = async () => ({ userId: 'host' });
   await run('dws.sync');
   await setImmediate();
-  assert.deepEqual(todos.map(item => item[1]).sort(), ['invitee', 'same']);
+  assert.deepEqual(todos.map(item => item[1]).sort(), ['same']);
   assert.ok(todos.every(item => item[0] === 'second:same' && item[3] === due));
-  assert.deepEqual(cards.slice(1).map(item => item.userid_list).sort(), ['invitee', 'same', 'same']);
+  assert.deepEqual(cards.slice(1).map(item => item.userid_list).sort(), ['same', 'same']);
   // 会议邀请走单聊回退：仅 second 期间 1 条。
   assert.deepEqual([...sent].sort(), ['second:same']);
   calendar = null;

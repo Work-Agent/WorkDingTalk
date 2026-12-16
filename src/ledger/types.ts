@@ -12,6 +12,13 @@ export type TaskPriority = 'low' | 'normal' | 'high';
 /** 待办的两类：会议（有时间，会前提醒）与普通任务。 */
 export type TaskKind = 'meeting' | 'todo';
 export type Classification = 'llm' | 'heuristic' | 'manual';
+export type RoleType =
+  | 'general'
+  | 'leader'
+  | 'project'
+  | 'marketing'
+  | 'business'
+  | 'finance';
 
 export const TASK_STATUSES: readonly TaskStatus[] = [
   'open',

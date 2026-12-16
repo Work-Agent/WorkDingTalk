@@ -65,10 +65,6 @@ export function buildNote(
   manual: ManualItem[] = [],
 ): string {
   const today = `${dateKey}`;
-  const tomorrowDate = new Date(`${dateKey}T00:00:00`);
-  tomorrowDate.setDate(tomorrowDate.getDate() + 1);
-  const tomorrow = localDateKey(tomorrowDate);
-
   const bucket = (predicate: (task: TaskRow) => boolean) =>
     tasks.filter(predicate).sort((a, b) => {
       const at = a.dueAt ? Date.parse(a.dueAt) : Number.MAX_SAFE_INTEGER;
@@ -76,21 +72,9 @@ export function buildNote(
       return at - bt;
     });
 
-  // 今天要做：没有截止（待安排也先放今天）或截止不晚于今天；明天/以后单独放。
-  const scheduledToday = (task: TaskRow) => {
-    const key = dateKeyOf(task.dueAt);
-    return !key || key <= today;
-  };
-
-  const overdue = bucket((task) => {
-    const key = dateKeyOf(task.dueAt);
-    return isTodoOpen(task) && Boolean(key) && key < today;
-  });
+  // 便笺只统计今日：只保留截止日期是今天的未完成任务，以及今天完成的任务。
   const todayItems = bucket(
-    (task) => isTodoOpen(task) && scheduledToday(task) && !overdue.includes(task),
-  );
-  const tomorrowItems = bucket(
-    (task) => isTodoOpen(task) && dateKeyOf(task.dueAt) === tomorrow,
+    (task) => isTodoOpen(task) && dateKeyOf(task.dueAt) === today,
   );
   const doneToday = bucket(
     (task) => task.status === 'done' && dateKeyOf(task.updatedAt) === today,
@@ -106,8 +90,6 @@ export function buildNote(
   };
 
   pushSection('今日', todayItems);
-  pushSection('逾期', overdue, '过了截止时间还没划掉，处理或改期。');
-  pushSection('明天', tomorrowItems);
   pushSection('今日完成', doneToday);
   if (manual.length > 0) {
     lines.push('## 便签', '');

@@ -7,12 +7,13 @@
 import { longestFlowWait, timingDay, type ApprovalOverview, type ApprovalTimingRow } from '../overview-contract.js';
 import { todoCounts } from './todo-groups.js';
 import type { NativeList } from './native-todos.js';
-import type { TaskRow } from './types.ts';
+import type { TaskRow, TaskSource } from './types.ts';
 
 export interface BriefTask {
   id: string;
   title: string;
   typeLabel: string;
+  sourceType: TaskSource;
   sourceName: string;
   status: string;
   dueAt: string | null;
@@ -22,7 +23,7 @@ export interface BriefTask {
   summary: string;
 }
 
-export type TodayApproval = { dueAt?: number; ref: string; title: string; detail: string };
+export type TodayApproval = { dueAt?: number; submittedAt?: number; template?: string; ref: string; title: string; detail: string };
 export type TodayFlows = { pending: TodayApproval[]; followUp: TodayApproval[]; warning: string };
 
 const reminderDate = new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour:'2-digit', minute:'2-digit' });
@@ -40,7 +41,8 @@ export function todayFlows(data: ApprovalOverview): TodayFlows {
       .filter(Boolean).join(' · ');
     const last = row.lastReminder;
     const reminder = last ? '本机催办 ' + reminderDate.format(last.at) + (last.accepted ? ' 已受理' : ' 待核对') : '';
-    return { ref: row.ref, title: row.subject || row.title, detail: [detail, reminder].filter(Boolean).join(' · ') };
+    return { ref: row.ref, title: row.subject || row.title, detail: [detail, reminder].filter(Boolean).join(' · '),
+      submittedAt: row.progress?.submittedAt ?? row.submittedAt, template: row.template };
   }
   const warning = [
     !data.pending ? '待审批读取失败' : data.pending.partial ? '待审批只读取了部分记录' : '',
@@ -102,6 +104,7 @@ function toBriefTask(task: TaskRow): BriefTask {
     id: task.id,
     title: task.title,
     typeLabel: task.typeLabel,
+    sourceType: task.sourceType,
     sourceName: task.sourceName,
     status: task.status,
     dueAt: task.dueAt,
