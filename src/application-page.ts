@@ -1,6 +1,7 @@
 import { applicationPrefix, attendanceUnit, blockingFields, nativeFields, nativeHint, maxTripLegs, type ApplicationChoice, type ApplicationDraft, type ApplicationForm, type ApplicationField, type ApplicationOption, type ApplicationTemplate,
   type ApplicationValue, type ApplicationValues, type AttendanceReview, type AttendanceUnit, type GooutSuite, type LeaveOption, type OvertimePreview, type OvertimeUnit } from './application-contract.js';
 import { submittedRef } from './approval.js';
+import { displayTimeZone } from './display-time.js';
 import type { FileField } from './application-files.js';
 import { tripTimingReminders } from './application-trip-reminders.js';
 import { button, call, node, openResource } from './live-page.js';
@@ -27,7 +28,7 @@ function label(name: string, control: HTMLElement, required = false): HTMLLabelE
 }
 
 function choiceTime(createdAt?: number) {
-  return createdAt ? new Date(createdAt).toLocaleString('zh-CN', { timeZone: 'Asia/Shanghai', hour12: false }) + ' · ' : '';
+  return createdAt ? new Date(createdAt).toLocaleString('zh-CN', { timeZone: displayTimeZone, hour12: false }) + ' · ' : '';
 }
 
 function searchable(name: string, input: HTMLInputElement, required: boolean, type: 'person' | 'related', multiple = false) {
@@ -834,6 +835,9 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     };
     const grid = node('div', undefined, 'application-grid');
     const body = node('div', undefined, 'application-body');
+    if (draft.fields.some(field => ['leave', 'goout', 'overtime', 'repair'].includes(field.input))) {
+      body.append(node('p', '考勤时间按北京时间（UTC+8）填写和核对。', 'muted'));
+    }
     const aside = node('aside', undefined, 'application-aside');
     grid.append(body, aside);
     target.append(grid);

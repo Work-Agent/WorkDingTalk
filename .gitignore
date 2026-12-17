@@ -4,3 +4,4 @@ runtime/
 release/
 dist/
 .DS_Store
+._*

@@ -3399,14 +3399,66 @@ test('wrong OAuth identity is rejected before any employee read and temporary gr
   assert.equal(revoked.length, 2);
 });
 
-test('today and home count verified tasks once per document, with exclusive Shanghai deadline filters', async () => {
+test('local deadlines and daily briefs share the device day while statistics and attendance stay on Beijing time', async () => {
+  const bundle = join(directory, 'display-time.mjs');
+  await build({ stdin: { contents: `export { approvalStatsTime } from './src/display-time.ts';
+    export { attendanceTime } from './src/application-time.ts';
+    export { buildBrief } from './src/ledger/brief.ts';
+    export { dueLabel } from './src/ledger/page/native.ts';
+    export { todoCounts } from './src/ledger/todo-groups.ts';`, resolveDir: process.cwd() },
+    outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
+  const originalZone = process.env.TZ;
+  const at = Date.parse('2026-12-17T16:05Z');
+  const meeting = dueAt => ({ id: 'meeting', status: 'open', kind: 'meeting', dueAt: new Date(dueAt).toISOString() });
+  try {
+    for (const [zone, localDay, localClock, today] of [
+      ['Asia/Shanghai', '12-18', '00:05', false],
+      ['Asia/Tokyo', '12-18', '01:05', true],
+      ['America/Los_Angeles', '12-17', '08:05', true],
+    ]) {
+      process.env.TZ = zone;
+      // Load fresh formatters in each zone, including both the page and the command.
+      const { approvalStatsTime, attendanceTime, buildBrief, dueLabel, todoCounts } =
+        await import(pathToFileURL(bundle).href + '?tz=' + encodeURIComponent(zone));
+      const now = Date.parse('2026-12-17T15:30Z');
+      const task = { category: 'approval', dueAt: at };
+      const counts = todoCounts([task, { ...task, dueAt: now - 1 }], now);
+      assert.equal(counts.today, Number(today), zone);
+      assert.equal(counts.overdue, 1);
+      const label = dueLabel(at, now);
+      assert.equal(label.includes('今日截止'), today);
+      assert.ok(label.includes(localClock), label);
+      const brief = buildBrief([meeting(at)], new Date(now));
+      assert.equal(brief.timeZone, zone);
+      assert.equal(brief.meetings.length, Number(today));
+      assert.equal(buildBrief([], new Date(at)).day.slice(0, 5), localDay);
+      assert.equal(approvalStatsTime.format(at), '2026-12-18 00:05');
+      assert.equal(attendanceTime('2026-12-18 00:05').ms, at);
+      if (zone === 'America/Los_Angeles') {
+        for (const day of ['2026-03-08', '2026-11-01']) {
+          const midnight = new Date(day + 'T00:00:00');
+          const next = new Date(midnight);
+          next.setDate(midnight.getDate() + 1);
+          const late = meeting(next.getTime() - 1);
+          const events = [late, meeting(next.getTime())];
+          assert.deepEqual(buildBrief(events, midnight).meetings.map(item => item.dueAt), [late.dueAt]);
+        }
+      }
+    }
+  } finally {
+    if (originalZone === undefined) delete process.env.TZ;
+    else process.env.TZ = originalZone;
+  }
+});
+
+test('today and home count verified tasks once per document, with exclusive local-timezone deadline filters', async () => {
   const bundle = join(directory, 'today-todos.mjs');
   await build({ stdin: { contents: `export { NativeTodos } from './src/ledger/native-todos.ts';
     export { todoCounts } from './src/ledger/todo-groups.ts';
     export { mergeToday } from './src/ledger/brief.ts';`, resolveDir: process.cwd() },
     outfile: bundle, bundle: true, format: 'esm', platform: 'node' });
   const { NativeTodos, todoCounts, mergeToday } = await import(pathToFileURL(bundle).href);
-  const now = Date.parse('2026-12-14T15:58Z');
+  const now = new Date(2026, 11, 14, 23, 58).getTime();
   const rows = ['1','2','3','4','5','6','7','8','9'].map((taskId, index) => ({
     taskId, subject: '【表单】差旅费报销单', finalStatusStage: 0,
     dueTime: [now + 500, now - 10, now + 120000, null, now + 60000][index] ?? null,
