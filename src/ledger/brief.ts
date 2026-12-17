@@ -75,6 +75,7 @@ export interface Brief {
   flows?: TodayFlows;
   native?: NativeList;
   day: string;
+  timeZone: string;
   generatedAt: string;
   meetings: BriefTask[];
   mentions: BriefTask[];
@@ -92,11 +93,11 @@ export interface Brief {
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
-function startOfDay(date: Date): number {
+function startOfDay(date: Date, offset = 0): number {
   return new Date(
     date.getFullYear(),
     date.getMonth(),
-    date.getDate(),
+    date.getDate() + offset,
   ).getTime();
 }
 
@@ -122,8 +123,13 @@ export function dayLabel(now: Date): string {
 
 export function buildBrief(tasks: TaskRow[], now: Date = new Date()): Brief {
   const dayStart = startOfDay(now);
-  const dayEnd = dayStart + 24 * 60 * 60 * 1000;
+  // 夏令时切换日可能只有 23 小时或长达 25 小时。
+  const dayEnd = startOfDay(now, 1);
   const time = (iso: string | null): number => (iso ? Date.parse(iso) : 0);
+  const isToday = (iso: string | null) => {
+    const at = time(iso);
+    return at >= dayStart && at < dayEnd;
+  };
   const active = tasks.filter(
     (task) => task.status === 'open' || task.status === 'doing',
   );
@@ -132,9 +138,7 @@ export function buildBrief(tasks: TaskRow[], now: Date = new Date()): Brief {
     .filter(
       (task) =>
         task.kind === 'meeting' &&
-        task.dueAt &&
-        time(task.dueAt) >= dayStart &&
-        time(task.dueAt) < dayEnd,
+        isToday(task.dueAt),
     )
     .sort((a, b) => time(a.dueAt) - time(b.dueAt));
 
@@ -143,7 +147,7 @@ export function buildBrief(tasks: TaskRow[], now: Date = new Date()): Brief {
       (task) =>
         task.sourceType === 'dingtalk' &&
         task.taskType === 'MENTION' &&
-        (!task.receivedAt || time(task.receivedAt) >= dayStart),
+        (!task.receivedAt || isToday(task.receivedAt)),
     )
     .sort((a, b) => time(b.receivedAt) - time(a.receivedAt));
 
@@ -170,12 +174,13 @@ export function buildBrief(tasks: TaskRow[], now: Date = new Date()): Brief {
 
   const done = tasks
     .filter(
-      (task) => task.status === 'done' && time(task.updatedAt) >= dayStart,
+      (task) => task.status === 'done' && isToday(task.updatedAt),
     )
     .sort((a, b) => time(b.updatedAt) - time(a.updatedAt));
 
   return {
     day: dayLabel(now),
+    timeZone: displayTimeZone,
     generatedAt: now.toISOString(),
     meetings: meetings.map(toBriefTask),
     mentions: mentions.map(toBriefTask),

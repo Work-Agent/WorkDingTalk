@@ -835,6 +835,9 @@ export async function showApplication(ref: string, target: HTMLElement): Promise
     };
     const grid = node('div', undefined, 'application-grid');
     const body = node('div', undefined, 'application-body');
+    if (draft.fields.some(field => ['leave', 'goout', 'overtime', 'repair'].includes(field.input))) {
+      body.append(node('p', '考勤时间按北京时间（UTC+8）填写和核对。', 'muted'));
+    }
     const aside = node('aside', undefined, 'application-aside');
     grid.append(body, aside);
     target.append(grid);

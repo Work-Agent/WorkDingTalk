@@ -13,3 +13,8 @@ function resolveDisplayTimeZone(): string {
 }
 
 export const displayTimeZone = resolveDisplayTimeZone();
+
+// 统计区间与办结样本共用查询端的北京时间，避免跨日时首尾落在不同日期。
+export const approvalStatsTime = new Intl.DateTimeFormat('sv-SE', {
+  timeZone: 'Asia/Shanghai', dateStyle: 'short', timeStyle: 'short',
+});
