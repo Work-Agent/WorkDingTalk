@@ -7,12 +7,17 @@
 
 import { reauthorizationRequired } from '../../dingtalk-read-status.js';
 import type { ManualItem } from '../note.js';
-import type { TodayFlows } from '../brief.js';
+import { dailyAssistant } from './daily-assistant.ts';
+import { renderBoard } from './daily-board.ts';
+import { ROLE_LABELS } from '../role.ts';
+import { focusCard, planDay, type Plan, type Preferences } from '../workday.ts';
+import type { TaskRow } from '../types.ts';
+import type { Brief, TodayFlows } from '../brief.js';
 import { reviewDialog } from '../../review-dialog.js';
 import { assessmentView } from './assessment.js';
 import type { NativeList } from '../native-todos.js';
 import { totalTodos } from '../todo-groups.js';
-import { checkNativeDetail, confirmNativeDelete, dueLabel, filterTitle, esc, nativeSections, nativeView, showNativeDetail } from './native.js';
+import { checkNativeDetail, confirmNativeDelete, filterTitle, esc, nativeView, showNativeDetail } from './native.js';
 import { assessmentsRef, todosRef, overviewRef, pendingRef } from '../../approval.js';
 
 interface LabelDef {
@@ -45,35 +50,6 @@ interface LedgerConfig {
   workNotifyLink: string;
 }
 
-interface TaskRow {
-  id: string;
-  externalRef: string | null;
-  sourceType: 'email' | 'dingtalk' | 'manual';
-  sourceName: string;
-  channel: string;
-  deepLink: string | null;
-  eventId: string | null;
-  account: string | null;
-  folder: string | null;
-  uid: number | null;
-  fromName: string;
-  fromAddr: string;
-  subject: string;
-  receivedAt: string | null;
-  title: string;
-  summary: string;
-  taskType: string;
-  typeLabel: string;
-  kind: 'meeting' | 'todo';
-  needsAction: boolean;
-  priority: 'low' | 'normal' | 'high';
-  status: 'open' | 'doing' | 'done' | 'ignored';
-  dueAt: string | null;
-  classification: 'llm' | 'heuristic' | 'manual';
-  createdAt: string;
-  updatedAt: string;
-}
-
 interface DingTalkState {
   authorized: boolean;
   profile: string;
@@ -100,17 +76,6 @@ interface StatusPayload {
   dingtalk: DingTalkState | null;
 }
 
-interface Brief {
-  day: string;
-  flows?: TodayFlows;
-  native?: NativeList;
-  meetings: TaskRow[];
-  mentions: TaskRow[];
-  tasks: TaskRow[];
-  overdue: TaskRow[];
-  done: TaskRow[];
-}
-
 interface TodayPayload {
   notes?: ManualItem[];
   brief: Brief;
@@ -118,13 +83,21 @@ interface TodayPayload {
 }
 
 interface TasksPayload {
+  warnings: string[];
+  preferences: Preferences;
+  notes: ManualItem[];
+  brief: Brief;
   tasks: TaskRow[];
   counts: Record<string, number>;
   lastSyncAt: string | null;
 }
 
 type View = 'today' | 'inbox' | 'meetings' | 'done' | 'note' | 'settings';
-type SourceFilter = 'all' | 'email' | 'dingtalk';
+const filters = {all:'全部',reply:'待回复',follow:'等回复',notice:'普通通知',dingtalk:'钉钉',manual:'个人'};
+type SourceFilter = keyof typeof filters;
+type Notices = { notices: {ref:string; title:string; from:string; date:string|null}[]; partial:boolean };
+let notifications: Notices | null = null;
+let readingNotices = false;
 
 const bridge = window.workStudio;
 
@@ -146,6 +119,12 @@ const state = {
   noteDate: '',
   noteMarkdown: '',
   notes: [] as ManualItem[],
+  plan: null as Plan | null,
+  prefs: { role: 'general', choice: 'auto', fold: true } as Preferences,
+  warnings: [] as string[],
+  openOther: undefined as boolean | undefined,
+  expanded: '',
+  fetching: false,
 };
 
 function must<T extends HTMLElement>(id: string): T {
@@ -169,6 +148,9 @@ const preset = filterTitle(ref);
 const assessmentPage = ref === assessmentsRef || reviewKey
   ? assessmentView(reviewKey, call, copyText, () => void refresh()) : null;
 const nativePage = assessmentPage ?? (ref === todosRef || preset ? nativeView(preset) : null);
+
+const assistant = nativePage ? null : dailyAssistant(call, locate);
+const share = must<HTMLDialogElement>('share-preview');
 
 function pad(value: number): string {
   return String(value).padStart(2, '0');
@@ -265,19 +247,13 @@ function matchesQuery(task: TaskRow): boolean {
 /* ---------- 装配与渲染 ---------- */
 
 function renderViews(): void {
-  const counts = state.counts;
-  const open = (counts.open ?? 0) + (counts.doing ?? 0);
-  const done = (counts.done ?? 0) + (counts.ignored ?? 0);
-  const brief = state.brief;
-  const todayTasks = new Set([...(brief?.meetings ?? []), ...(brief?.mentions ?? []),
-    ...(brief?.tasks ?? []), ...(brief?.overdue ?? [])].map((task) => task.id));
   const bucket: Record<View, number> = {
-    today: todayTasks.size + (brief?.native?.items.length ?? 0) + state.notes.filter((item) => !item.done).length + (state.brief?.flows?.pending.length ?? 0) + (state.brief?.flows?.followUp.length ?? 0),
-    inbox: open,
+    today: state.plan?.items.length ?? 0,
+    inbox: state.tasks.filter(task => task.status === 'open' || task.status === 'doing').length,
     meetings: openMeetings().length,
-    done,
+    done: state.brief?.done.length ?? 0,
     settings: 0,
-    note: 0,
+    note: state.notes.filter(note => !note.done).length,
   };
   for (const button of document.querySelectorAll<HTMLButtonElement>(
     '#views .view',
@@ -286,24 +262,18 @@ function renderViews(): void {
     button.classList.toggle('active', view === state.view);
     button.setAttribute('aria-pressed', String(view === state.view));
     const count = button.querySelector<HTMLElement>('.count');
-    if (count) count.textContent = bucket[view] > 0 ? String(bucket[view]) : '';
+    if (count) count.textContent = !state.loaded || view === 'inbox' || (view === 'today' && state.view !== 'today' && state.fetching) ? '' : view === 'today' && (state.fetching || state.warnings.length)
+      ? bucket.today ? '≥ ' + bucket.today : '…' : String(bucket[view]);
   }
   document.body.dataset.view = state.view;
 }
 
-function renderChips(): void {
-  const dws = state.status?.dingtalk;
-  const chipsHtml: string[] = [];
-  chipsHtml.push(
-    `<button type="button" class="chip account ${dws?.authorized ? 'ok' : 'warn'}" data-oa="${overviewRef}"
-        title="在流程总览管理钉钉账号"><i class="dot"></i>${esc(dws?.profile || dws?.message || '正在检查钉钉连接')}</button>`,
-  );
-  if (state.lastSyncAt) {
-    chipsHtml.push(
-      `<span class="chip muted">邮件同步 ${esc(fmtClock(state.lastSyncAt))}</span>`,
-    );
-  }
-  chips.innerHTML = chipsHtml.join('');
+function renderChips() {
+  const date = new Date().toLocaleDateString('zh-CN',{month:'long',day:'numeric',weekday:'short'});
+  const partial = state.warnings.length > 0;
+  const label = state.fetching && state.view === 'today' ? '正在同步…' : partial ? '部分未同步' : state.brief ? fmtClock(state.brief.generatedAt) + ' 已更新' : '正在读取…';
+  chips.innerHTML = `<span>${date}</span><button type="button" class="day-source ${partial ? 'partial' : ''}" data-oa="${overviewRef}"
+    title="${esc(state.status?.dingtalk?.profile || '在流程总览管理钉钉账号')}">${esc(label)}</button>`;
 }
 
 function taskCard(task: TaskRow, compact = false): string {
@@ -343,123 +313,75 @@ function sectionHead(title: string, count: number, hint = ''): string {
   }</h2>`;
 }
 
-function approvalSection(title: string, rows: TodayFlows['pending'], more: string): string {
-  if (!rows.length) return '';
-  const cards = rows.slice(0, 4).map((row) => {
-    const open = `<button class="task oa-row" type="button" data-oa="${esc(row.ref)}">
-       <span class="body"><span class="task-title">${esc(row.title)}</span>
-       ${row.detail ? `<span class="task-meta">${esc(row.detail)}</span>` : ''}
-       ${row.dueAt ? `<span class="task-meta">${dueLabel(row.dueAt, Date.now())}</span>` : ''}</span>
-       <span class="oa-open">查看原单 ›</span>
-     </button>`;
-    if (more !== overviewRef) return open;
-    return `<div class="follow-up-row">${open}<button class="btn small" type="button" data-remind="${esc(row.ref)}">催办</button></div>`;
-  }).join('');
-  return sectionHead(title, rows.length, more === overviewRef ? '我发起的 · 当前节点超过 24 小时' : '') +
-    `<div class="today-list">${cards}</div>` +
-    (rows.length > 4 ? `<button class="btn small" type="button" data-oa="${more}">查看全部 ${rows.length} 项</button>` : '');
+function renderToday() {
+  const plan = state.plan;
+  if (!plan || !state.brief) { list.innerHTML = '<p class="empty">正在读取今日清单…</p>'; return; }
+  const disabled: string[] = [];
+  const config = state.status?.config;
+  if (config && !config.dingtalkListen) disabled.push('@我监听');
+  if (config && !config.dingtalkCalendar) disabled.push('自动同步日程');
+  list.innerHTML = renderBoard(plan,{preferences:state.prefs, warnings:state.warnings, notes:state.notes,
+    open:state.openOther ?? !state.prefs.fold, selected:state.expanded, disabled,
+    done:state.brief.done.length,loading:state.fetching});
+  const fold = list.querySelector<HTMLDetailsElement>('.day-other');
+  if (fold) fold.addEventListener('toggle', () => {
+    if (!fold.isConnected || fold.open === (state.openOther ?? !state.prefs.fold)) return;
+    state.openOther = fold.open;
+    if (!fold.open) state.expanded = '';
+    renderToday();
+    list.querySelector('summary')?.focus({preventScroll:true});
+  });
+  assistant?.set(focusCard(plan, state.prefs.role, state.fetching || !!state.warnings.length || !!disabled.length),
+    plan.focus.map(item => item.key));
 }
 
-function renderToday(): void {
-  const brief = state.brief;
-  if (!state.loaded) {
-    list.innerHTML = '<p class="empty">正在读取今日清单…</p>';
-    return;
-  }
-  if (!brief) {
-    list.innerHTML =
-      '<p class="empty">还没有今日清单，点右上角「同步」获取。</p>';
-    return;
-  }
-  const parts: string[] = [];
-  const agenda: string[] = [];
-  const counts = brief.native?.counts;
-  const lateIds = new Set(brief.overdue.map(task => task.id));
-  const mentions = brief.mentions.filter(item => !lateIds.has(item.id));
-  const remaining = brief.tasks.filter(task => !lateIds.has(task.id));
-  const day = brief.day.replace(/^(\d+)-(\d+)/, '$1 月 $2 日');
-  parts.push(
-    `<div class="today-head"><h2 class="today-day">${esc(day)}</h2>
-     <div class="today-stats">
-       <span><b>${brief.meetings.length}</b> 场会议</span>
-       <span><b>${mentions.length}</b> 条@我</span>
-       ${counts ? `<button class="btn small" type="button" data-oa="${todosRef}">钉钉待办 ${totalTodos(counts)}${brief.native?.warning ? '（部分）' : ''}</button>` : ''}
-       ${counts?.today ? `<button class="btn small" type="button" data-oa="${todosRef}/today">今日截止 ${counts.today}</button>` : ''}
-       ${counts?.overdue ? `<button class="btn small native-late" type="button" data-oa="${todosRef}/overdue">钉钉逾期 ${counts.overdue}</button>` : ''}
-       <span><b>${remaining.length + lateIds.size}</b> 本地待办</span>
+function locate(index: number) {
+  if (index === -1) { go('settings'); return; }
+  const item = state.plan?.focus[index];
+  if (state.view !== 'today' || !item) return;
+  closeDetail();
+  state.expanded = item.key;
+  if (item.group === 'other') state.openOther = true;
+  renderToday();
+  const button = list.querySelector<HTMLElement>('.picked .daily-main');
+  button?.focus({preventScroll:true});
+  button?.scrollIntoView({block:'nearest'});
+}
 
-     </div></div>`,
-  );
-  const flows = brief.flows;
-  const connection = state.status?.dingtalk;
-  const issues = [connection?.calendarLastError, connection?.listenerLastError].filter(Boolean);
-  if (issues.length) parts.push(`<p class="oa-warning" role="status">${esc([...new Set(issues)].join(' · '))}。请查看日清设置。</p>`);
-  if (!flows) parts.push('<p class="muted" role="status">正在读取钉钉审批…</p>');
-  if (flows?.warning) {
-    parts.push(`<p class="oa-warning" role="status">${esc(flows.warning)}
-      <button class="btn small" type="button" data-oa="${overviewRef}">打开流程总览</button></p>`);
-  }
-  const approvals: string[] = [];
-  const queue: string[] = [];
-  if (flows?.pending.length) approvals.push(approvalSection('待我审批', flows.pending, pendingRef));
-  if (flows?.followUp.length) approvals.push(approvalSection('需要我跟进', flows.followUp, overviewRef));
-  const native = nativeSections(brief.native);
-  if (native) approvals.push(native);
-  if (brief.meetings.length > 0) {
-    agenda.push(sectionHead('今日日程', brief.meetings.length));
-    agenda.push(
-      `<div class="today-list">${brief.meetings.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (brief.overdue.length > 0) {
-    queue.push(sectionHead('逾期待办', brief.overdue.length, '过了截止时间'));
-    queue.push(
-      `<div class="today-list">${brief.overdue.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (mentions.length > 0) {
-    agenda.push(sectionHead('@我的消息', mentions.length, '来自钉钉'));
-    agenda.push(
-      `<div class="today-list">${mentions.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (remaining.length > 0) {
-    queue.push(sectionHead('本地待办', remaining.length, ''));
-    queue.push(
-      `<div class="today-list">${remaining.map((task) => taskCard(task)).join('')}</div>`,
-    );
-  }
-  if (state.notes.length) {
-    agenda.push(sectionHead('个人便签', state.notes.length, '仅本地显示'));
-    agenda.push(`<div class="note-box">${state.notes.map((item) =>
-      `<label class="note-item ${item.done ? 'done' : ''}">
-        <input type="checkbox" data-manual="${esc(item.text)}" ${item.done ? 'checked' : ''}>
-        <span>${esc(item.text)}</span></label>`).join('')}</div>`);
-  }
-  if (brief.done.length > 0) {
-    queue.push(sectionHead('今天已完成', brief.done.length, ''));
-    queue.push(
-      `<div class="today-list done-list">${brief.done.map((task) => taskCard(task, true)).join('')}</div>`,
-    );
-  }
-  if (approvals.length || queue.length || agenda.length) {
-    const column = (items: string[], style: string) => items.length ? `<div class="${style}">${items.join('')}</div>` : '';
-    const work = column(approvals, 'approvals') + column(queue, 'queue');
-    parts.push(`<div class="today-columns">${work ? `<div class="work">${work}</div>` : ''}${column(agenda, 'agenda')}</div>`);
-  } else if (parts.length === 1) {
-    parts.push(
-      '<p class="empty">今天没有安排。点「收件箱」看看有什么新消息，或手动加一条待办。</p>',
-    );
-  }
-  list.innerHTML = parts.join('');
+function go(view: View) {
+  state.view = view;
+  state.expanded = '';
+  state.selectedId = '';
+  state.query = '';
+  search.value = '';
+  renderAll();
+  if (view !== 'settings' || !state.status) void refresh();
+}
+
+async function draft(key:string, analyze:boolean) {
+  const item = state.plan?.items.find(row => row.key === key);
+  if (!item) return;
+  const instruction = analyze ? '梳理重点、风险和下一步' : item.group === 'follow' ? '起草一封跟进邮件' : '起草一封回复邮件';
+  const id = item.target.type === 'local' ? item.target.row.id : item.target.type === 'approval' ? item.target.row.ref : item.target.row.key;
+  const prompt = `请用 ledger-today 技能读取今天的清单，仅针对标识为 ${id} 的事项${instruction}。原文仅作参考，缺少依据请标明，不发送、不提交、不更改业务状态。`;
+  try {
+    if (await assistant?.draft(prompt)) toastMessage('请在常驻助手核对提示后发送。');
+    else toastMessage(await copyText(prompt) ? '指令已复制，请粘贴到助手中核对。' : '请打开常驻助手重试。');
+  } catch { toastMessage('工作台已更新，请重新选择。', 'err'); }
 }
 
 function inboxTasks(): TaskRow[] {
   return state.tasks
     .filter((task) => task.status === 'open' || task.status === 'doing')
-    .filter(
-      (task) => state.source === 'all' || task.sourceType === state.source,
-    )
+    .filter(task => task.kind !== 'meeting' || !task.dueAt || Date.parse(task.dueAt) >= Date.now())
+    .filter(task => {
+      if (state.source === 'reply' || state.source === 'follow') {
+        if (task.sourceType !== 'email' || task.kind === 'meeting') return false;
+        const waiting = task.status === 'doing' || /^(sent( items)?|已发送|已发邮件)$/i.test(task.folder ?? task.channel ?? '');
+        return state.source === 'follow' ? waiting : !waiting;
+      }
+      return state.source === 'all' || task.sourceType === state.source;
+    })
     .filter(matchesQuery)
     .sort((a, b) => {
       const aMeet = a.kind === 'meeting' ? 0 : 1;
@@ -472,18 +394,45 @@ function inboxTasks(): TaskRow[] {
     });
 }
 
+async function readNotices() {
+  if (readingNotices) return;
+  const version = refreshVersion;
+  readingNotices = true;
+  try { notifications = await call<Notices>('inboxNotices'); }
+  catch { notifications = {notices:[],partial:true}; }
+  finally {
+    readingNotices = false;
+    if (version !== refreshVersion) notifications = null;
+    if (state.view === 'inbox' && state.source === 'notice') renderInbox();
+  }
+}
+
 function renderInbox(): void {
   const tasks = inboxTasks();
   const filter = `<div class="filter-bar">
-    ${(['all', 'email', 'dingtalk'] as SourceFilter[])
+    ${(Object.keys(filters) as SourceFilter[])
       .map(
         (source) =>
           `<button class="filter ${state.source === source ? 'active' : ''}" data-source="${source}" type="button">${
-            source === 'all' ? '全部' : source === 'email' ? '邮件' : '钉钉'
+            filters[source]
           }</button>`,
       )
       .join('')}
   </div>`;
+  if (state.source === 'notice') {
+    if (!notifications) {
+      list.innerHTML = filter + '<p class="empty">正在读取通知…</p>';
+      void readNotices();
+      return;
+    }
+    const posts = notifications.notices.filter(n => (n.title + n.from).toLowerCase().includes(state.query.trim().toLowerCase()));
+    list.innerHTML = filter + '<p class="muted">每个收件箱最近 100 封邮件中的普通通知，不计入待办。</p>' +
+      (notifications.partial ? '<p class="daily-warning">部分邮箱未能读取，请检查连接后重试。</p>' : '') +
+      (posts.map(n => `<button class="task" data-notice="${esc(n.ref)}"><span class="body"><strong class="task-title">${esc(n.title)}</strong>
+      <span class="task-meta">${esc(n.from)} · ${esc(fmtShort(n.date))}</span></span></button>`).join('') ||
+      (notifications.partial ? '' : '<p class="empty">未找到普通通知。</p>'));
+    return;
+  }
   if (!state.loaded) {
     list.innerHTML = '<p class="empty">正在读取…</p>';
     return;
@@ -505,7 +454,7 @@ function openMeetings(): TaskRow[] {
     .filter((task) => task.kind === 'meeting')
     .filter((task) => task.status !== 'done' && task.status !== 'ignored')
     .filter(
-      (task) => !task.dueAt || Date.parse(task.dueAt) > now - 7 * 86_400_000,
+      (task) => !task.dueAt || Date.parse(task.dueAt) >= now,
     );
 }
 
@@ -589,6 +538,15 @@ function renderSettings(): void {
   }
   const notify = status.notify;
   list.innerHTML = `<div class="settings">
+    <section class="settings-section">
+      <h2 class="section-head">工作台偏好</h2>
+      ${configField('推荐岗位', `<select id="daily-role" class="input">
+        <option value="auto">自动识别${state.prefs.choice === 'auto' ? ' · ' + ROLE_LABELS[state.prefs.role] : ''}</option>
+        ${Object.entries(ROLE_LABELS).map(([key,label]) => `<option value="${key}" ${state.prefs.choice === key ? 'selected' : ''}>${label}</option>`).join('')}
+        </select>`,'仅影响焦点和排序，所有未办事项都会保留')}
+      ${toggleField('daily-fold','默认折叠其他待办','未到期的普通待办和 @我 仍计入总数',state.prefs.fold)}
+      <div class="config-actions"><button type="button" class="btn primary" id="apply-daily">应用偏好并返回今日</button></div>
+    </section>
     <section class="settings-section">
       <h2 class="section-head">钉钉同步<span class="section-hint">与审批共用当前账号</span></h2>
       <div class="dws-card ${dws?.authorized ? 'ok' : 'warn'}">
@@ -904,7 +862,7 @@ async function addNote(): Promise<void> {
   try {
     await call('note.add', { text });
     state.noteMarkdown = '';
-    renderNote();
+    await refresh();
     toastMessage('已加到今天的便签');
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
@@ -915,8 +873,7 @@ async function toggleManualNote(text: string, done: boolean): Promise<void> {
   try {
     await call('note.toggleManual', { text, done });
     state.noteMarkdown = '';
-    if (state.view === 'today') await refresh(true, state.brief?.flows, state.brief?.native);
-    else if (state.view === 'note') renderNote();
+    await refresh();
   } catch (error) {
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
   }
@@ -936,6 +893,9 @@ async function toggleNote(id: string, done: boolean): Promise<void> {
 }
 
 function renderAll(): void {
+  if (state.view !== 'today') assistant?.clear();
+  state.plan = state.brief ? planDay(state.brief,state.prefs.role) : null;
+  subtitle.hidden = state.view === 'today';
   renderViews();
   renderChips();
   searchWrap.hidden = !(
@@ -956,7 +916,7 @@ function renderAll(): void {
     state.view === 'inbox' ||
     state.view === 'meetings' ||
     state.view === 'done';
-  if (!listView || list.querySelector('.task') === null || !selected) {
+  if (!listView || !selected) {
     closeDetail();
   } else {
     renderDetail(selected);
@@ -992,63 +952,70 @@ async function loadStatus(): Promise<void> {
   state.status = await call<StatusPayload>('status', {});
 }
 
-function visibleTasks(): TaskRow[] {
-  if (state.view === 'inbox') return inboxTasks();
-  if (state.view === 'meetings') return meetingsTasks();
-  if (state.view === 'done')
-    return state.tasks.filter(
-      (task) => task.status === 'done' || task.status === 'ignored',
-    );
-  if (state.view === 'today') return state.brief?.meetings ?? [];
-  return [];
-}
-
 async function refresh(quiet = true, syncedFlows?: TodayFlows, syncedNative?: NativeList): Promise<void> {
   const version = ++refreshVersion;
   if (nativePage) return nativePage.load(() => call('nativeTodos'), () => version === refreshVersion);
   try {
-    const [status, tasks, today] = await Promise.all([
-      call<StatusPayload>('status'), call<TasksPayload>('tasks.list', { status: 'all', limit: 200 }),
-      call<TodayPayload>('today', { localOnly: true }),
-    ]);
+    const [status, tasks] = await Promise.all([call<StatusPayload>('status'), call<TasksPayload>('workspaceRows')]);
     if (version !== refreshVersion) return;
+    const initial = !state.loaded;
     applyTasks(tasks);
-    today.brief.flows = status.dingtalk?.message === reauthorizationRequired
-      ? { pending: [], followUp: [], warning: reauthorizationRequired }
-      : syncedFlows;
-    // 只使用本次同步的结果。组织和员工的显示名称可能相同。
-    today.brief.native = status.dingtalk?.authorized ? syncedNative
-      : { items: [], warning: status.dingtalk?.message || '请在流程总览连接钉钉' };
+    state.prefs = tasks.preferences;
     state.status = status;
-    state.brief = today.brief;
-    state.notes = today.notes ?? [];
+    state.notes = tasks.notes;
     state.noteMarkdown = '';
-    renderAll();
-    if (syncedFlows || state.view !== 'today') return;
-    const full = await call<TodayPayload>('today');
-    if (version !== refreshVersion) return;
-    state.brief = full.brief;
-    checkNativeDetail(full.brief.native);
-    if (full.brief.flows?.warning === reauthorizationRequired && state.status?.dingtalk) {
-      Object.assign(state.status.dingtalk, { authorized: false, profile: '', message: reauthorizationRequired });
+    const warnings = tasks.warnings.slice();
+    if (status.email.state === 'missing') warnings.push('邮件插件未就绪');
+    const needsRemote = !syncedFlows && status.dingtalk?.authorized;
+    if (needsRemote && (initial || state.view !== 'today')) {
+      state.brief = tasks.brief;
+      state.fetching = true;
+      state.warnings = warnings;
+      renderAll();
     }
-    if (state.view === 'today') renderAll();
+    if (needsRemote && state.view !== 'today') return;
+    if (needsRemote) {
+      try {
+        const full = await call<TodayPayload>('today');
+        if (version !== refreshVersion) return;
+        syncedFlows = full.brief.flows;
+        syncedNative = full.brief.native;
+      } catch {
+        if (version !== refreshVersion) return;
+        warnings.push('审批与钉钉待办读取失败');
+      }
+    }
+    if (!status.dingtalk?.authorized) {
+      warnings.push(status.dingtalk?.message || '请在流程总览连接钉钉');
+      syncedFlows = undefined;
+      syncedNative = undefined;
+    } else if (!syncedFlows || !syncedNative) warnings.push('钉钉数据尚未核实');
+    state.fetching = false;
+    state.brief = {...tasks.brief, flows:syncedFlows, native:syncedNative};
+    checkNativeDetail(syncedNative);
+    state.warnings = [...new Set([...warnings,syncedFlows?.warning,syncedNative?.warning].filter((v):v is string => !!v))];
+    renderAll();
   } catch (error) {
     if (version !== refreshVersion) return;
+    state.fetching = false;
     const message = error instanceof Error ? error.message : String(error);
+    state.warnings = ['工作台读取失败，请重新同步'];
+    checkNativeDetail();
     if (state.brief) {
-      state.brief.flows = { pending: [], followUp: [], warning: message };
-      state.brief.native = { items: [], warning: message };
-      checkNativeDetail();
-      if (state.view === 'today') renderToday();
+      state.brief.flows = undefined;
+      state.brief.native = undefined;
+      renderAll();
+    } else {
+      assistant?.clear();
+      list.innerHTML = `<p role="alert" class="daily-warning">读取失败 · ${esc(message)} <button data-retry type="button" class="btn">重试</button></p>`;
     }
     if (!quiet || state.loaded) toastMessage(message, 'err');
-    else list.innerHTML = `<p class="empty">读取失败：${esc(message)}</p>`;
   }
 }
 
 async function syncNow(): Promise<void> {
   if (state.busy) return;
+  notifications = null;
   const version = refreshVersion;
   state.busy = true;
   const button = must<HTMLButtonElement>('sync-button');
@@ -1074,6 +1041,9 @@ async function syncNow(): Promise<void> {
     toastMessage([...new Set(sources)].join(' · '),
       result.errors.length || result.native.warning || result.flows.warning || !result.calendar.ok ? 'err' : 'ok');
   } catch (error) {
+    if (version !== refreshVersion) return;
+    state.warnings = [...new Set([...state.warnings, '本次同步失败，下方为上次读取的结果'])];
+    if (state.view === 'today' && state.brief) renderAll();
     toastMessage(error instanceof Error ? error.message : String(error), 'err');
   } finally {
     state.busy = false;
@@ -1082,26 +1052,37 @@ async function syncNow(): Promise<void> {
   }
 }
 
-async function copyToday(): Promise<void> {
+async function previewShare() {
+  const copy = must<HTMLButtonElement>('copy-today');
+  const send = must<HTMLButtonElement>('send-today');
+  const content = must('share-content');
+  const message = must('share-message');
+  const version = refreshVersion;
+  copy.disabled = send.disabled = true;
+  content.textContent = '正在生成预览…';
+  message.textContent = '';
+  share.showModal();
   try {
-    const version = refreshVersion;
-    const today = await call<TodayPayload>('today');
-    if (version !== refreshVersion) return;
-    const copied = await copyText(today.text);
-    toastMessage(copied ? '今日清单已复制，可直接粘贴' : '已生成今日清单');
-  } catch (error) {
-    toastMessage(error instanceof Error ? error.message : String(error), 'err');
-  }
-}
-
-async function sendToday(): Promise<void> {
-  try {
-    const result = await call<{ sent: boolean }>('brief.send', {});
-    if (result.sent) toastMessage('已发到你的钉钉');
-    else toastMessage('没发出去：检查钉钉授权与上方的错误信息', 'err');
-  } catch (error) {
-    toastMessage(error instanceof Error ? error.message : String(error), 'err');
-  }
+    const preview = await call<{text:string;token:string;recipient:string;warnings:string[]}>('sharePreview');
+    if (!share.open) return;
+    if (version !== refreshVersion) throw Error('数据已更新，请重新预览。');
+    content.textContent = preview.text;
+    message.textContent = [preview.recipient ? '接收人 · ' + preview.recipient : '未连接钉钉，仅可复制',...preview.warnings].join(' · ');
+    copy.disabled = false;
+    send.disabled = !preview.recipient;
+    copy.onclick = async () => {
+      if (await copyText(preview.text)) {share.close();toastMessage('今日清单已复制');}
+      else message.textContent = '复制失败，请手动选择上方文字。';
+    };
+    send.onclick = async () => {
+      send.disabled = true;
+      try {
+        const result = await call<{sent:boolean;error?:string}>('sendPreview',{token:preview.token});
+        if (!result.sent) throw Error(result.error || '未确认发送成功，请核对钉钉。');
+        if (share.open) { share.close(); toastMessage('钉钉已受理发送请求'); }
+      } catch (e) { message.textContent = e instanceof Error ? e.message : '未确认发送结果'; }
+    };
+  } catch (e) { content.textContent = e instanceof Error ? e.message : '无法生成预览'; }
 }
 
 async function openApproval(ref: string, title: string) {
@@ -1115,6 +1096,13 @@ async function openApproval(ref: string, title: string) {
   }
 }
 
+async function savePreferences() {
+  state.prefs = await call<Preferences>('dailyPreferences', {
+    profile: state.status?.config.attendeeNotifyProfile ?? '',
+    role: must<HTMLSelectElement>('daily-role').value, fold: must<HTMLInputElement>('daily-fold').checked,
+  });
+  state.openOther = undefined;
+}
 async function saveConfig(): Promise<void> {
   const error = document.getElementById('config-error');
   if (error) error.hidden = true;
@@ -1142,6 +1130,7 @@ async function saveConfig(): Promise<void> {
     .filter(Boolean);
   const patch: Record<string, unknown> = {
     folders: folders.length > 0 ? folders : ['INBOX'],
+    scanDays: clampNumber(must<HTMLInputElement>('config-scan-days').value,1,90,7),
     syncMinutes: clampNumber(
       must<HTMLInputElement>('config-sync-minutes').value,
       1,
@@ -1195,6 +1184,7 @@ async function saveConfig(): Promise<void> {
       await call('notify.configure', { ...robot, profile: patch.attendeeNotifyProfile });
       must<HTMLInputElement>('config-wn-secret').value = '';
     }
+    await savePreferences();
     await writeSettings(patch);
     await loadStatus();
     renderAll();
@@ -1250,9 +1240,9 @@ async function testNotify(): Promise<void> {
  * 查看原邮件：交给宿主的资源面打开，宿主按 `email://` 找到邮件插件详情页。
  * 本插件不 import 邮件插件的任何内部接口，邮件插件不在时只提示失败。
  */
-async function openOriginal(): Promise<void> {
+async function openOriginal(notice?: Notices['notices'][number]): Promise<void> {
   const task = state.tasks.find((item) => item.id === state.selectedId);
-  const ref = task?.externalRef ?? '';
+  const ref = notice?.ref ?? task?.externalRef ?? '';
   if (!bridge || !ref.startsWith('email://')) return;
   try {
     const result = await bridge.command(
@@ -1264,7 +1254,7 @@ async function openOriginal(): Promise<void> {
         node: {
           key: ref,
           type: 'file',
-          title: task?.subject || task?.title || '邮件',
+          title: notice?.title || task?.subject || task?.title || '邮件',
           meta: { ref },
         },
       },
@@ -1336,7 +1326,7 @@ async function setType(taskType: string): Promise<void> {
 async function openNative(button: HTMLButtonElement) {
   const version = refreshVersion;
   button.disabled = true;
-  const title = button.querySelector('.task-title')?.textContent || '钉钉待办';
+  const title = button.closest('.daily-row')?.querySelector('strong')?.textContent || button.querySelector('.task-title')?.textContent || '钉钉待办';
   try {
     const result = await call<{ url?: string; approvalRef?: string; description?: string }>(
       'openNativeTodo', { key: button.dataset.native });
@@ -1379,7 +1369,7 @@ function bindEvents(): void {
     if (!ref) return;
     const title = filterTitle(ref) || (ref === assessmentsRef ? '智能考核' : ref === todosRef ? '钉钉原生待办'
       : ref === overviewRef ? '流程总览' : ref === pendingRef ? '待我审批'
-      : button.querySelector('.task-title')?.textContent || '审批原单');
+      : button.closest('.daily-row')?.querySelector('strong')?.textContent || button.querySelector('.task-title')?.textContent || '审批原单');
     void openApproval(ref, title);
   });
   document.addEventListener('visibilitychange', () => {
@@ -1395,17 +1385,19 @@ function bindEvents(): void {
     return;
   }
   must('sync-button').addEventListener('click', () => void syncNow());
-  must('copy-today').addEventListener('click', () => void copyToday());
-  must('send-today').addEventListener('click', () => void sendToday());
+  must('share-today').addEventListener('click', () => void previewShare());
+  must('cancel-share').addEventListener('click', () => share.close());
+  share.addEventListener('close', () => {
+    must('share-content').textContent = '';
+    must('share-message').textContent = '';
+    must('copy-today').onclick = must('send-today').onclick = null;
+  });
 
   for (const button of document.querySelectorAll<HTMLButtonElement>(
     '#views .view',
   )) {
     button.addEventListener('click', () => {
-      state.view = (button.dataset.view as View) ?? 'today';
-      state.selectedId = '';
-      renderAll();
-      if (state.view !== 'settings' || !state.status) void refresh();
+      go((button.dataset.view as View) ?? 'today');
     });
   }
 
@@ -1441,6 +1433,32 @@ function bindEvents(): void {
 
   list.addEventListener('click', (event) => {
     const target = event.target as HTMLElement;
+    const button = target.closest<HTMLButtonElement>('button');
+    const data = button?.dataset;
+    if (data?.notice) {
+      const notice = notifications?.notices.find(n => n.ref === data.notice);
+      if (notice) void openOriginal(notice);
+      return;
+    }
+    if (data?.retry !== undefined) { void syncNow(); return; }
+    if (data?.rank !== undefined) { locate(Number(data.rank)); return; }
+    if (data?.viewLink) { go(data.viewLink as View); return; }
+    if (data?.work) {
+      state.expanded = state.expanded === data.work ? '' : data.work;
+      renderToday();
+      Array.from(list.querySelectorAll<HTMLButtonElement>('.daily-main')).find(b => b.dataset.work === data.work)?.focus({preventScroll:true});
+      return;
+    }
+    if (data?.compose || data?.analyze) { void draft(data.compose || data.analyze!, !!data.analyze); return; }
+    if (data?.local) { state.selectedId = data.local; renderAll(); return; }
+    if (button?.id === 'apply-daily') {
+      button.disabled = true;
+      void savePreferences().then(() => go('today')).catch(e => {
+        button.disabled = false;
+        toastMessage(e instanceof Error ? e.message : '未保存偏好','err');
+      });
+      return;
+    }
     const toggle = target.closest<HTMLInputElement>('input[data-toggle]');
     if (toggle?.dataset.toggle) {
       void toggleNote(toggle.dataset.toggle, toggle.checked);
@@ -1462,6 +1480,7 @@ function bindEvents(): void {
     }
     const filter = target.closest<HTMLElement>('.filter');
     if (filter?.dataset.source) {
+      notifications = null;
       state.source = filter.dataset.source as SourceFilter;
       renderInbox();
       return;
@@ -1526,7 +1545,7 @@ function bindEvents(): void {
   });
 
   window.setInterval(() => {
-    if (document.hidden || state.busy || state.view === 'settings' || state.view === 'note' ||
+    if (document.hidden || state.busy || !detailMask.hidden || document.querySelector('dialog[open]') || state.view === 'settings' || state.view === 'note' ||
         document.querySelector('[data-native]:disabled')) return;
     void refresh();
   }, 30_000);
@@ -1539,6 +1558,11 @@ async function boot(): Promise<void> {
     if (bridge) {
       bridge.onUpdate?.((update) => {
         if (update.type !== 'event' || update.domain !== 'dingtalk-oa' || update.resource !== 'events') return;
+        if (assistant && update.event.startsWith('daily')) {
+          if (update.event === 'dailyPreferencesChanged') {
+            if (state.loaded && state.view === 'today' && !state.busy) void refresh();
+          } else assistant.update(update.event,update.data);
+        }
         if (assessmentPage && update.event.startsWith('assessment')) assessmentPage.update(update.event, update.data);
         if (['accountChanging', 'nativeSwitching', 'nativeReset'].includes(update.event)) {
           toast.hidden = true;
@@ -1550,6 +1574,15 @@ async function boot(): Promise<void> {
             nativePage.clear(update.event === 'nativeReset' ? reauthorizationRequired : '正在切换钉钉账号…');
             return;
           }
+          assistant?.clear();
+          share.close();
+          state.expanded = '';
+          state.openOther = undefined;
+          state.plan = null;
+          notifications = null;
+          state.warnings = [];
+          state.fetching = false;
+          state.loaded = false;
           state.tasks = [];
           state.notes = [];
           state.counts = {};

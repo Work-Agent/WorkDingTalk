@@ -35,6 +35,22 @@ if (!bridge || !frame) {
   }
 
   const ports = new Set<MessagePort>();
+  let visible = !document.hidden;
+  let dailyId = '';
+  if (ref === 'dingtalk-oa://ledger/today') {
+    const lifecycle = bridge as WorkStudioBridge & {
+      onVisibilityChange?: (handler: (visible:boolean) => void) => void;
+      onClose?: (handler: () => Promise<void>) => void;
+    };
+    lifecycle.onVisibilityChange?.(value => {
+      visible = value;
+      for (const port of ports) port.postMessage({type:'visibility',visible});
+    });
+    lifecycle.onClose?.(async () => {
+      if (dailyId) await bridge.command('dingtalk-oa','dingtalk-oa','dailyContext',
+        {workspaceId:bridge.workspaceId, id:dailyId, operation:'hide'}).catch(() => undefined);
+    });
+  }
 
   async function handle(port: MessagePort, message: CallMessage): Promise<void> {
     const [a, b, c, d] = message.args;
@@ -42,6 +58,8 @@ if (!bridge || !frame) {
       let data: unknown;
       switch (message.method) {
         case 'command':
+          if (c === 'dailyContext' && d && typeof d === 'object' && 'operation' in d && 'id' in d &&
+              d.operation === 'show' && typeof d.id === 'string') dailyId = d.id;
           data = await bridge!.command(a as string, b as string, c as string, d);
           break;
         case 'ls':
@@ -86,10 +104,11 @@ if (!bridge || !frame) {
 
   window.addEventListener('message', (event: MessageEvent<unknown>) => {
     const message = event.data as { type?: string } | null;
-    if (!message || message.type !== 'workstudio:hello') return;
+    if (event.source !== frame.contentWindow || !message || message.type !== 'workstudio:hello') return;
     const port = event.ports[0];
     if (!port) return;
     ports.add(port);
+    port.postMessage({type:'visibility',visible});
     port.onmessage = (incoming: MessageEvent<CallMessage>) => {
       void handle(port, incoming.data);
     };

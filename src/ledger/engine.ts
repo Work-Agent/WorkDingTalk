@@ -23,6 +23,10 @@ import { onAccountTransition, reader, withApprovalAccount } from '../live-engine
 import { needsDingTalkReauthorization, reauthorizationRequired } from '../dingtalk-read-status.js';
 import { activeOverview } from '../live-approval-engine.js';
 import { briefMarkdown, buildBrief, mergeToday, todayFlows, type TodayFlows } from './brief.ts';
+import { randomUUID } from 'node:crypto';
+import { DailyContext } from './daily-context.ts';
+import { inferRoleType, validRole } from './role.ts';
+import { focusCard, planDay, type Preferences } from './workday.ts';
 import { createClassifier } from './classifier.ts';
 import { ingestCalendar, ingestMessage } from './dingtalk-source.ts';
 import { DwsClient, parseJsonOutput } from './dws.ts';
@@ -39,7 +43,7 @@ import {
   toggleManualItem,
   writeNote,
 } from './note.ts';
-import { syncMail } from './mail-source.ts';
+import { syncMail, inboxNotices } from './mail-source.ts';
 import {
   meetingCardButton,
   meetingDetectedCard,
@@ -57,6 +61,7 @@ import {
   toIso,
   WRITABLE_SETTING_KEYS,
   type LedgerConfig,
+  type RoleType,
   type SyncResult,
   type TaskKind,
   type TaskRow,
@@ -88,6 +93,18 @@ let connecting: Promise<void> | undefined;
 let calendarRequest: Promise<CalendarSyncResult> | undefined;
 let sendingBrief = false;
 let switchingAccount = false;
+let detectedRole: RoleType = 'general';
+const dailyContext = new DailyContext();
+let sharePreview: { token: string; title: string; text: string; expires: number } | undefined;
+function preferences(): Preferences {
+  const ledger = requireStore();
+  const saved = ledger.meta('dailyRole');
+  return {
+    choice: validRole(saved) ? saved : 'auto',
+    role: validRole(saved) ? saved : detectedRole,
+    fold: ledger.meta('dailyFold') !== 'open',
+  };
+}
 let expiredProfile: string | undefined;
 const sendingReminders = new Set<string>();
 
@@ -105,7 +122,7 @@ async function refreshNote(force = false): Promise<void> {
   try {
     const dateKey = localDateKey();
     const notesDir = join(active.dataDir, 'notes');
-    const tasks = store.list({});
+    const tasks = store.workspaceRows();
     const markdown = buildNote(
       tasks,
       dateKey,
@@ -483,7 +500,50 @@ function disconnect() {
   void assessments?.disconnect();
   assessments = undefined;
   store?.selectProfile(null);
+  detectedRole = 'general';
+  dailyContext.clear();
+  sharePreview = undefined;
   connectionMessage = '正在切换钉钉账号';
+}
+
+/** 按当前登录人（钉钉通讯录姓名对应的岗位/部门）自动决定工作台岗位。 */
+async function loadCurrentRole(client: DwsClient): Promise<void> {
+  const profile = client.account.profile;
+  const userId = profile.split(':')[1] ?? '';
+  let role: RoleType = 'general';
+  try {
+    if (userId) {
+      const response = await client.contact([userId]);
+      const rows = Array.isArray(response?.result) ? response.result : [];
+      let title = '';
+      const departments: string[] = [];
+      for (const raw of rows) {
+        const row = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {};
+        const model = row.orgEmployeeModel && typeof row.orgEmployeeModel === 'object'
+          ? (row.orgEmployeeModel as Record<string, unknown>)
+          : row;
+        if (model.userId && model.userId !== userId) continue;
+        if (model.corpId && model.corpId !== profile.split(':')[0]) continue;
+        if (!title && typeof model.orgTitle === 'string') title = model.orgTitle;
+        if (Array.isArray(model.depts)) {
+          for (const dept of model.depts) {
+            if (!dept || typeof dept !== 'object') continue;
+            const entry = dept as Record<string, unknown>;
+            for (const key of ['deptName', 'deptPathName']) {
+              if (typeof entry[key] === 'string' && entry[key]) departments.push(entry[key] as string);
+            }
+          }
+        }
+      }
+      role = inferRoleType({ title, departments });
+    }
+  } catch {
+    role = 'general';
+  }
+  if (dws === client) {
+    detectedRole = role;
+    if (role !== 'general') scope?.events.emit('dailyPreferencesChanged');
+  }
 }
 
 async function connect(active: PluginScope, version: number) {
@@ -504,6 +564,7 @@ async function connect(active: PluginScope, version: number) {
     assessments = new Assessments(nativeTodos, oa, session.account.profile, active.secrets, () => session === dws,
       (event, data) => active.events.emit(event, data));
     store?.selectProfile(state.profile.profile);
+    void loadCurrentRole(session);
     connectionMessage = '已连接';
     listenerRetryDelay = 5000;
     startSources(active);
@@ -524,6 +585,9 @@ async function connect(active: PluginScope, version: number) {
     void assessments?.disconnect();
     assessments = undefined;
     store?.selectProfile(null);
+    detectedRole = 'general';
+    dailyContext.clear();
+    sharePreview = undefined;
     connectionMessage = error instanceof Error && /授权|连接|权限/.test(error.message)
       ? error.message : '钉钉运行程序异常，请检查插件安装';
   }
@@ -543,6 +607,9 @@ function expireSession(client: DwsClient) {
   void assessments?.disconnect();
   assessments = undefined;
   store?.selectProfile(null);
+  detectedRole = 'general';
+  dailyContext.clear();
+  sharePreview = undefined;
   connectionMessage = reauthorizationRequired;
   activeOverview().invalidate();
   scope?.events.emit('nativeReset');
@@ -782,7 +849,15 @@ async function maybeSendBrief(
       await checkConnection();
       if (client !== dws) return false;
     }
-    const brief = buildBrief(ledger.list({ status: 'all', limit: 500 }), now);
+    // 主动推送沿用原有近期摘要范围。页面可查全部未处理事项，不扩大自动外发内容。
+    const brief = buildBrief(ledger.workspaceRows(now), now);
+    const midnight = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate()+1);
+    const since = new Date(now.getFullYear(), now.getMonth(), now.getDate()-7);
+    brief.mentions = brief.mentions.filter(row => !row.receivedAt || localDateKey(new Date(row.receivedAt)) === day);
+    brief.tasks = brief.tasks.filter(row => row.dueAt ? Date.parse(row.dueAt) < tomorrow.getTime()
+      : row.receivedAt && Date.parse(row.receivedAt) >= since.getTime()).slice(0, 12);
+    brief.overdue = brief.overdue.filter(row => row.dueAt && Date.parse(row.dueAt) < midnight.getTime());
     brief.flows = flows;
     const result = await notify(active, {
       title: `今日日清 · ${brief.day}`,
@@ -977,6 +1052,25 @@ async function emailProbe(): Promise<Record<string, unknown>> {
       message: `读不到邮件：${error instanceof Error ? error.message : String(error)}`,
     };
   }
+}
+
+// 每个来源独立报告覆盖范围，失败或首次同步前不能宣称已清。
+function dailyWarnings(config: LedgerConfig) {
+  const ledger = requireStore();
+  const warnings: string[] = [];
+  const last = ledger.meta('lastSyncResult');
+  const mail = last ? parseJsonOutput(last) as Partial<SyncResult> | null : null;
+  if (!last || !mail?.accounts) warnings.push('邮件尚未同步或没有可用邮箱');
+  else if (mail.errors?.length || mail.failed) warnings.push('部分邮件未能同步');
+  else if (!mail.finishedAt || localDateKey(new Date(mail.finishedAt)) !== localDateKey()) warnings.push('邮件尚未同步到今天');
+  if (!dws) warnings.push(connectionMessage || '钉钉未连接');
+  else {
+    if (config.dingtalkCalendar && (localDateKey(new Date(ledger.meta('calendarLastAt') || 0)) !== localDateKey() || ledger.meta('calendarLastError')))
+      warnings.push('钉钉日程未同步');
+    if (config.dingtalkListen && (!ledger.meta('listenerReadyAt') || ledger.meta('listenerLastError')))
+      warnings.push('@我监听未就绪');
+  }
+  return warnings;
 }
 
 function dingtalkStatus() {
@@ -1347,6 +1441,83 @@ const plugin = definePlugin({
         throw new Error(expiredProfile ? reauthorizationRequired : '无法核实当前账号仍是待办执行人，请刷新后重试。');
       },
     },
+    'ledger.inboxNotices': {
+      summary: '只读查看最近的普通通知，不计为待办',
+      args: {},
+      expose: { agent: false },
+      run: async (_,ctx) => inboxNotices(ctx.access,requireStore()),
+    },
+    'ledger.workspaceRows': {
+      summary: '读取当前工作台未完成事项、近期处理记录和本机便签',
+      args: {},
+      expose: { agent: false },
+      run: async (_input, ctx) => {
+        await checkConnection();
+        const ledger = requireStore();
+        const now = new Date();
+        const tasks = ledger.workspaceRows(now);
+        return { tasks, brief: buildBrief(tasks, now), counts: ledger.counts(),
+          lastSyncAt: ledger.meta('lastSyncAt'), preferences: preferences(), warnings: dailyWarnings(configOf(ctx)),
+          notes: scope ? readManualItems(join(scope.dataDir, 'notes'), localDateKey(now)) : [] };
+      },
+    },
+    'ledger.dailyPreferences': {
+      summary: '仅为当前组织和账号保存工作台排序与折叠偏好',
+      args: { role: {type:'string',required:true}, fold: {type:'boolean',required:true},
+        profile: {type:'string',required:true} },
+      expose: { agent: false },
+      run: async input => {
+        await checkConnection();
+        if (input.profile !== (dws?.account.profile ?? '')) throw Error('账号已切换，请刷新');
+        if ((input.role !== 'auto' && !validRole(input.role)) || typeof input.fold !== 'boolean')
+          throw Error('工作台偏好无效');
+        requireStore().setMeta('dailyRole', input.role);
+        requireStore().setMeta('dailyFold', input.fold ? 'fold' : 'open');
+        scope?.events.emit('dailyPreferencesChanged');
+        return preferences();
+      },
+    },
+    'ledger.dailyContext': {
+      summary: '在当前日清和同一工作区助手之间定位事项，草稿须本人发送',
+      args: { workspaceId: {type:'string',required:true}, id:{type:'string'}, operation:{type:'string',required:true},
+        index: {type:'number'}, payload:{type:'string',display:'secret'} },
+      expose: { agent: false },
+      run: async input => {
+        if (switchingAccount) throw Error('正在切换账号');
+        return dailyContext.run(input, (name, marker) => scope?.events.emit(name, marker));
+      },
+    },
+    'ledger.sharePreview': {
+      summary: '预览可复制或发送给本人的日清，不传出便签、群消息和原生待办',
+      args: {},
+      expose: { agent:false },
+      run: async (_input, ctx) => {
+        await checkConnection();
+        const version = generation;
+        const flows = await readFlows();
+        if (version !== generation) throw Error('账号已切换，请重试');
+        const brief = buildBrief(requireStore().workspaceRows());
+        brief.flows = flows;
+        const token = randomUUID();
+        const text = briefMarkdown(brief, true);
+        sharePreview = { token, text, title: `今日日清 · ${brief.day}`, expires: Date.now() + 120_000 };
+        return { token, text, recipient: dws ? dingtalkStatus().profile : '', warnings: dailyWarnings(configOf(ctx)) };
+      },
+    },
+    'ledger.sendPreview': {
+      summary: '按刚刚确认的清单原文发送至本人钉钉',
+      args: {token:{type:'string',required:true,display:'secret'}},
+      expose: {agent:false},
+      run: async input => {
+        await checkConnection();
+        const preview = sharePreview;
+        if (!scope || !dws || !preview || preview.token !== input.token || Date.now() > preview.expires)
+          throw Error('预览已过期或账号已切换，请重新核对。');
+        sharePreview = undefined;
+        const result = await notify(scope, {title:preview.title,text:preview.text});
+        return {sent:result.ok, error:result.error};
+      },
+    },
     'ledger.today': {
       summary: '今天的待审批、跟进、智能考核、钉钉原生待办、日程、@我、待办与已完成',
       args: { localOnly: { type: 'boolean' } },
@@ -1358,12 +1529,20 @@ const plugin = definePlugin({
         const version = generation;
         const sources = input.localOnly === true ? undefined : await todaySources();
         if (version !== generation) throw new Error('钉钉账号已切换，请刷新');
-        const brief = buildBrief(requireStore().list({ status: 'all', limit: 500 }));
+        const brief = buildBrief(requireStore().workspaceRows());
         if (sources) Object.assign(brief, sources);
         // 首页显示手动便签，复制清单和钉钉推送只使用工作清单。
         const notes = input.localOnly === true && scope
           ? readManualItems(join(scope.dataDir, 'notes'), localDateKey()) : undefined;
-        return { brief, text: briefMarkdown(brief), notes };
+        const { role } = preferences();
+        const config = configOf(ctx);
+        const warnings = dailyWarnings(config);
+        if (!config.dingtalkCalendar) warnings.push('日程自动同步关闭');
+        if (!config.dingtalkListen) warnings.push('@我监听关闭');
+        if (brief.native?.warning) warnings.push(brief.native.warning);
+        if (brief.flows?.warning) warnings.push(brief.flows.warning);
+        return { brief, text: briefMarkdown(brief), notes, warnings,
+          focus: focusCard(planDay(brief, role), role, !sources || warnings.length > 0) };
       },
     },
     'ledger.brief.send': {
@@ -1436,7 +1615,7 @@ const plugin = definePlugin({
         const path = join(notesDir, `${dateKey}.md`);
         const markdown = existsSync(path)
           ? readFileSync(path, 'utf8')
-          : buildNote(requireStore().list({}), dateKey, [], []);
+          : buildNote(requireStore().workspaceRows(), dateKey, [], []);
         writeNote(notesDir, dateKey, addManualItem(markdown, text));
         return { date: dateKey, path };
       },

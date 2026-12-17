@@ -1,5 +1,6 @@
 @import '../../../page/workspace.css';
 @import './assessment.css';
+@import './daily.css';
 
 body { padding: 20px var(--gutter) 48px; max-width: 1200px; margin: 0 auto; }
 .topbar-actions, .chips { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
@@ -35,20 +36,6 @@ body[data-view="today"] .subtitle.compact { margin-bottom: 0; }
 
 /* —— 今日 —— */
 
-.today-head { margin-bottom: 20px; }
-.today-day { margin: 0; font-size: 23px; font-weight: 680; letter-spacing: -.02em; }
-.today-stats { display: flex; gap: 6px 18px; align-items: baseline; margin-top: 6px; color: var(--text-3); font-size: 13px; }
-.today-stats b { font-size: 15px; font-weight: 650; color: var(--text); margin-right: 2px; }
-.today-stats .warn, .today-stats .warn b { color: var(--warn); }
-.today-columns { display: grid; gap: 20px; grid-template-columns: minmax(0, 1fr); }
-@media (max-width: 849px) {
-  .today-columns .work { display: contents; }
-  .today-columns .queue { order: 1; }
-}
-@media (min-width: 850px) {
-  .work .approvals + .queue { margin-top: 22px; }
-  .today-columns:has(.work + .agenda) { grid-template-columns: minmax(0, 1.55fr) minmax(325px, 1fr); gap: 24px; }
-}
 .section-head {
   display: flex; flex-wrap: wrap; gap: 6px 9px; align-items: center; margin: 22px 0 9px;
   font-size: 16px; font-weight: 660;

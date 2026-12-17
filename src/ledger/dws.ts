@@ -204,6 +204,14 @@ export class DwsClient {
     return { ok: false, error };
   }
 
+  /** 读取通讯录人员信息（含岗位/部门），用于按当前登录人自动判断工作台岗位。 */
+  async contact(ids: string[]): Promise<Record<string, unknown> | null> {
+    const result = await this.run(['contact', 'user', 'get', '--ids', ids.join(','), '-f', 'json'], 5000);
+    const data = asRecord(parseJsonOutput(result.stdout));
+    if (!data) this.log.warn('[dws] 读取通讯录岗位失败');
+    return data;
+  }
+
   /** 读取日程参会人；日程不存在或没有权限时返回空列表。 */
   async attendees(eventId: string): Promise<{
     ok: boolean;

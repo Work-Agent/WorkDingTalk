@@ -39,17 +39,37 @@ const NOISE_FROM =
 const NOISE_SUBJECT =
   /(unsubscribe|退订|订阅通知|新版本发布|发布公告|营销|优惠|促销|折扣|每周精选|newsletter)/i;
 
-/** 发件人与主题层面的噪音过滤，不读正文，先省掉一次正文拉取。 */
+// 明确的办理要求优先于「通知」、系统发件人和短正文。
+const explicitRequest = /(?:请(?:您|你)?|麻烦|需要(?:您|你)?|务必|待[您你]|烦请|务请|须在|需在).{0,36}(?:确认|回复|反馈|核对|办理|提交|提供|补充|参加|审批|签字|处理|付款|答复|跟进|验收)|(?:今天|今日|明天|\d{1,2}[:：]\d{2}).{0,12}(?:前|截止).{0,12}(?:回复|确认|提交|反馈)|please (?:respond|reply|confirm|review|approve)/i;
+const passive = /无需(?:回复|处理|操作|确认)|请勿(?:直接)?回复|仅供(?:参考|知悉)|请知悉|系统自动发送|审批已(?:完成|通过|拒绝)|流程已结束/;
+
+function requiresAction(text: string) {
+  return explicitRequest.test(text.replace(/(?:请勿|不必|无需)(?:直接)?(?:回复|操作|确认|处理)/g, ''));
+}
+
+export function isNotificationMail(input: Pick<ClassificationInput, 'subject' | 'text'>): boolean {
+  const content = input.subject + ' ' + input.text;
+  return !requiresAction(content) && (passive.test(content) ||
+    (/通知|公告|简报|订阅|周报|月报/.test(input.subject) && !ACTION_WORDS.test(content)));
+}
+
+function requestedTime(input: ClassificationInput): string | null {
+  const match = /(?:今天|今日|明天|明日)\s*(?:的|在)?\s*([01]?\d|2[0-3])[:：]([0-5]\d)\s*(?:之?前|截止)/.exec(input.subject + ' ' + input.text);
+  if (!match || !input.date) return null;
+  const date = new Date(input.date);
+  if (!Number.isFinite(date.getTime())) return null;
+  if (match[0].startsWith('明')) date.setDate(date.getDate() + 1);
+  date.setHours(Number(match[1]), Number(match[2]), 0, 0);
+  return date.toISOString();
+}
+
 export function isNoiseMail(
   from: string,
   subject: string,
   text: string,
 ): boolean {
-  if (NOISE_FROM.test(from)) return true;
-  if (NOISE_SUBJECT.test(subject)) return true;
-  // 纯转发/系统回执类：正文极短且没有请求痕迹。
-  const body = text.trim();
-  if (body.length > 0 && body.length < 12) return true;
+  if (requiresAction(subject + ' ' + text) || /会议邀请|BEGIN:VCALENDAR|meeting invitat/i.test(subject + ' ' + text)) return false;
+  if (NOISE_FROM.test(from) || NOISE_SUBJECT.test(subject)) return true;
   return false;
 }
 
@@ -95,7 +115,7 @@ function heuristic(
   const haystack = `${input.subject}\n${input.text}`;
   const { title, summary } = baseOutcome(input);
 
-  if (isNoiseMail(input.fromAddr, input.subject, input.text)) {
+  if (isNoiseMail(input.fromAddr, input.subject, input.text) && !matchLabel(labels, haystack)) {
     return {
       needsAction: false,
       taskType: 'OTHER',
@@ -135,13 +155,13 @@ function heuristic(
       title,
       summary,
       priority: 'normal',
-      dueAt: null,
+      dueAt: requestedTime(input),
       confidence: 0.55,
       source: 'heuristic',
     };
   }
 
-  if (!ACTION_WORDS.test(haystack)) {
+  if (isNotificationMail(input) || !(requiresAction(haystack) || ACTION_WORDS.test(haystack))) {
     return {
       needsAction: false,
       taskType: 'OTHER',
@@ -170,7 +190,7 @@ function heuristic(
     title,
     summary,
     priority: 'normal',
-    dueAt: null,
+    dueAt: requestedTime(input),
     confidence: 0.35,
     source: 'heuristic',
   };

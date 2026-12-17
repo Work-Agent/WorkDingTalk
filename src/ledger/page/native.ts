@@ -144,7 +144,7 @@ export function nativeView(preset: string) {
   document.body.dataset.view = 'native';
   document.title = title;
   document.querySelector('.brand-title')!.textContent = title;
-  for (const id of ['copy-today', 'send-today']) document.getElementById(id)!.hidden = true;
+  for (const id of ['share-today']) document.getElementById(id)!.hidden = true;
   const refresh = document.querySelector<HTMLButtonElement>('#sync-button')!;
   const chips = document.getElementById('chips')!;
   const search = document.querySelector<HTMLInputElement>('#search')!;

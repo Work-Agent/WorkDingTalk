@@ -1660,6 +1660,7 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
     listeners.push(handle);
     return handle;
   };
+  DwsClient.prototype.contact = async () => ({ result: [{orgEmployeeModel:{orgTitle:'项目经理',userId:'same'}}] });
   DwsClient.prototype.calendarWeek = async () => calendar ?? { ok: true, events: [], error: '' };
   DwsClient.prototype.sendSelf = async function () { sent.push(this.account.profile); return { ok: true }; };
   const todos = [];
@@ -1743,6 +1744,14 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   assert.match(initial.text, /采购申请/);
   assert.equal(initial.brief.mentions[0].title, '组织一');
   const original = initial.brief.mentions[0].id;
+  assert.equal((await run('workspaceRows')).preferences.role,'project');
+  for(const cmd of ['workspaceRows','dailyContext','dailyPreferences','sharePreview','sendPreview','inboxNotices'])
+    assert.equal(workstudio.commands['dingtalk-oa.'+cmd].expose.agent,false);
+  const prefs = await run('dailyPreferences',{profile:'first:same',role:'finance',fold:false});
+  assert.equal(prefs.role,'finance');
+  assert.equal(prefs.fold,false);
+  const shared = await run('sharePreview');
+  assert.doesNotMatch(shared.text,/组织一|本人工作提醒|本地便签/);
   pending = false;
   const synced = await run('sync');
   assert.match(synced.errors[0], /offline/);
@@ -1758,6 +1767,9 @@ test('daily workbench shares OA identity, isolates events and refreshes approval
   await run('switchProfile', { profile: 'second:same' });
   assert.equal((await run('dws.status')).profile, '员工 · second');
   assert.equal(listeners[0].stopped, true);
+  assert.equal((await run('workspaceRows')).preferences.choice,'auto');
+  await assert.rejects(run('sendPreview',{token:shared.token}),/预览已过期|账号已切换/);
+  await assert.rejects(run('dailyPreferences',{profile:'first:same',role:'project',fold:true}),/账号已切换/);
   await assert.rejects(run('openNativeTodo', { key: reminder.key }), /执行人/);
   assert.notEqual((await run('nativeTodos')).items[0].key, reminder.key);
   await assert.rejects(run('confirmNativeTodoDelete', { key: reminder.key, ...oldDelete }), /失效/);
@@ -3574,4 +3586,104 @@ test('native deletion binds one confirmation to the current creator, sole execut
     assert.equal(writes, 1);
     if (executor) assert.equal((await tasks.page()).items.length, 1);
   }
+});
+
+test('workday keeps all open items, including old and undated ones, across roles and source failures', async () => {
+  const bundle = join(directory, 'workday.mjs');
+  await build({ stdin: {contents: `
+    export { LedgerStore } from './src/ledger/store.ts';
+    export { buildBrief, briefMarkdown, mergeToday } from './src/ledger/brief.ts';
+    export { planDay, focusCard } from './src/ledger/workday.ts';
+    export { renderBoard } from './src/ledger/page/daily-board.ts';
+    export { createClassifier } from './src/ledger/classifier.ts';
+    export { inboxNotices } from './src/ledger/mail-source.ts';
+  `, resolveDir:process.cwd()}, outfile:bundle, bundle:true,format:'esm',platform:'node'});
+  const {LedgerStore, buildBrief, briefMarkdown, mergeToday, planDay, focusCard, renderBoard, createClassifier, inboxNotices} = await import(pathToFileURL(bundle).href);
+  const store = new LedgerStore(':memory:');
+  const now = new Date(2026,11,17,10,20);
+  const at = minutes => new Date(now.getTime() + minutes * 60000).toISOString();
+  try {
+    store.selectProfile('first:same');
+    for(let n = 1; n <= 510; n++) store.insert({title:'任务' + n, sourceType:'manual', taskType:'OTHER', dueAt:at(n+100)});
+    const old = store.insert({sourceType:'email',taskType:'RESPOND',title:'一个月前客户发来的邮件',receivedAt:at(-45000)});
+    const undated = store.insert({sourceType:'email',taskType:'RESPOND',title:'没有时间戳的邮件'});
+    const mention = store.insert({sourceType:'dingtalk',taskType:'MENTION',title:'私有群消息',receivedAt:at(-7000)});
+    store.insert({sourceType:'dingtalk',kind:'meeting',taskType:'MEETING',title:'已开始',dueAt:at(-2)});
+    store.insert({sourceType:'dingtalk',kind:'meeting',taskType:'MEETING',title:'下一场',dueAt:at(5)});
+    const brief = buildBrief(store.workspaceRows(now),now);
+    const pending = {ref:'oa',title:'六天前发起的合同',detail:'采购',submittedAt:now.getTime()-6*86400000};
+    Object.assign(brief,mergeToday({pending:[pending,pending],followUp:[pending],warning:''},{
+      items:[
+        {key:'x',title:'同一审批',category:'approval',approvalRef:'oa',dueAt:now.getTime()-8000},
+        {key:'y',title:'同一审批',category:'approval',approvalRef:'oa',dueAt:now.getTime()-1000},
+        {key:'g',title:'补卡核对',category:'attendance',dueAt:null},
+        {key:'f',title:'报销 <b>测试</b>',category:'finance',dueAt:null},
+        {key:'p',title:'项目交付',category:'approval',dueAt:null},
+      ],warning:''}));
+    const plan = planDay(brief,'project',now.getTime());
+    assert.equal(plan.items.length,517);
+    assert.equal(plan.meetings.length,1);
+    assert.equal(plan.meetings[0].title,'下一场');
+    assert.equal(plan.focus.length,3);
+    assert.equal(plan.focus[0].due,now.getTime()-8000);
+    assert.equal(plan.late,1);
+    for (const id of [old,undated,mention]) assert(plan.items.some(i => i.key==='task:'+id));
+    assert.equal(plan.other.some(i=>i.source==='attendance'), true);
+    const keys = p=>p.items.map(item=>item.key).sort();
+    const finance = planDay(brief,'finance',now.getTime());
+    assert.deepEqual(keys(plan),keys(finance));
+    assert.equal(new Set(keys(plan)).size,517);
+    assert(plan.items.findIndex(i=>i.key==='native:p') < plan.items.findIndex(i=>i.key==='native:f'));
+    assert(finance.items.findIndex(i=>i.key==='native:p') > finance.items.findIndex(i=>i.key==='native:f'));
+    assert.equal(focusCard(plan,'project',true).partial,true);
+    const opts={preferences:{role:'general',fold:true},warnings:[],open:false,selected:'',notes:[],done:0,disabled:[],loading:false};
+    assert.doesNotMatch(renderBoard(plan,opts), /<b>测试<\/b>/);
+    const empty = planDay(buildBrief([],now),'general',now.getTime());
+    assert.match(renderBoard(empty,opts),/业务待办已清/);
+    const partial = renderBoard(empty,{...opts,warnings:['审批读取失败']});
+    assert.match(partial,/重新同步/);
+    assert.doesNotMatch(partial,/待办已清/);
+    assert.doesNotMatch(renderBoard(empty,{...opts,loading:true}),/待办已清/);
+    assert.doesNotMatch(briefMarkdown(brief,true),/私有群消息|补卡核对/);
+    store.selectProfile('other:same');
+    assert(!store.workspaceRows(now).some(t=>t.id===mention));
+    const classify = createClassifier({labels:[{key:'OPS',label:'业务',keywords:['录卡']}]});
+    const email = (subject,text,fromAddr='notice@example.com')=>classify({subject,text,fromAddr,fromName:'test',date:now.toISOString()});
+    const response = await email('验收通知','烦请于今天 11:30 前回复确认结果。此邮件为系统自动发送。','no-reply@example.com');
+    assert.equal(response.needsAction,true);
+    assert.equal(response.dueAt,at(70));
+    assert.equal((await email('周报通知','仅供参考，无需回复')).needsAction,false);
+    assert.equal((await email('资料','请回复')).needsAction,true);
+    assert.equal((await email('录卡','本周第二批')).taskType,'OPS');
+    const access = {ls:async ref=>ref==='email://'? [{ref:'email://a'}]:[{ref:'email://a/inbox',name:'INBOX'}],
+      read:async()=>[{ref:'email://a/inbox/1',title:'园区通知',text:'仅供参考，无需回复'},
+        {ref:'email://a/inbox/2',title:'验收通知',text:'请核对验收结果并回复'}]};
+    const inbox = await inboxNotices(access,store);
+    assert.deepEqual(inbox.notices.map(n=>n.title),['园区通知']);
+  } finally {store.close();}
+});
+
+test('daily focus relays identifiers only and invalidates stale cards on workspace and account changes', async () => {
+  const bundle=join(directory,'daily-context.mjs');
+  await build({entryPoints:['src/ledger/daily-context.ts'],outfile:bundle,bundle:true,format:'esm',platform:'node'});
+  const {DailyContext}=await import(pathToFileURL(bundle).href);
+  const context=new DailyContext();
+  const events=[];
+  const id=crypto.randomUUID();
+  const run=(operation, input={}, now=1000)=>context.run({operation,id,workspaceId:'ws',...input},(name,data)=>events.push({name,data}),now);
+  const card={role:'项目管理',count:1,meetings:0,late:0,partial:false,next:'',picks:[{title:'私密标题',reason:'待审批'}]};
+  run('show',{payload:JSON.stringify(card)});
+  assert.throws(()=>run('read',{workspaceId:'other'}),/已更新/);
+  assert.deepEqual(run('read'),card);
+  assert.throws(()=>run('locate',{index:3}),/不存在/);
+  run('locate',{index:0});
+  assert.equal(events.at(-1).data.index,0);
+  run('draft',{payload:'私密草稿'});
+  assert.doesNotMatch(JSON.stringify(events),/私密/);
+  assert.equal(run('takeDraft').prompt,'私密草稿');
+  assert.equal(run('takeDraft').prompt,undefined);
+  assert.throws(()=>run('read',{},100000),/已更新/);
+  run('show',{payload:JSON.stringify(card)});
+  context.clear();
+  assert.throws(()=>run('read'),/已更新/);
 });

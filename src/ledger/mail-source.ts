@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import type { Item, Log, ResourceAccess } from '@work-studio/sdk';
 
 import {
-  isNoiseMail,
+  isNotificationMail,
   type ClassificationInput,
   type ClassificationOutcome,
 } from './classifier.ts';
@@ -151,7 +151,7 @@ export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
   // 同一会话只落一条待办：已有的打开/已忽略线程不再重复建。
   // 若同一会话里的新邮件被识别为会议邀请，则把原有待办升级为会议。
   const seenThreads = new Map<string, string>();
-  for (const task of deps.store.list({ status: 'all', limit: 500 })) {
+  for (const task of deps.store.workspaceRows()) {
     if (task.status === 'done') continue;
     const key = threadKey(task.subject);
     if (key && !seenThreads.has(key)) seenThreads.set(key, task.id);
@@ -220,12 +220,7 @@ export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
         const from = splitAddress(text(entry.item.from));
         const snippet = text(entry.item.text);
 
-        if (isNoiseMail(from.addr, subject, snippet)) {
-          lastUid = entry.uid;
-          result.skipped += 1;
-          continue;
-        }
-
+        // 列表摘要可能截掉具体要求或附件，读到完整正文再判定。
         let body = snippet;
         try {
           const full = await deps.access.read(entry.ref);
@@ -318,4 +313,27 @@ export async function syncMail(deps: SyncDeps): Promise<SyncResult> {
   }
 
   return result;
+}
+
+// 仅按需读取收件箱最近一页通知。不写入任务库，不改变同步游标。
+export async function inboxNotices(access: ResourceAccess, store: LedgerStore) {
+  const notices: {ref:string;title:string;from:string;date:string|null}[] = [];
+  let partial = false;
+  for (const account of await access.ls('email://')) {
+    try {
+      const folders = await access.ls(account.ref);
+      const inbox = folders.find(f => folderNameOf(f.name).toLowerCase() === 'inbox');
+      if (!inbox) { partial = true; continue; }
+      const entries = await access.read(inbox.ref,{limit:100});
+      for (const entry of entries) {
+        const ref = text(entry.ref) || text(entry.locator);
+        const title = text(entry.title);
+        if (!title || !ref.startsWith('email://') || !isNotificationMail({subject:title,text:text(entry.text)}) ||
+            store.findByRef(ref)) continue;
+        notices.push({ref,title,from:text(entry.from),date:toIso(entry.date)});
+      }
+    } catch { partial = true; }
+  }
+  notices.sort((a,b)=>(b.date ?? '').localeCompare(a.date ?? ''));
+  return { notices, partial };
 }

@@ -12,11 +12,12 @@ export type NativeTodo = {
   title: string;
   dueAt: number | null;
   stage?: string;
+  createdAt?: number | null;
   approvalRef?: string;
 };
 export type NativeList = { items: NativeTodo[]; warning: string; counts?: ReturnType<typeof todoCounts> };
 type Card = Pick<NativeTodo, 'key' | 'title' | 'dueAt'> & { id: string };
-type Source = Pick<NativeTodo, 'stage' | 'approvalRef' | 'category' | 'canOpen'> & { document?: string; solo?: boolean };
+type Source = Pick<NativeTodo, 'stage' | 'approvalRef' | 'category' | 'canOpen'> & { document?: string; solo?: boolean; createdAt?: number | null };
 export type DeletePreview = {
   confirmationSecret: string;
   title: string;
@@ -208,7 +209,8 @@ export class NativeTodos {
           const d = await this.detail(card);
           const target = destination(d, this.profile.split(':')[0]!);
           if (target?.wrongOrg) return;
-          sources.set(card.key, { ...classify(d, card.title, target), solo: d.bizTag !== assessmentApp && onlyCreator(d) });
+          const createdTime = typeof d.createdTime === 'number' && d.createdTime > 0 ? d.createdTime : null;
+          sources.set(card.key, { ...classify(d, card.title, target), solo: d.bizTag !== assessmentApp && onlyCreator(d), createdAt: createdTime });
         } catch (error) {
           if (needsDingTalkReauthorization(error)) throw error;
         }

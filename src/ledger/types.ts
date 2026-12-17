@@ -13,6 +13,14 @@ export type TaskPriority = 'low' | 'normal' | 'high';
 export type TaskKind = 'meeting' | 'todo';
 export type Classification = 'llm' | 'heuristic' | 'manual';
 
+export type RoleType =
+  | 'general'
+  | 'leader'
+  | 'project'
+  | 'marketing'
+  | 'business'
+  | 'finance';
+
 export const TASK_STATUSES: readonly TaskStatus[] = [
   'open',
   'doing',
