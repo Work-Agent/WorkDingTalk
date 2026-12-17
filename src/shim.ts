@@ -22,6 +22,8 @@ function install(): void {
   const channel = new MessageChannel();
   const pending = new Map<number, Pending>();
   const listeners = new Set<Listener>();
+  const visibility = new Set<(visible:boolean) => void>();
+  let visible = !document.hidden;
   let sequence = 0;
 
   function call(method: string, args: unknown[]): Promise<unknown> {
@@ -35,9 +37,15 @@ function install(): void {
   channel.port1.onmessage = (event: MessageEvent<unknown>) => {
     const message = event.data as
       | { type: 'result'; id: number; ok: boolean; data?: unknown; error?: string }
+      | { type: 'visibility'; visible:boolean }
       | { type: 'update'; update: unknown }
       | null;
     if (!message) return;
+    if (message.type === 'visibility') {
+      visible = message.visible;
+      for (const listener of visibility) listener(visible);
+      return;
+    }
     if (message.type === 'update') {
       for (const listener of listeners) listener(message.update);
       return;
@@ -82,6 +90,11 @@ function install(): void {
     },
     notify(domain: string, resource: string, action: string, value?: unknown) {
       void call('notify', [domain, resource, action, value]).catch(() => undefined);
+    },
+    onVisibilityChange(listener: (visible:boolean) => void) {
+      visibility.add(listener);
+      listener(visible);
+      return () => visibility.delete(listener);
     },
     onUpdate(listener: Listener) {
       listeners.add(listener);

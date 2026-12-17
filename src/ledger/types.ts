@@ -6,12 +6,13 @@
  */
 
 export type TaskStatus = 'open' | 'doing' | 'done' | 'ignored';
-/** 任务来源：邮件插件、钉钉（日程 / 待办）、手动添加。 */
+/** 任务来源：邮件插件、钉钉（@我 / 日程）、手动添加。 */
 export type TaskSource = 'email' | 'dingtalk' | 'manual';
 export type TaskPriority = 'low' | 'normal' | 'high';
 /** 待办的两类：会议（有时间，会前提醒）与普通任务。 */
 export type TaskKind = 'meeting' | 'todo';
 export type Classification = 'llm' | 'heuristic' | 'manual';
+
 export type RoleType =
   | 'general'
   | 'leader'
@@ -35,6 +36,7 @@ export const TYPE_LABELS: Record<string, string> = {
   REQUEST: '跟进材料',
   PAY: '处理付款',
   REPORT: '整理汇报',
+  MENTION: '@我消息',
   OTHER: '其他',
 };
 
@@ -146,7 +148,7 @@ export interface TaskRow {
   id: string;
   externalRef: string | null;
   sourceType: TaskSource;
-  /** 给人看的来源名：邮件 / 钉钉日程 / 钉钉 / 手动。 */
+  /** 给人看的来源名：邮件 / 钉钉@我 / 钉钉日程 / 手动。 */
   sourceName: string;
   /** 会话名（群聊、单聊）或邮箱文件夹。 */
   channel: string | null;
@@ -211,11 +213,13 @@ export interface LedgerConfig {
   attendeeNotifyEnabled: boolean;
   /** 会前多少分钟通知参会人。 */
   attendeeNotifyMinutes: number;
+  /** 监听钉钉「@我」的消息，落成待办。 */
+  dingtalkListen: boolean;
   /** 同步钉钉日程，落成会议。 */
   dingtalkCalendar: boolean;
   /** 日程轮询间隔（分钟）。 */
   calendarMinutes: number;
-  /** 每天早报（今日日程 + 待办）是否发送。 */
+  /** 每天早报（今日日程 + @我 + 待办）是否发送。 */
   briefEnabled: boolean;
   /** 早报时间 HH:MM。 */
   briefTime: string;
@@ -232,6 +236,7 @@ export const DEFAULT_CONFIG: LedgerConfig = {
   reminderMinutes: 10,
   attendeeNotifyEnabled: false,
   attendeeNotifyMinutes: 15,
+  dingtalkListen: true,
   dingtalkCalendar: true,
   calendarMinutes: 15,
   briefEnabled: true,
@@ -296,6 +301,7 @@ export function resolveConfig(raw: Record<string, unknown>, profile?: string): L
       1,
       60,
     ),
+    dingtalkListen: raw['dingtalkListen'] !== false,
     dingtalkCalendar: raw['dingtalkCalendar'] !== false,
     calendarMinutes: int(
       raw['calendarMinutes'],
@@ -320,6 +326,7 @@ export const WRITABLE_SETTING_KEYS = [
   'reminderMinutes',
   'attendeeNotifyEnabled',
   'attendeeNotifyMinutes',
+  'dingtalkListen',
   'dingtalkCalendar',
   'calendarMinutes',
   'briefEnabled',

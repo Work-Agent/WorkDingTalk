@@ -1,12 +1,13 @@
 import { copiedRef, overviewRef, pendingRef, relatedRef, submittedRef } from './approval.js';
 import { applicationPrefix } from './application-contract.js';
+import { approvalStatsTime, displayTimeZone } from './display-time.js';
 import { button, call, node, openResource, showDingTalkReauthorization, showList } from './live-page.js';
 import { flowElapsed, longestFlowWait, overviewRecordsRef, overviewRecordsView, relatedFlowQueue, timingDay,
   type ApprovalDurations, type OverviewPeriod, type ApprovalOverview, type ApprovalProgress, type ApprovalTimingRow, type FlowRole,
   type OverviewRecords } from './overview-contract.js';
 
 const localDate = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+  timeZone: displayTimeZone, month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 });
 const overviewRefreshAfter = 60_000;
 const newPendingWindow = 60 * 60_000;
@@ -360,7 +361,7 @@ function durationPanel() {
     try {
       const data = await call<ApprovalDurations>('approvalDurations', { period });
       if (!panel.isConnected || request !== version) return;
-      note.textContent = [data.from + ' 至 ' + localDate.format(data.readAt) + '（北京时间）',
+      note.textContent = [data.from + ' 至 ' + approvalStatsTime.format(data.readAt) + '（北京时间）',
         '按提交到办结的自然耗时计算', data.partial ? '仅统计已成功核验的部分记录' : '',
         data.unmeasured ? data.unmeasured + ' 件时间缺失或异常，未计入' : ''].filter(Boolean).join(' · ');
       if (!data.count || data.average === undefined || data.median === undefined) {
@@ -391,7 +392,7 @@ function durationPanel() {
       slow.append(node('h2','耗时最长的申请'));
       for (const order of data.longest) {
         const open = link(order.title,order.ref,'duration-link');
-        open.append(node('small',localDate.format(order.finishedAt) + ' 办结 · ' + duration(order.elapsed), 'muted'));
+        open.append(node('small', approvalStatsTime.format(order.finishedAt) + ' 办结 · ' + duration(order.elapsed), 'muted'));
         slow.append(open);
       }
       const split = node('div', undefined, 'duration-columns');

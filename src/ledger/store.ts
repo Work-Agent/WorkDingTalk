@@ -175,7 +175,7 @@ export class LedgerStore {
   }
 
   private metaKey(key: string) {
-    return /^(calendar|brief|notify|attendee|soon:|detected:)/.test(key)
+    return /^(dailyRole|dailyFold|listener|calendar|brief|notify|attendee|soon:|detected:)/.test(key)
       ? JSON.stringify([this.profile, key]) : key;
   }
 
@@ -258,6 +258,20 @@ export class LedgerStore {
     const sql = `SELECT * FROM tasks${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY CASE WHEN due_at IS NULL THEN 1 ELSE 0 END, due_at, updated_at DESC LIMIT ${limit}`;
     const rows = this.db.prepare(sql).all(...params) as unknown as TaskRecord[];
     return rows.map(toTask);
+  }
+
+  // 页面展示全部未结事项。历史记录不能抢占当前工作的位置。
+  workspaceRows(now = new Date()): TaskRow[] {
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate()).toISOString();
+    const rows = this.db.prepare(`SELECT * FROM tasks
+      WHERE (source_type != 'dingtalk' OR account = ?) AND (
+        status IN ('open', 'doing') OR updated_at >= ? OR id IN (
+          SELECT id FROM tasks WHERE (source_type != 'dingtalk' OR account = ?)
+          AND status IN ('done', 'ignored') AND updated_at < ?
+          ORDER BY updated_at DESC LIMIT 200
+        )
+      ) ORDER BY updated_at DESC`).all(this.profile, start, this.profile, start);
+    return (rows as unknown as TaskRecord[]).map(toTask);
   }
 
   get(id: string): TaskRow | null {

@@ -1,3 +1,4 @@
+import { displayTimeZone } from '../display-time.js';
 import type { NativeTodo } from './native-todos.js';
 
 export const categoryLabels = {
@@ -5,12 +6,12 @@ export const categoryLabels = {
 };
 export type TodoCategory = keyof typeof categoryLabels;
 export const categories = Object.keys(categoryLabels) as TodoCategory[];
-const shanghai = new Intl.DateTimeFormat('sv-SE', { timeZone: 'Asia/Shanghai', dateStyle: 'short' });
+const localDay = new Intl.DateTimeFormat('sv-SE', { timeZone: displayTimeZone, dateStyle: 'short' });
 
 export function deadline(dueAt: number | null | undefined, now: number) {
   if (!dueAt) return '未设截止时间';
   if (dueAt < now) return '已逾期';
-  return shanghai.format(dueAt) === shanghai.format(now) ? '今日截止' : '截止';
+  return localDay.format(dueAt) === localDay.format(now) ? '今日截止' : '截止';
 }
 
 // 时间是筛选条件，同一项只计入一个业务类别。首页不接收任何原单信息。

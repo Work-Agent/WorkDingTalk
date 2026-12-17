@@ -10,6 +10,7 @@ import { columnName } from './attachment-sheet.js';
 import { parseAttachmentPosition, splitAttachmentView, type AttachmentPosition } from './attachment-position.js';
 import { overviewRecordsView } from './overview-contract.js';
 import { approvalReadDenied, approvalReadUnconfirmed, needsDingTalkReauthorization, reauthorizationRequired } from './dingtalk-read-status.js';
+import { displayTimeZone } from './display-time.js';
 
 type PendingItem = Pending & { ref: string };
 type Document = { returned?: { taskId: string; reason: string; at?: number }; type: 'document'; title: string; status: string; fields: Field[] };
@@ -181,7 +182,7 @@ export async function openResource(item: { ref: string; title: string }): Promis
 }
 
 const listDate = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
+  timeZone: displayTimeZone, year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false,
 });
 
 function renderListRow(entry: PendingItem): HTMLButtonElement {
@@ -415,7 +416,7 @@ function appendFields(container: HTMLElement, fields: Field[], compact = false):
 }
 
 const historyTime = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  timeZone: displayTimeZone, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
 });
 
 function historyPanels() {

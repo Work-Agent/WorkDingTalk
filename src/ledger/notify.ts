@@ -92,6 +92,23 @@ export function meetingDetectedCard(task: TaskRow): MarkdownMessage {
 }
 
 
+/** 检测到「@我」时的卡片。 */
+export function mentionCard(
+  task: Pick<TaskRow, 'id' | 'title' | 'channel' | 'summary'>,
+): MarkdownMessage {
+  const lines = [
+    '### 📩 收到「@我」',
+    '',
+    `**${task.title}**`,
+    '',
+    `来源：${task.channel || '钉钉消息'}  `,
+  ];
+  if (task.summary) lines.push('', `内容：${task.summary}`);
+  lines.push('', '已加入待办工作台，可在工作台里查看并处理。');
+  lines.push(footer(`任务 ${task.id}`));
+  return { title: `@我：${task.title}`, text: lines.join('\n') };
+}
+
 /** 会前待办的标题：钉钉待办卡片上显示的就是这一行。 */
 export function meetingReminderTitle(task: TaskRow): string {
   return `会议提醒：${task.title}`;

@@ -13,18 +13,10 @@
   </head>
   <body data-view="today">
     <header class="topbar">
-      <h1 class="brand-title">今日工作</h1>
-      <span id="today-date" class="today-date"></span>
+      <h1 class="brand-title">今日工作台</h1>
       <div id="chips" class="chips"></div>
       <div class="topbar-actions">
-        <button
-          id="copy-today"
-          class="btn"
-          type="button"
-          title="复制今日清单文本"
-        >
-          复制清单
-        </button>
+        <button type="button" class="btn" id="share-today" aria-label="分享清单"><svg viewBox="0 0 24 24" width="15" height="15" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M12 15V3m-5 5 5-5 5 5M5 12H3v9h18v-9h-2"/></svg><span>分享清单</span></button>
         <button id="sync-button" class="btn primary" type="button">同步</button>
       </div>
     </header>
@@ -43,8 +35,8 @@
         <button class="view" type="button" data-view="done">
           已完成<span class="count"></span>
         </button>
-        <button class="view" type="button" data-view="note">便签</button>
-        <button class="view" type="button" data-view="settings">设置</button>
+        <button class="view" type="button" data-view="note">便签<span class="count"></span></button>
+        <button class="view" type="button" data-view="settings" aria-label="工作台设置" title="工作台设置"><svg viewBox="0 0 24 24" width="17" height="17" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18M8 3v6m8 0v6m-6 0v6"/></svg></button>
       </nav>
       <div id="search-wrap" class="search-wrap" hidden>
         <input
@@ -56,7 +48,7 @@
       </div>
     </div>
 
-    <p id="subtitle" class="subtitle" role="status" hidden>正在读取…</p>
+    <p id="subtitle" class="subtitle" role="status">正在读取…</p>
     <main class="workspace">
       <section id="task-list" class="list" aria-live="polite"></section>
       <div id="detail-mask" class="detail-mask" hidden>
@@ -64,6 +56,17 @@
       </div>
     </main>
 
+    <dialog id="share-preview" aria-labelledby="share-title">
+      <h2 id="share-title">分享清单</h2>
+      <p>不含个人便签、原生待办和群消息。仅发送到本人钉钉。</p>
+      <pre id="share-content"></pre>
+      <p id="share-message" role="status"></p>
+      <div class="topbar-actions">
+        <button type="button" class="btn" id="cancel-share">取消</button>
+        <button type="button" class="btn" id="copy-today">复制清单</button>
+        <button type="button" class="btn primary" id="send-today">确认发给自己</button>
+      </div>
+    </dialog>
     <div id="toast" class="toast" role="status" hidden></div>
   </body>
 </html>

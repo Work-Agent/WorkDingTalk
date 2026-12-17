@@ -1,4 +1,5 @@
 import { overviewRef, assessmentsRef, todosRef } from '../../approval.js';
+import { displayTimeZone } from '../../display-time.js';
 import { categories, categoryLabels, deadline } from '../todo-groups.js';
 import type { DeletePreview, NativeList, NativeTodo } from '../native-todos.js';
 
@@ -8,7 +9,7 @@ export function esc(value: unknown): string {
 }
 
 const dateTime = new Intl.DateTimeFormat('zh-CN', {
-  timeZone: 'Asia/Shanghai', year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
+  timeZone: displayTimeZone, year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
 });
 
 const filterLabels = { ...categoryLabels, overdue: '已逾期', today: '今日截止' };
@@ -143,7 +144,7 @@ export function nativeView(preset: string) {
   document.body.dataset.view = 'native';
   document.title = title;
   document.querySelector('.brand-title')!.textContent = title;
-  for (const id of ['copy-today', 'send-today']) document.getElementById(id)!.hidden = true;
+  for (const id of ['share-today']) document.getElementById(id)!.hidden = true;
   const refresh = document.querySelector<HTMLButtonElement>('#sync-button')!;
   const chips = document.getElementById('chips')!;
   const search = document.querySelector<HTMLInputElement>('#search')!;
@@ -185,7 +186,7 @@ export function nativeView(preset: string) {
     views.innerHTML = selections.map(key => `<button class="view ${filter === key ? 'active' : ''}" type="button"
       data-filter="${esc(key)}" aria-pressed="${filter === key}">${esc(key)}<span class="count">${matches(key).length}</span></button>`).join('');
     chips.innerHTML = `<button class="chip account" type="button" data-oa="${overviewRef}">${esc(data.account || '管理钉钉账号')}</button>`;
-    subtitle.textContent = '仅显示当前组织由我执行的未完成任务 · 上海时间 · ' +
+    subtitle.textContent = '仅显示当前组织由我执行的未完成任务 · ' +
       '仅本人创建且无其他参与人的待办可尝试删除';
     const results = matches(filter);
     list.innerHTML = (data.warning ? `<p class="oa-warning" role="status">${esc(data.warning)}</p>` : '') +
